@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The Docker image is now built with Rust 1.100.1 (was 1.98). The MSRV stays
+  at 1.88.0.
+
 ## [3.0.0] - 2026-10-16
 
 One status for every host and an exit code you can gate CI on (#205, #206), a
