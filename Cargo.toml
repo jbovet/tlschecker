@@ -19,7 +19,7 @@ openssl = { version = "0.10.82", features = ["vendored"] }
 # `foreign-types` provides `as_ptr()` on the `openssl` types. Both are already
 # in the tree through `openssl`; keep their versions in step with it.
 openssl-sys = "0.9.118"
-foreign-types = "0.3.2"
+foreign-types = "0.5.0"
 # Locates the OS trust store; needed because `openssl` is vendored, so its
 # compiled-in default cert paths do not exist on macOS (and vary on Linux).
 openssl-probe = "0.2.2"
