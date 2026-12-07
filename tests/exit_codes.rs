@@ -19,7 +19,7 @@ use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
 use openssl::rsa::Rsa;
-use openssl::ssl::{SslAcceptor, SslMethod};
+use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslMethod};
 use openssl::x509::extension::SubjectAlternativeName;
 use openssl::x509::{X509Builder, X509NameBuilder, X509};
 
@@ -102,11 +102,22 @@ fn spawn_server(identity: (X509, PKey<Private>)) -> u16 {
 /// Like [`spawn_server`], at an explicit OpenSSL security level when one is
 /// given. Level 0 lets a test serve a deliberately weak key: the default
 /// level refuses to load a 1024-bit RSA certificate at all.
-fn spawn_server_at_level((cert, key): (X509, PKey<Private>), security_level: Option<u32>) -> u16 {
+fn spawn_server_at_level(identity: (X509, PKey<Private>), security_level: Option<u32>) -> u16 {
+    spawn_server_with(identity, |acceptor| {
+        if let Some(level) = security_level {
+            acceptor.set_security_level(level);
+        }
+    })
+}
+
+/// A loopback server set up further by `configure` (protocol, ciphers, key
+/// exchange groups).
+fn spawn_server_with(
+    (cert, key): (X509, PKey<Private>),
+    configure: impl FnOnce(&mut SslAcceptorBuilder),
+) -> u16 {
     let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
-    if let Some(level) = security_level {
-        acceptor.set_security_level(level);
-    }
+    configure(&mut acceptor);
     acceptor.set_private_key(&key).unwrap();
     acceptor.set_certificate(&cert).unwrap();
     acceptor.check_private_key().unwrap();
@@ -431,6 +442,112 @@ fn test_weak_key_is_a_warning() {
         &host,
     ]);
     assert_exit(&output, 0);
+}
+
+#[test]
+#[cfg(ossl300)] // reading the DH group size needs OpenSSL 3 (vendored: 3.6)
+fn test_weak_key_exchange_is_a_warning() {
+    use openssl::dh::Dh;
+    use openssl::ssl::SslVersion;
+
+    // As in test_weak_key_is_a_warning: accept the loopback certificate's own
+    // findings so only the key exchange decides.
+    const ALLOW: &str = "self-signed,untrusted,misissuance";
+    let now = now();
+    // DHE-RSA suites need an RSA certificate.
+    let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+    let identity = make_cert_with_key(key, San::Ip("127.0.0.1"), now - 65 * DAY, now + 300 * DAY);
+
+    // TLS 1.2 DHE over a 1024-bit group. The client's default security level
+    // refuses it, so this also exercises the legacy retry.
+    let port = spawn_server_with(identity, |a| {
+        a.set_security_level(0);
+        a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+        a.set_cipher_list("DHE-RSA-AES128-GCM-SHA256").unwrap();
+        a.set_tmp_dh(&Dh::get_1024_160().unwrap()).unwrap();
+    });
+    let host = format!("127.0.0.1:{port}");
+    let output = check(&["--fail-on", "warning", "--allow", ALLOW, &host]);
+    assert_exit(&output, 1);
+    let out = stdout(&output);
+    assert!(out.contains("\"code\": \"weak-key-exchange\""), "{out}");
+    assert!(out.contains("\"method\": \"dhe\""), "{out}");
+    assert!(out.contains("\"bits\": 1024"), "{out}");
+    assert!(stderr(&output).contains("WEAK KEY EXCHANGE"));
+
+    let output = check(&[
+        "--fail-on",
+        "warning",
+        "--allow",
+        &format!("{ALLOW},weak-key-exchange"),
+        &host,
+    ]);
+    assert_exit(&output, 0);
+}
+
+#[test]
+#[cfg(ossl350)] // ML-KEM needs OpenSSL 3.5 (vendored: 3.6)
+fn test_pq_check_reports_a_classical_key_exchange_as_info() {
+    const ALLOW: &str = "self-signed,untrusted,misissuance";
+    let now = now();
+    let identity = || make_cert(San::Ip("127.0.0.1"), now - 65 * DAY, now + 300 * DAY);
+
+    // The default server offers X25519MLKEM768, which the client prefers.
+    let pq = valid_host();
+    let output = check(&["--pq-check", "--fail-on", "warning", "--allow", ALLOW, &pq]);
+    assert_exit(&output, 0);
+    let out = stdout(&output);
+    assert!(out.contains("\"group\": \"X25519MLKEM768\""), "{out}");
+    assert!(out.contains("\"post_quantum\": true"), "{out}");
+    assert!(!out.contains("classical-key-exchange"), "{out}");
+
+    // A server limited to x25519 is classical: reported with --pq-check...
+    let port = spawn_server_with(identity(), |a| a.set_groups_list("x25519").unwrap());
+    let classical = format!("127.0.0.1:{port}");
+    let output = check(&[
+        "--pq-check",
+        "--fail-on",
+        "warning",
+        "--allow",
+        ALLOW,
+        &classical,
+    ]);
+    // ...as Info, which never fails the run.
+    assert_exit(&output, 0);
+    let out = stdout(&output);
+    assert!(out.contains("\"post_quantum\": false"), "{out}");
+    assert!(
+        out.contains("\"code\": \"classical-key-exchange\""),
+        "{out}"
+    );
+    assert!(out.contains("\"severity\": \"info\""), "{out}");
+
+    // Without the flag the key exchange is still shown, but is no finding.
+    let output = check(&["--fail-on", "warning", "--allow", ALLOW, &classical]);
+    assert_exit(&output, 0);
+    let out = stdout(&output);
+    assert!(out.contains("\"post_quantum\": false"), "{out}");
+    assert!(!out.contains("classical-key-exchange"), "{out}");
+
+    // A server that takes only a group browsers do not offer is still
+    // checked (through the legacy retry) and is post-quantum.
+    let port = spawn_server_with(identity(), |a| {
+        a.set_groups_list("SecP384r1MLKEM1024").unwrap()
+    });
+    let mlkem1024 = format!("127.0.0.1:{port}");
+    let output = check(&[
+        "--pq-check",
+        "--fail-on",
+        "warning",
+        "--allow",
+        ALLOW,
+        &mlkem1024,
+    ]);
+    assert_exit(&output, 0);
+    let out = stdout(&output);
+    assert!(out.contains("\"group\": \"SecP384r1MLKEM1024\""), "{out}");
+    assert!(out.contains("\"post_quantum\": true"), "{out}");
+    assert!(!out.contains("classical-key-exchange"), "{out}");
 }
 
 #[test]

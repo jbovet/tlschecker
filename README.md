@@ -72,8 +72,8 @@ error: 4 host(s): 2 critical, 1 warning, 1 healthy, 0 not checked -> exit 1 (cer
 ```
 
 Add `--check-revocation` to ask each CA over OCSP (CRL as the fallback),
-`--hosts-file hosts.txt` or `-` (stdin) for long lists, and `--grade`, `--scan`
-or `--ct-check` for more (see [How to use](#how-to-use)).
+`--hosts-file hosts.txt` or `-` (stdin) for long lists, and `--grade`, `--scan`,
+`--ct-check` or `--pq-check` for more (see [How to use](#how-to-use)).
 
 **3. Script it.** `-o json` prints one versioned document, every host included
 — see [JSON output](#json-output):
@@ -133,7 +133,8 @@ per line, with blank lines and `#` comments ignored:
 
 The summary table (the non-interactive default) shows `Host | Days left |
 Issuer | Protocol | Revocation | Status` (plus `Grade` / `CT` when they ran);
-`--wide` adds the hours left and the cipher suite. `-o text` and `-o json`
+`--wide` adds the hours left, the cipher suite and the key exchange. `-o text`
+and `-o json`
 (also `--output`) carry every field.
 
 Shell completions: `tlschecker --completions bash|zsh|fish|elvish|powershell`,
@@ -264,8 +265,10 @@ there are none):
 | Intermediate expired or expiring | `expiring-intermediate` | Warning | `EXPIRING INTERMEDIATE` | yes |
 | Obsolete protocol negotiated, or supported (`--scan`) | `weak-protocol` | Warning | `WEAK PROTOCOL` | yes |
 | Weak cipher negotiated, or accepted (`--scan`) | `weak-cipher` | Warning | `WEAK CIPHER` | yes |
+| Weak key exchange negotiated (DHE < 2048, ECDHE < 224 bits) | `weak-key-exchange` | Warning | `WEAK KEY EXCHANGE` | yes |
 | Issuance best-practice violation | `misissuance` | Warning | `MISISSUANCE` | yes |
 | Not in public CT logs (`--ct-check`) | `not-in-ct` | Info | `NOT IN CT LOG` | yes |
+| Key exchange not post-quantum (`--pq-check`) | `classical-key-exchange` | Info | `NOT POST-QUANTUM` | yes |
 
 **Never a finding**, at any level: a revocation or CT check that came back
 `Unknown` (or was not requested), trust `Unknown` (no system CA bundle), and the
@@ -360,7 +363,10 @@ in input order — including hosts that could not be checked:
         { "code": "untrusted", "severity": "warning", "allowed": false,
           "message": "Certificate chain is not trusted: self-signed certificate" } ] },
       "connection": { "protocol": "TLSv1.3", "cipher": "TLS_AES_256_GCM_SHA384",
-                      "cipher_bits": 256, "alpn": null },
+                      "cipher_bits": 256, "alpn": null,
+                      "key_exchange": { "method": "ml_kem", "group": "X25519MLKEM768",
+                                        "bits": null, "post_quantum": true,
+                                        "forward_secrecy": true } },
       "certificate": {
         "subject": { "common_name": "example.com", "organization": null, "...": "..." },
         "issuer": { "common_name": "Example CA", "organization": null, "country": null },
@@ -414,6 +420,12 @@ in input order — including hosts that could not be checked:
   `chain` lists every certificate the server presented, leaf first, each with
   its own `key` (`null` if it could not be read), so a `weak-key` finding on an
   intermediate can be traced to its entry.
+- **`connection.key_exchange`** is the negotiated key exchange (see
+  [*Post-quantum key exchange*](#post-quantum-key-exchange)): `method`
+  (`ml_kem`, `ecdhe`, `dhe` or `rsa`), `group` as OpenSSL names it (`null` for
+  TLS 1.2 DHE and RSA key transport), `bits` of the server's ephemeral key
+  (`null` when unreadable, as for hybrid groups), and `post_quantum` /
+  `forward_secrecy`. The whole object is `null` when it could not be determined.
 - **Stability:** from `schema_version` 1 on, changes are additive (new keys).
   Renaming, removing or retyping a key bumps the version.
 
@@ -546,7 +558,9 @@ tlschecker_verdict{job="tlschecker"} == 2
 
 `tlschecker_below_min_validity` is unchanged: it is driven only by an explicit `--min-validity` and is `0` when that is unset.
 
-Descriptive, changeable metadata therefore lives on a dedicated info metric, `tlschecker_certificate_info` (constant value `1`), with labels `cipher`, `cipher_protocol_version`, `issuer`, and `grade` (`N/A` when grading did not run). Join it to the numeric metrics on `instance` in your queries, e.g.:
+`tlschecker_post_quantum_key_exchange` is `1` when the negotiated key exchange is post-quantum (ML-KEM) and `0` when it is classical; it is absent when the key exchange could not be determined.
+
+Descriptive, changeable metadata therefore lives on a dedicated info metric, `tlschecker_certificate_info` (constant value `1`), with labels `cipher`, `cipher_protocol_version`, `issuer`, `grade` (`N/A` when grading did not run) and `key_exchange` (e.g. `X25519MLKEM768 (post-quantum)`, `N/A` when unknown). Join it to the numeric metrics on `instance` in your queries, e.g.:
 
 ```promql
 tlschecker_days_before_expired * on(instance) group_left(grade, issuer) tlschecker_certificate_info
@@ -634,6 +648,56 @@ This performs a network request to an external service (crt.sh), so it is opt-in
 
 When `--ct-check` is used, the summary table gains a `CT` column (`✓`/`✗`/`?`); without it the column is hidden. Being absent from CT does **not** affect the status or the grade — many legitimate internal/private certificates are intentionally absent from public CT logs, so what that means is left to you rather than the grade.
 
+### Post-quantum key exchange
+
+Every check reports the key exchange the connection negotiated, read from the
+connection itself rather than guessed from the cipher suite name (a TLS 1.3
+suite such as `TLS_AES_256_GCM_SHA384` does not name one):
+
+```sh
+➜ tlschecker -o text google.com
+...
+Protocol: TLSv1.3
+Key exchange: X25519MLKEM768 (post-quantum)
+```
+
+It is shown in `text` output, the dashboard, `--wide`'s Key Exchange column,
+JSON (`connection.key_exchange`) and Prometheus. The forms are:
+
+- `X25519MLKEM768 (post-quantum)`: a group that includes ML-KEM (FIPS 203),
+  here the hybrid with X25519 that browsers and large sites deploy. It protects
+  the session key against "harvest now, decrypt later": traffic recorded today
+  stays confidential once a quantum computer can break classical key exchange.
+- `ECDHE x25519`, `ECDHE secp384r1`, `DHE ffdhe2048`, `DHE 2048-bit`:
+  classical, with forward secrecy.
+- `RSA (no forward secrecy)`: RSA key transport (TLS 1.2 and earlier); anyone
+  who later obtains the certificate's private key can decrypt recorded traffic.
+- `unknown`: OpenSSL did not report enough to tell. Never a finding.
+
+tlschecker offers the post-quantum hybrid first, as current browsers do, so a
+server that supports it is reported as post-quantum. A server that supports
+post-quantum only through a group browsers do not offer (`SecP256r1MLKEM768`,
+`SecP384r1MLKEM1024`, `MLKEM1024`), and also accepts a classical one, is
+reported as classical, since that is what browsers get; one that accepts
+nothing else is still checked, by a retry that offers every group, and is
+reported as post-quantum. Certificate signatures are
+classical everywhere; they are not part of this check, since a signature is
+verified when the connection is made and recording traffic gains nothing
+against it.
+
+A DHE group under 2048 bits (or a curve under 224 bits) is always a
+`WEAK KEY EXCHANGE` finding (Warning) and caps the grade at C. With `--pq-check`, a classical key exchange is also
+listed as an informational `NOT POST-QUANTUM` finding, to see which hosts still
+need to move:
+
+```sh
+➜ tlschecker --pq-check --hosts-file hosts.txt
+```
+
+Like `not-in-ct`, it affects neither the status nor the grade: post-quantum key
+exchange is still being rolled out, so its absence says where a host stands,
+not that it is misconfigured.
+
 ### Security Warnings
 
 In addition to revocation and grading, tlschecker surfaces certificate problems as security warnings in all output formats. Each is a finding with a severity (see [*Status & exit codes*](#status--exit-codes)):
@@ -648,10 +712,12 @@ In addition to revocation and grading, tlschecker surfaces certificate problems 
 - **Expiring intermediate** (Warning) — an intermediate certificate in the chain has expired or expires within 30 days
 - **Weak protocol** (Warning) — the connection negotiated an obsolete (SSLv3) or deprecated (TLS 1.0/1.1) protocol version, or, with `--scan`, the server still supports one
 - **Weak cipher** (Warning) — the connection negotiated a weak cipher suite (RC4, DES/3DES, NULL, EXPORT, anonymous, ...), or, with `--scan`, the server accepts one
+- **Weak key exchange** (Warning) — the connection negotiated a DHE group under 2048 bits (Logjam-era parameters) or an elliptic curve under 224 bits; caps the grade at C
 - **Misissuance** (Warning) — the leaf deviates from issuance best practice (see *Certificate Metadata*)
 - **Not in CT log** (Info, `--ct-check`) — the presented certificate was not found in any public Certificate Transparency log
+- **Not post-quantum** (Info, `--pq-check`) — the negotiated key exchange is classical (see *Post-quantum key exchange*)
 
-A hostname mismatch, an untrusted chain, an invalid chain signature, a weak key, support for an obsolete protocol (SSLv3/TLS 1.0), or acceptance of a weak cipher (scanned or negotiated) each cap the TLS grade at C, the same as a self-signed certificate.
+A hostname mismatch, an untrusted chain, an invalid chain signature, a weak key, a weak key exchange, support for an obsolete protocol (SSLv3/TLS 1.0), or acceptance of a weak cipher (scanned or negotiated) each cap the TLS grade at C, the same as a self-signed certificate.
 
 ### Troubleshooting Connection Issues
 

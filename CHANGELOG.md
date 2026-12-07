@@ -18,12 +18,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the text output's chain listing and in the dashboard explorer, and a `key`
   object (`algorithm`, `bits`; `null` if unreadable) on every JSON `chain`
   entry. Before, only the leaf's key was shown anywhere.
+- The negotiated key exchange is shown everywhere, read from the connection:
+  for example `X25519MLKEM768 (post-quantum)`, `ECDHE x25519`, `DHE 1024-bit`
+  or `RSA (no forward secrecy)`. It is a `Key exchange:` line in text output, a
+  line in the dashboard and its explorer, a Key Exchange column with `--wide`,
+  `connection.key_exchange` in JSON (`method`, `group`, `bits`,
+  `post_quantum`, `forward_secrecy`; additive, schema 1), and a
+  `tlschecker_post_quantum_key_exchange` gauge plus a `key_exchange` label on
+  `tlschecker_certificate_info` in Prometheus.
+- A `weak-key-exchange` finding (Warning, label `WEAK KEY EXCHANGE`) for a
+  negotiated DHE group under 2048 bits (or an elliptic curve under 224 bits).
+  Accept it with `--allow weak-key-exchange`.
+- `--pq-check` lists a classical key exchange as a `classical-key-exchange`
+  finding (Info, label `NOT POST-QUANTUM`). Like `not-in-ct`, it changes
+  neither the status nor the grade.
 
 ### Changed
 
 - A weak key caps the grade at C, like a weak cipher, and the Certificate Key
   Size reason says so. On its own, the key-size category left a 1024-bit RSA
   key on an otherwise modern server at A.
+- The Key Exchange grade category scores the negotiated key exchange when it
+  is known, rather than guessing from the cipher suite name: a TLS 1.3 FFDHE
+  group scores as DHE (80) instead of ECDHE (100), RSA key transport behind a
+  suite such as `AES256-GCM-SHA384` as RSA (30) instead of unknown (20), and a
+  DHE group under 2048 bits as weak (20), which also caps the grade at C.
+- The retry for servers that reject the first handshake now offers every key
+  exchange group, including the post-quantum ones browsers leave out, so a
+  server that accepts only `SecP384r1MLKEM1024` or `MLKEM1024` can be checked
+  instead of failing the handshake (exit 3).
 - A chain certificate without a Common Name is named by its subject DN in
   findings (e.g. `O=Legacy Trust, OU=Class 3 CA`) instead of `Unknown`.
 - An RSA-PSS key is named `RSA-PSS` instead of `Unknown`.
@@ -41,9 +64,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
-- Library only (the command line is not affected): `SecurityWarning` has a new
-  `WeakKey` variant, `grading::GradingInput` a new `has_weak_key` field, and
-  `Chain` new `key_algorithm` / `key_bits` fields.
+- Library only (the command line is not affected): `SecurityWarning` has new
+  `WeakKey`, `WeakKeyExchange` and `ClassicalKeyExchange` variants,
+  `grading::GradingInput` new `has_weak_key` and `key_exchange` fields, `Cipher`
+  a new `key_exchange` field (see the new `kex` module), and `Chain` new
+  `key_algorithm` / `key_bits` fields.
 
 ## [3.0.0] - 2026-10-16
 

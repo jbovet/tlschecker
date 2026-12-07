@@ -209,6 +209,8 @@ struct Connection {
     cipher: String,
     cipher_bits: i32,
     alpn: Option<String>,
+    /// `null` when the key exchange could not be determined.
+    key_exchange: Option<KeyExchange>,
 }
 
 impl From<&TLS> for Connection {
@@ -218,6 +220,33 @@ impl From<&TLS> for Connection {
             cipher: tls.cipher.name.clone(),
             cipher_bits: tls.cipher.bits,
             alpn: tls.cipher.alpn.clone(),
+            key_exchange: tls.cipher.key_exchange.as_ref().map(KeyExchange::from),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct KeyExchange {
+    /// `ml_kem`, `ecdhe`, `dhe` or `rsa`.
+    method: &'static str,
+    /// The group as OpenSSL names it (`X25519MLKEM768`, `x25519`,
+    /// `ffdhe2048`), `null` for TLS 1.2 DHE and RSA key transport.
+    group: Option<String>,
+    /// The server's ephemeral key size, `null` when unreadable (hybrid groups,
+    /// RSA key transport).
+    bits: Option<u32>,
+    post_quantum: bool,
+    forward_secrecy: bool,
+}
+
+impl From<&tlschecker::kex::KeyExchange> for KeyExchange {
+    fn from(kex: &tlschecker::kex::KeyExchange) -> Self {
+        KeyExchange {
+            method: kex.method.as_str(),
+            group: kex.group.clone(),
+            bits: kex.bits,
+            post_quantum: kex.is_post_quantum(),
+            forward_secrecy: kex.has_forward_secrecy(),
         }
     }
 }

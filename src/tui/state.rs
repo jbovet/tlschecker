@@ -883,6 +883,7 @@ mod tests {
                 protocol_version: "TLSv1.3".into(),
                 cipher_name: "TLS_AES_256_GCM_SHA384".into(),
                 cipher_bits: 256,
+                key_exchange: None,
                 cert_key_bits: 2048,
                 cert_key_algorithm: "RSA".into(),
                 is_expired: false,

@@ -15,7 +15,9 @@ use tlschecker::verdict::{classify, Severity};
 use tlschecker::{SecurityWarning, TLS};
 
 use super::state::{unverified_checks, App, ExportPrompt, FlashKind, OnDemand, Screen, Verdict};
-use crate::{ct_label, revocation_label, warning_label, HostOutcome, StatusLabel, Tone};
+use crate::{
+    ct_label, key_exchange_text, revocation_label, warning_label, HostOutcome, StatusLabel, Tone,
+};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
@@ -127,6 +129,20 @@ const UNVERIFIED: Style = Style::new().fg(Color::Yellow);
 /// longest key, which used to need an extra space of its own.
 fn fact_key(key: &str) -> Span<'static> {
     Span::styled(format!("{key:<11}"), DIM)
+}
+
+/// The negotiated key exchange, green when post-quantum and red when weak.
+fn key_exchange_span(tls: &TLS) -> Span<'static> {
+    match &tls.cipher.key_exchange {
+        Some(kex) if kex.weakness().is_some() => {
+            Span::styled(kex.label(), Style::new().fg(Color::Red))
+        }
+        Some(kex) if kex.is_post_quantum() => {
+            Span::styled(kex.label(), Style::new().fg(Color::Green))
+        }
+        Some(kex) => Span::raw(kex.label()),
+        None => Span::styled("unknown", DIM),
+    }
 }
 
 /// How an on-demand check in flight is shown in place of its status.
@@ -348,14 +364,6 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
         .unwrap_or(0);
     let ct = ct_label(tls);
     let ct_checking = checking(OnDemand::Ct);
-    let info_rows = 6 + u16::from(ct.is_some() || ct_checking);
-    let [info_area, gauge_area, grade_area, warn_area] = Layout::vertical([
-        Constraint::Length(info_rows),
-        Constraint::Length(1),
-        Constraint::Length(grade_rows),
-        Constraint::Min(0),
-    ])
-    .areas(inner);
 
     // Trust is always computed; show it red when the chain doesn't verify.
     let (trust_text, trust_style) = match &cert.trust {
@@ -377,6 +385,7 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
                 None => format!("{} · {}", tls.cipher.version, tls.cipher.name),
             }),
         ]),
+        Line::from(vec![fact_key("Exchange"), key_exchange_span(tls)]),
         Line::from(vec![
             fact_key("Issuer"),
             Span::raw(format!(
@@ -415,8 +424,18 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
         None => None,
     };
     if let Some(value) = ct_value {
-        info.insert(4, Line::from(vec![fact_key("CT"), value]));
+        // After Revocation, the other lookup.
+        let at = info.len() - 2;
+        info.insert(at, Line::from(vec![fact_key("CT"), value]));
     }
+    let info_rows = info.len() as u16;
+    let [info_area, gauge_area, grade_area, warn_area] = Layout::vertical([
+        Constraint::Length(info_rows),
+        Constraint::Length(1),
+        Constraint::Length(grade_rows),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
     frame.render_widget(Paragraph::new(info), info_area);
 
     // Lifetime gauge: how much of notBefore→notAfter has elapsed.
@@ -674,6 +693,7 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                 "Cipher Suite",
                 format!("{} ({}-bit)", tls.cipher.name, tls.cipher.bits),
             ));
+            lines.push(kv("Key Exchange", key_exchange_text(&tls.cipher)));
             if let Some(alpn) = &tls.cipher.alpn {
                 lines.push(kv("ALPN", alpn.clone()));
             }
@@ -1044,6 +1064,36 @@ mod tests {
     }
 
     #[test]
+    fn test_key_exchange_color_says_post_quantum_or_weak() {
+        let tls = make_test_tls(); // X25519MLKEM768
+        let app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(tls.clone())))],
+            &["pq.example"],
+        );
+        assert_eq!(fg_of(&app, "X25519MLKEM768 (post-quantum)"), Color::Green);
+
+        let mut weak = tls.clone();
+        weak.cipher.key_exchange = Some(tlschecker::kex::KeyExchange {
+            method: tlschecker::kex::KexMethod::Dhe,
+            group: None,
+            bits: Some(1024),
+        });
+        let app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(weak)))],
+            &["dhe.example"],
+        );
+        assert_eq!(fg_of(&app, "DHE 1024-bit"), Color::Red);
+
+        let mut unknown = tls;
+        unknown.cipher.key_exchange = None;
+        let app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(unknown)))],
+            &["unknown.example"],
+        );
+        assert!(render(&app).contains(&format!("{:<11}unknown", "Exchange")));
+    }
+
+    #[test]
     fn test_detail_pane_values_share_one_column() {
         let mut tls = make_test_tls();
         tls.certificate.revocation_status = tlschecker::RevocationStatus::Good;
@@ -1062,6 +1112,7 @@ mod tests {
         // (key, first characters of its value) for every line of the facts block.
         let facts = [
             ("Protocol", "TLSv1.3"),
+            ("Exchange", "X25519MLKEM768"),
             ("Issuer", "Test CA"),
             ("Key", "RSA"),
             ("Revocation", "Not revoked"),
@@ -1303,6 +1354,10 @@ mod tests {
                                                    // The chain entry's own key line (indented under its entry, unlike the
                                                    // leaf's "Key" fact).
         assert!(content.contains(&format!("  {:<22}RSA 2048-bit", "  Key")));
+        assert!(content.contains(&format!(
+            "  {:<22}X25519MLKEM768 (post-quantum)",
+            "Key Exchange"
+        )));
         assert!(content.contains("esc back")); // explorer footer
     }
 

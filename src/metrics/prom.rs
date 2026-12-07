@@ -13,6 +13,9 @@
 //!   `tlschecker::verdict::assess` result the CLI status and exit code use (gauge)
 //! - `tlschecker_below_min_validity` - Whether certificate is below the explicit
 //!   `--min-validity` threshold; always 0 when `--min-validity` is unset (gauge)
+//! - `tlschecker_post_quantum_key_exchange` - 1 if the negotiated key exchange is
+//!   post-quantum (ML-KEM), 0 if classical; absent when it could not be
+//!   determined (gauge)
 //!
 //! - `tlschecker_certificate_info` - Descriptive info metric (constant `1`), carrying
 //!   the cipher/issuer/grade labels (the standard Prometheus "info metric" pattern)
@@ -30,6 +33,8 @@
 //! - `cipher_protocol_version` - TLS protocol version
 //! - `issuer` - Certificate issuer organization
 //! - `grade` - TLS configuration grade letter (`N/A` when grading did not run)
+//! - `key_exchange` - Negotiated key exchange, e.g. `X25519MLKEM768 (post-quantum)`
+//!   or `ECDHE x25519` (`N/A` when it could not be determined)
 //!
 //! # Revocation Status Values
 //!
@@ -145,12 +150,22 @@ pub(crate) fn host_metric_families(
         },
     );
 
+    // Only exported when the key exchange is known: an unknown one is neither
+    // post-quantum nor classical.
+    if let Some(kex) = &tls.cipher.key_exchange {
+        register_gauge(
+            "tlschecker_post_quantum_key_exchange",
+            "1 if the negotiated key exchange is post-quantum (ML-KEM), 0 if classical",
+            if kex.is_post_quantum() { 1.0 } else { 0.0 },
+        );
+    }
+
     // Info metric (constant 1) carrying the descriptive, changeable labels. Keeping
     // these off the push grouping key is what prevents stale series from piling up in
     // the gateway when a cipher/issuer/grade changes between runs.
     let info = Opts::new(
         "tlschecker_certificate_info",
-        "TLS certificate metadata (constant 1); labels carry cipher/issuer/grade",
+        "TLS certificate metadata (constant 1); labels carry cipher/issuer/grade/key exchange",
     )
     .const_label("cipher", &tls.cipher.name)
     .const_label("cipher_protocol_version", &tls.cipher.version)
@@ -158,6 +173,13 @@ pub(crate) fn host_metric_families(
     .const_label(
         "grade",
         tls.grade.as_ref().map_or("N/A", |g| g.grade.as_str()),
+    )
+    .const_label(
+        "key_exchange",
+        tls.cipher
+            .key_exchange
+            .as_ref()
+            .map_or_else(|| "N/A".to_string(), |k| k.label()),
     );
     register(info, 1.0);
 
@@ -249,6 +271,11 @@ mod tests {
                 version: "TLSv1.3".to_string(),
                 bits: 256,
                 alpn: None,
+                key_exchange: Some(tlschecker::kex::KeyExchange {
+                    method: tlschecker::kex::KexMethod::MlKem,
+                    group: Some("X25519MLKEM768".to_string()),
+                    bits: None,
+                }),
             },
             certificate: CertificateInfo {
                 hostname: "test.example.com".to_string(),
@@ -384,6 +411,42 @@ mod tests {
         assert_eq!(labels.get("cipher_protocol_version"), Some(&"TLSv1.3"));
         assert_eq!(labels.get("issuer"), Some(&"Test CA"));
         assert_eq!(labels.get("grade"), Some(&"A"));
+        assert_eq!(
+            labels.get("key_exchange"),
+            Some(&"X25519MLKEM768 (post-quantum)")
+        );
+    }
+
+    #[test]
+    fn test_post_quantum_key_exchange_gauge() {
+        let mut tls = make_test_tls(); // X25519MLKEM768
+        assert_eq!(
+            gauge_value(&families(&tls, 0), "tlschecker_post_quantum_key_exchange"),
+            1.0
+        );
+        tls.cipher.key_exchange = Some(tlschecker::kex::KeyExchange {
+            method: tlschecker::kex::KexMethod::Ecdhe,
+            group: Some("x25519".to_string()),
+            bits: Some(253),
+        });
+        assert_eq!(
+            gauge_value(&families(&tls, 0), "tlschecker_post_quantum_key_exchange"),
+            0.0
+        );
+        // Unknown is neither: the gauge is absent and the label says N/A.
+        tls.cipher.key_exchange = None;
+        let families = families(&tls, 0);
+        assert!(!families
+            .iter()
+            .any(|f| f.name() == "tlschecker_post_quantum_key_exchange"));
+        let info = families
+            .iter()
+            .find(|f| f.name() == "tlschecker_certificate_info")
+            .unwrap();
+        assert!(info.get_metric()[0]
+            .get_label()
+            .iter()
+            .any(|l| l.name() == "key_exchange" && l.value() == "N/A"));
     }
 
     #[test]

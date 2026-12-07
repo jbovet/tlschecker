@@ -17,10 +17,13 @@
 //!   the checked name, or inside the critical expiry window.
 //! - **Warning** — the outcome depends on the client or its trust store, or
 //!   security is weakened: self-signed, untrusted chain (private CAs are
-//!   legitimate), chain defects, weak algorithms or keys, issuance problems,
+//!   legitimate), chain defects, weak algorithms, keys or key exchanges,
+//!   issuance problems,
 //!   or inside the warning expiry window.
-//! - **Info** — informational only. The one Info finding is `not-in-ct`, since
-//!   private certificates are routinely absent from public CT logs.
+//! - **Info** — informational only: `not-in-ct`, since private certificates
+//!   are routinely absent from public CT logs, and `classical-key-exchange`,
+//!   since post-quantum key exchange is still being rolled out. Both are only
+//!   produced on request (`--ct-check`, `--pq-check`).
 //!
 //! | Source | Code | Severity | Label | Allowable |
 //! |---|---|---|---|---|
@@ -39,8 +42,10 @@
 //! | `ExpiringIntermediate` | `expiring-intermediate` | Warning | `EXPIRING INTERMEDIATE` | yes |
 //! | `WeakProtocol` | `weak-protocol` | Warning | `WEAK PROTOCOL` | yes |
 //! | `WeakCipher` | `weak-cipher` | Warning | `WEAK CIPHER` | yes |
+//! | `WeakKeyExchange` | `weak-key-exchange` | Warning | `WEAK KEY EXCHANGE` | yes |
 //! | `CertificateMisissuance` | `misissuance` | Warning | `MISISSUANCE` | yes |
 //! | `NotInCertificateTransparency` | `not-in-ct` | Info | `NOT IN CT LOG` | yes |
+//! | `ClassicalKeyExchange` | `classical-key-exchange` | Info | `NOT POST-QUANTUM` | yes |
 //!
 //! # Expiry windows
 //!
@@ -187,10 +192,15 @@ pub enum FindingCode {
     WeakProtocol,
     /// A weak cipher suite: negotiated, or accepted (`--scan`).
     WeakCipher,
+    /// The negotiated key exchange is too small to be safe (DHE below 2048
+    /// bits, ECDHE below 224).
+    WeakKeyExchange,
     /// The leaf deviates from issuance best practice.
     Misissuance,
     /// The leaf was not found in public Certificate Transparency logs.
     NotInCt,
+    /// The negotiated key exchange is not post-quantum (`--pq-check`).
+    ClassicalKeyExchange,
 }
 
 impl FindingCode {
@@ -210,8 +220,10 @@ impl FindingCode {
         FindingCode::ExpiringIntermediate,
         FindingCode::WeakProtocol,
         FindingCode::WeakCipher,
+        FindingCode::WeakKeyExchange,
         FindingCode::Misissuance,
         FindingCode::NotInCt,
+        FindingCode::ClassicalKeyExchange,
     ];
 
     /// Kebab-case identifier, identical to the serde form and to the value
@@ -232,8 +244,10 @@ impl FindingCode {
             FindingCode::ExpiringIntermediate => "expiring-intermediate",
             FindingCode::WeakProtocol => "weak-protocol",
             FindingCode::WeakCipher => "weak-cipher",
+            FindingCode::WeakKeyExchange => "weak-key-exchange",
             FindingCode::Misissuance => "misissuance",
             FindingCode::NotInCt => "not-in-ct",
+            FindingCode::ClassicalKeyExchange => "classical-key-exchange",
         }
     }
 
@@ -255,8 +269,10 @@ impl FindingCode {
             FindingCode::ExpiringIntermediate => "EXPIRING INTERMEDIATE",
             FindingCode::WeakProtocol => "WEAK PROTOCOL",
             FindingCode::WeakCipher => "WEAK CIPHER",
+            FindingCode::WeakKeyExchange => "WEAK KEY EXCHANGE",
             FindingCode::Misissuance => "MISISSUANCE",
             FindingCode::NotInCt => "NOT IN CT LOG",
+            FindingCode::ClassicalKeyExchange => "NOT POST-QUANTUM",
         }
     }
 
@@ -371,8 +387,12 @@ pub fn classify(w: &SecurityWarning) -> (FindingCode, Severity) {
         }
         SecurityWarning::WeakProtocol(_) => (FindingCode::WeakProtocol, Severity::Warning),
         SecurityWarning::WeakCipher(_) => (FindingCode::WeakCipher, Severity::Warning),
+        SecurityWarning::WeakKeyExchange(_) => (FindingCode::WeakKeyExchange, Severity::Warning),
         SecurityWarning::CertificateMisissuance(_) => (FindingCode::Misissuance, Severity::Warning),
         SecurityWarning::NotInCertificateTransparency(_) => (FindingCode::NotInCt, Severity::Info),
+        SecurityWarning::ClassicalKeyExchange(_) => {
+            (FindingCode::ClassicalKeyExchange, Severity::Info)
+        }
     }
 }
 
@@ -742,8 +762,18 @@ mod tests {
                 Severity::Warning,
             ),
             (
+                SecurityWarning::WeakKeyExchange(s()),
+                FindingCode::WeakKeyExchange,
+                Severity::Warning,
+            ),
+            (
                 SecurityWarning::NotInCertificateTransparency(s()),
                 FindingCode::NotInCt,
+                Severity::Info,
+            ),
+            (
+                SecurityWarning::ClassicalKeyExchange(s()),
+                FindingCode::ClassicalKeyExchange,
                 Severity::Info,
             ),
             (
@@ -1134,7 +1164,7 @@ mod tests {
     // 17
     #[test]
     fn test_finding_code_strings() {
-        assert_eq!(FindingCode::ALL.len(), 16);
+        assert_eq!(FindingCode::ALL.len(), 18);
         for code in FindingCode::ALL {
             assert_eq!(code.as_str().parse::<FindingCode>(), Ok(*code));
             assert_eq!(
@@ -1168,6 +1198,11 @@ mod tests {
         assert_eq!(FindingCode::WeakSignature.label(), "WEAK ALGORITHM");
         assert_eq!(FindingCode::WeakKey.label(), "WEAK KEY");
         assert_eq!(FindingCode::NotInCt.label(), "NOT IN CT LOG");
+        assert_eq!(FindingCode::WeakKeyExchange.label(), "WEAK KEY EXCHANGE");
+        assert_eq!(
+            FindingCode::ClassicalKeyExchange.label(),
+            "NOT POST-QUANTUM"
+        );
     }
 
     // 18
