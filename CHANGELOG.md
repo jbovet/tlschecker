@@ -6,10 +6,44 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- A `weak-key` finding (Warning, label `WEAK KEY`) for a certificate or
+  intermediate with an RSA or DSA key under 2048 bits or an EC key under 224
+  bits. A 1024-bit RSA certificate used to pass as Healthy: the key size only
+  lowered the grade, and the grade never sets the status. A root the server
+  sends is not checked, since clients use their own copy. Accept it with
+  `--allow weak-key`.
+- Each certificate in the chain now shows its public key: a `Key:` line in
+  the text output's chain listing and in the dashboard explorer, and a `key`
+  object (`algorithm`, `bits`; `null` if unreadable) on every JSON `chain`
+  entry. Before, only the leaf's key was shown anywhere.
+
 ### Changed
 
+- A weak key caps the grade at C, like a weak cipher, and the Certificate Key
+  Size reason says so. On its own, the key-size category left a 1024-bit RSA
+  key on an otherwise modern server at A.
+- A chain certificate without a Common Name is named by its subject DN in
+  findings (e.g. `O=Legacy Trust, OU=Class 3 CA`) instead of `Unknown`.
+- An RSA-PSS key is named `RSA-PSS` instead of `Unknown`.
 - The Docker image is now built with Rust 1.100.1 (was 1.98). The MSRV stays
   at 1.88.0.
+
+### Fixed
+
+- A leaf signed with SHA-1 or MD5 was reported twice as `weak-signature`.
+- A self-signed root the server sends was reported as `weak-signature` for its
+  own SHA-1 signature, which no client checks. Roots are now skipped, as they
+  already were for `expiring-intermediate`.
+- An intermediate the server sends twice was reported twice
+  (`expiring-intermediate`).
+
+### Breaking
+
+- Library only (the command line is not affected): `SecurityWarning` has a new
+  `WeakKey` variant, `grading::GradingInput` a new `has_weak_key` field, and
+  `Chain` new `key_algorithm` / `key_bits` fields.
 
 ## [3.0.0] - 2026-10-16
 

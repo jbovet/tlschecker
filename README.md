@@ -260,6 +260,7 @@ there are none):
 | Issuer missing from the chain | `incomplete-chain` | Warning | `INCOMPLETE CHAIN` | yes |
 | Chain not in issuer order | `invalid-chain-order` | Warning | `INVALID CHAIN ORDER` | yes |
 | SHA-1 / MD5 signature | `weak-signature` | Warning | `WEAK ALGORITHM` | yes |
+| Key too small (RSA/DSA < 2048, EC < 224 bits) | `weak-key` | Warning | `WEAK KEY` | yes |
 | Intermediate expired or expiring | `expiring-intermediate` | Warning | `EXPIRING INTERMEDIATE` | yes |
 | Obsolete protocol negotiated, or supported (`--scan`) | `weak-protocol` | Warning | `WEAK PROTOCOL` | yes |
 | Weak cipher negotiated, or accepted (`--scan`) | `weak-cipher` | Warning | `WEAK CIPHER` | yes |
@@ -374,7 +375,8 @@ in input order — including hosts that could not be checked:
         "revocation": { "status": "not_checked", "reason": null, "detail": null },
         "urls": { "ocsp": [], "ca_issuers": [], "crl": [] },
         "chain": [ { "subject": "example.com", "issuer": "Example CA",
-                     "not_before": "…", "not_after": "…", "…": "…" } ],
+                     "not_before": "…", "not_after": "…",
+                     "key": { "algorithm": "RSA", "bits": 2048 }, "…": "…" } ],
         "…": "…"
       },
       "grade": null,
@@ -409,7 +411,9 @@ in input order — including hosts that could not be checked:
 - **`status`** is the same verdict and findings the summary, dashboard,
   Prometheus and exit code use (see *Status & exit codes*).
 - **Timestamps** are RFC 3339 UTC strings with the Unix seconds alongside;
-  `chain` lists every certificate the server presented, leaf first.
+  `chain` lists every certificate the server presented, leaf first, each with
+  its own `key` (`null` if it could not be read), so a `weak-key` finding on an
+  intermediate can be traced to its entry.
 - **Stability:** from `schema_version` 1 on, changes are additive (new keys).
   Renaming, removing or retyping a key bumps the version.
 
@@ -636,7 +640,8 @@ In addition to revocation and grading, tlschecker surfaces certificate problems 
 
 - **Hostname mismatch** (Critical) — the certificate is not valid for the hostname you checked (no matching SAN, with wildcard support, or Common Name)
 - **Untrusted** (Warning) — the chain does not build to a system root (see *Trust Validation*)
-- **Weak signature algorithm** (Warning) — the certificate or a chain certificate is signed with SHA-1 or MD5
+- **Weak signature algorithm** (Warning) — the certificate or an intermediate is signed with SHA-1 or MD5 (a root the server sends is not checked: clients never verify a trust anchor's own signature)
+- **Weak key** (Warning) — the certificate or an intermediate has an RSA or DSA key under 2048 bits or an EC key under 224 bits; caps the grade at C. A root the server sends is not checked, since clients use their own copy
 - **Incomplete chain** (Warning) — the certificate's issuer was not found in the presented chain
 - **Invalid chain order** (Warning) — the chain is not in issuer order (each certificate should be followed by the one that issued it)
 - **Invalid chain signature** (Warning) — a presented certificate is not validly signed by the issuer found for it in the chain (forged or corrupted certificate); caps the grade at C
@@ -646,7 +651,7 @@ In addition to revocation and grading, tlschecker surfaces certificate problems 
 - **Misissuance** (Warning) — the leaf deviates from issuance best practice (see *Certificate Metadata*)
 - **Not in CT log** (Info, `--ct-check`) — the presented certificate was not found in any public Certificate Transparency log
 
-A hostname mismatch, an untrusted chain, an invalid chain signature, support for an obsolete protocol (SSLv3/TLS 1.0), or acceptance of a weak cipher (scanned or negotiated) each cap the TLS grade at C, the same as a self-signed certificate.
+A hostname mismatch, an untrusted chain, an invalid chain signature, a weak key, support for an obsolete protocol (SSLv3/TLS 1.0), or acceptance of a weak cipher (scanned or negotiated) each cap the TLS grade at C, the same as a self-signed certificate.
 
 ### Troubleshooting Connection Issues
 

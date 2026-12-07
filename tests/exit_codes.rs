@@ -18,6 +18,7 @@ use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
+use openssl::rsa::Rsa;
 use openssl::ssl::{SslAcceptor, SslMethod};
 use openssl::x509::extension::SubjectAlternativeName;
 use openssl::x509::{X509Builder, X509NameBuilder, X509};
@@ -50,7 +51,16 @@ enum San {
 fn make_cert(san: San, not_before: i64, not_after: i64) -> (X509, PKey<Private>) {
     let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
     let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    make_cert_with_key(key, san, not_before, not_after)
+}
 
+/// Like [`make_cert`], for a caller-chosen key.
+fn make_cert_with_key(
+    key: PKey<Private>,
+    san: San,
+    not_before: i64,
+    not_after: i64,
+) -> (X509, PKey<Private>) {
     let mut name = X509NameBuilder::new().unwrap();
     name.append_entry_by_text("CN", "tlschecker test").unwrap();
     let name = name.build();
@@ -85,8 +95,18 @@ fn make_cert(san: San, not_before: i64, not_after: i64) -> (X509, PKey<Private>)
 /// Serves `cert` on a loopback port until the test process exits, and
 /// returns the port. Handshakes are served one at a time on a detached
 /// thread — enough for one check per host.
-fn spawn_server((cert, key): (X509, PKey<Private>)) -> u16 {
+fn spawn_server(identity: (X509, PKey<Private>)) -> u16 {
+    spawn_server_at_level(identity, None)
+}
+
+/// Like [`spawn_server`], at an explicit OpenSSL security level when one is
+/// given. Level 0 lets a test serve a deliberately weak key: the default
+/// level refuses to load a 1024-bit RSA certificate at all.
+fn spawn_server_at_level((cert, key): (X509, PKey<Private>), security_level: Option<u32>) -> u16 {
     let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    if let Some(level) = security_level {
+        acceptor.set_security_level(level);
+    }
     acceptor.set_private_key(&key).unwrap();
     acceptor.set_certificate(&cert).unwrap();
     acceptor.check_private_key().unwrap();
@@ -377,6 +397,40 @@ fn test_private_ca_certificate_passes_by_default() {
     let output = check(&["--fail-on", "warning", &host]);
     assert_exit(&output, 1);
     assert!(stderr(&output).contains("SELF-SIGNED"));
+}
+
+#[test]
+fn test_weak_key_is_a_warning() {
+    // The loopback certificate's own findings (self-signed, untrusted or
+    // trust unknown, misissuance), accepted so only the key decides.
+    const ALLOW: &str = "self-signed,untrusted,misissuance";
+
+    // Control: with a strong key, nothing is left once those are allowed...
+    let output = check(&["--fail-on", "warning", "--allow", ALLOW, &valid_host()]);
+    assert_exit(&output, 0);
+
+    // ...while a 1024-bit RSA key is a Warning on its own.
+    let now = now();
+    let key = PKey::from_rsa(Rsa::generate(1024).unwrap()).unwrap();
+    let port = spawn_server_at_level(
+        make_cert_with_key(key, San::Ip("127.0.0.1"), now - 65 * DAY, now + 300 * DAY),
+        Some(0),
+    );
+    let host = format!("127.0.0.1:{port}");
+    let output = check(&["--fail-on", "warning", "--allow", ALLOW, &host]);
+    assert_exit(&output, 1);
+    assert!(stdout(&output).contains("\"code\": \"weak-key\""));
+    assert!(stderr(&output).contains("WEAK KEY"));
+
+    // ...and it is the only thing left: accepting it too passes the run.
+    let output = check(&[
+        "--fail-on",
+        "warning",
+        "--allow",
+        &format!("{ALLOW},weak-key"),
+        &host,
+    ]);
+    assert_exit(&output, 0);
 }
 
 #[test]

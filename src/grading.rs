@@ -41,6 +41,9 @@ pub struct GradingInput {
     pub is_self_signed: bool,
     pub has_incomplete_chain: bool,
     pub has_weak_signature: bool,
+    /// The leaf or an intermediate has a public key below the safe minimum
+    /// (RSA/DSA < 2048 bits, EC < 224 bits).
+    pub has_weak_key: bool,
     pub has_hostname_mismatch: bool,
     /// A presented certificate's signature does not verify against the key of
     /// the issuer found for it in the chain.
@@ -196,9 +199,9 @@ fn score_to_letter(score: u8) -> String {
 const CAP_NEGOTIATED_OBSOLETE_PROTOCOL: u8 = 54; // D max
 
 /// Ceiling applied for trust problems (self-signed, untrusted chain, hostname
-/// mismatch, invalid chain signature) and for
-/// scan-/negotiation-discovered weaknesses (obsolete protocol support, weak
-/// cipher).
+/// mismatch, invalid chain signature), for a weak key in the leaf or an
+/// intermediate, and for scan-/negotiation-discovered weaknesses (obsolete
+/// protocol support, weak cipher).
 ///
 /// Set to the top of the C band in [`score_to_letter`] so the cap means
 /// "C at best" — keep this in lockstep with that band if it ever changes.
@@ -222,12 +225,22 @@ const CAP_TRUST_OR_WEAKNESS: u8 = 69; // C max
 ///   the grade honest when no system trust store is available (trust `Unknown`)
 /// - Accepts a weak cipher (negotiated, or discovered via `--scan`) or supports
 ///   an obsolete protocol (SSLv3/TLS 1.0, via `--scan`): score capped at 69 (C max)
+/// - Weak key in the leaf or an intermediate (RSA/DSA < 2048 bits, EC < 224
+///   bits): score capped at 69 (C max). The key-size category already scores
+///   the leaf low, but at 15% weight that alone leaves a 1024-bit RSA leaf on
+///   an otherwise modern server at A (91), and an intermediate's key is not
+///   scored at all
 pub fn calculate_grade(input: &GradingInput) -> TLSGrade {
     let (protocol_score, protocol_reason) = score_protocol(&input.protocol_version);
     let (cipher_score, cipher_reason) = score_cipher_bits(input.cipher_bits);
     let (kex_score, kex_reason) = score_key_exchange(&input.cipher_name);
-    let (key_size_score, key_size_reason) =
+    let (key_size_score, mut key_size_reason) =
         score_cert_key_size(input.cert_key_bits, &input.cert_key_algorithm);
+    if input.has_weak_key {
+        // The category scores only the leaf, so without this a weak
+        // intermediate would cap the grade with nothing saying why.
+        key_size_reason.push_str("; weak key in the chain caps the grade at C");
+    }
     let (trust_score, trust_reason) = score_certificate_trust(input);
 
     let categories = vec![
@@ -287,6 +300,9 @@ pub fn calculate_grade(input: &GradingInput) -> TLSGrade {
     if input.supports_obsolete_protocol || input.accepts_weak_cipher {
         composite = composite.min(CAP_TRUST_OR_WEAKNESS);
     }
+    if input.has_weak_key {
+        composite = composite.min(CAP_TRUST_OR_WEAKNESS);
+    }
 
     let grade = score_to_letter(composite);
 
@@ -312,6 +328,7 @@ mod tests {
             is_self_signed: false,
             has_incomplete_chain: false,
             has_weak_signature: false,
+            has_weak_key: false,
             has_hostname_mismatch: false,
             has_invalid_chain_signature: false,
             supports_obsolete_protocol: false,
@@ -806,6 +823,49 @@ mod tests {
             "negotiated weak cipher should cap at C (69), got {}",
             grade.score
         );
+    }
+
+    #[test]
+    fn test_weak_key_caps_at_c() {
+        // The key-size category alone barely dents a modern configuration:
+        // a 1024-bit RSA leaf still scores A...
+        let uncapped = calculate_grade(&make_input(|i| i.cert_key_bits = 1024));
+        assert_eq!(uncapped.score, 91);
+        assert_eq!(uncapped.grade, "A");
+
+        // ...so the weak-key finding caps it at the top of the C band.
+        let capped = calculate_grade(&make_input(|i| {
+            i.cert_key_bits = 1024;
+            i.has_weak_key = true;
+        }));
+        assert_eq!(capped.score, 69);
+        assert_eq!(capped.grade, "C");
+
+        // A weak intermediate key is not scored by the key-size category (it
+        // only sees the leaf), so the cap is what moves the grade, and the
+        // category's reason is what explains it.
+        let weak_intermediate = calculate_grade(&make_input(|i| {
+            i.cert_key_bits = 4096;
+            i.has_weak_key = true;
+        }));
+        assert_eq!(weak_intermediate.grade, "C");
+        let key_size = weak_intermediate
+            .categories
+            .iter()
+            .find(|c| c.category == "Certificate Key Size")
+            .unwrap();
+        assert_eq!(key_size.score, 100);
+        assert_eq!(
+            key_size.reason,
+            "RSA 4096-bit - Excellent; weak key in the chain caps the grade at C"
+        );
+
+        // Without a weak key the reason is unchanged.
+        let strong = calculate_grade(&make_input(|i| i.cert_key_bits = 4096));
+        assert!(strong
+            .categories
+            .iter()
+            .all(|c| !c.reason.contains("weak key")));
     }
 
     #[test]

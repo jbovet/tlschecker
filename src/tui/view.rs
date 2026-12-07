@@ -709,6 +709,7 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                         format!("{} → {}", link.valid_from, link.valid_to),
                     ));
                     lines.push(kv("  Signature", link.signature_algorithm.clone()));
+                    lines.push(kv("  Key", link.key_label()));
                 }
             }
 
@@ -1299,6 +1300,9 @@ mod tests {
         assert!(content.contains("http://c.example.com/ca.crl")); // CRL distribution point
         assert!(content.contains("www.example.com")); // SAN entry
         assert!(content.contains("Test CA Root")); // chain issuer
+                                                   // The chain entry's own key line (indented under its entry, unlike the
+                                                   // leaf's "Key" fact).
+        assert!(content.contains(&format!("  {:<22}RSA 2048-bit", "  Key")));
         assert!(content.contains("esc back")); // explorer footer
     }
 
