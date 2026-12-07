@@ -1102,6 +1102,35 @@ fn scan_accepts_weak_key_exchange(scan: &probe::TlsScan) -> bool {
     accepted_key_exchanges(scan).any(|k| k.weakness().is_some())
 }
 
+/// What a scan says about a classical connection's way to post-quantum key
+/// exchange: [`kex::BROWSER_PQ_GROUP`] accepted but not chosen (a preference
+/// to change), or only groups browsers do not offer (a group to enable).
+/// `None` when the scan found no post-quantum group.
+fn scanned_pq_hint(scan: &probe::TlsScan) -> Option<String> {
+    let mut accepted_pq: Vec<&str> = Vec::new();
+    for group in accepted_key_exchanges(scan)
+        .filter(|k| k.is_post_quantum())
+        .filter_map(|k| k.group.as_deref())
+    {
+        if !accepted_pq.contains(&group) {
+            accepted_pq.push(group);
+        }
+    }
+    if accepted_pq.contains(&kex::BROWSER_PQ_GROUP) {
+        Some(format!(
+            "the server also accepts {} but prefers the classical group",
+            kex::BROWSER_PQ_GROUP
+        ))
+    } else if !accepted_pq.is_empty() {
+        Some(format!(
+            "the server also accepts {}, which browsers do not offer",
+            accepted_pq.join(", ")
+        ))
+    } else {
+        None
+    }
+}
+
 /// Derives security warnings from the connection that was actually
 /// negotiated: an obsolete (SSLv2/SSLv3) or deprecated (TLS 1.0/1.1) protocol
 /// version, a weak cipher suite ([`is_weak_cipher`]), or a weak key exchange
@@ -2190,14 +2219,19 @@ impl TLS {
     /// nothing, like an unknown CT status. Calling it again adds no second
     /// warning.
     ///
-    /// Call it after [`TLS::apply_scan`]: when the scan found the server
-    /// accepting a post-quantum group, the message says so, since the fix is
-    /// then the server's group preference ([`kex::BROWSER_PQ_GROUP`] accepted
-    /// but not chosen) or the group itself (only groups browsers do not offer).
+    /// The message says what stands in the way when it can tell: a protocol
+    /// older than TLS 1.3, which no post-quantum group supports; otherwise,
+    /// after [`TLS::apply_scan`] (so call it after that), a post-quantum group
+    /// the scan found the server accepting, since the fix is then the
+    /// server's group preference ([`kex::BROWSER_PQ_GROUP`] accepted but not
+    /// chosen) or the group itself (only groups browsers do not offer).
     ///
-    /// Informational, and the grade is unchanged: post-quantum key exchange is
-    /// still being rolled out, so its absence says where a host stands rather
-    /// than that it is misconfigured.
+    /// The severity is the verdict's business: Info, or Warning under
+    /// [`verdict::VerdictPolicy::require_pq`].
+    ///
+    /// The grade is unchanged: post-quantum key exchange is still being rolled
+    /// out, so its absence says where a host stands rather than that it is
+    /// misconfigured.
     pub fn apply_pq_check(&mut self) {
         let Some(kex) = &self.cipher.key_exchange else {
             return;
@@ -2214,28 +2248,19 @@ impl TLS {
             "Connection negotiated classical key exchange {}: traffic recorded now could be decrypted by a future quantum computer",
             kex.label()
         );
-        let mut accepted_pq: Vec<&str> = Vec::new();
-        for group in self
-            .scan
-            .iter()
-            .flat_map(accepted_key_exchanges)
-            .filter(|k| k.is_post_quantum())
-            .filter_map(|k| k.group.as_deref())
-        {
-            if !accepted_pq.contains(&group) {
-                accepted_pq.push(group);
-            }
-        }
-        if accepted_pq.contains(&kex::BROWSER_PQ_GROUP) {
-            message.push_str(&format!(
-                "; the server also accepts {} but prefers the classical group",
-                kex::BROWSER_PQ_GROUP
-            ));
-        } else if !accepted_pq.is_empty() {
-            message.push_str(&format!(
-                "; the server also accepts {}, which browsers do not offer",
-                accepted_pq.join(", ")
-            ));
+        // Every post-quantum group is TLS 1.3 only, so an older protocol is
+        // the first thing to fix; otherwise the scan may name the fix.
+        let hint = if self.cipher.version != "TLSv1.3" {
+            Some(format!(
+                "post-quantum key exchange needs TLS 1.3, and the connection used {}",
+                self.cipher.version
+            ))
+        } else {
+            self.scan.as_ref().and_then(scanned_pq_hint)
+        };
+        if let Some(hint) = hint {
+            message.push_str("; ");
+            message.push_str(&hint);
         }
         warnings.push(SecurityWarning::ClassicalKeyExchange(message));
     }
@@ -5382,6 +5407,31 @@ mod tests {
             vec![],
         ));
         assert_eq!(tls.grade.as_ref().unwrap().grade, "C");
+    }
+
+    #[test]
+    fn test_apply_pq_check_says_tls_1_3_comes_first() {
+        let mut tls = make_test_tls();
+        tls.cipher.version = "TLSv1.2".to_string();
+        tls.cipher.key_exchange =
+            Some(kex(crate::kex::KexMethod::Ecdhe, Some("x25519"), Some(253)));
+        // A scan cannot add anything once the protocol rules it out.
+        tls.scan = Some(kex_scan(
+            vec![],
+            vec![kex(
+                crate::kex::KexMethod::MlKem,
+                Some("X25519MLKEM768"),
+                None,
+            )],
+        ));
+        tls.apply_pq_check();
+        let message = tls.certificate.security_warnings.last().unwrap().message();
+        assert!(
+            message.ends_with(
+                "future quantum computer; post-quantum key exchange needs TLS 1.3, and the connection used TLSv1.2"
+            ),
+            "{message}"
+        );
     }
 
     #[test]

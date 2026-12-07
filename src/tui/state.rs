@@ -116,8 +116,8 @@ pub struct App {
     pub flash: Option<Flash>,
     /// On-demand checks in flight, by host index.
     pub running: HashSet<(usize, OnDemand)>,
-    /// The run's policy (`--min-validity`, `--allow`), so the dashboard reads
-    /// the same verdicts as the CLI output and the exit code.
+    /// The run's policy (`--min-validity`, `--allow`, `--require-pq`), so the
+    /// dashboard reads the same verdicts as the CLI output and the exit code.
     pub policy: VerdictPolicy,
 }
 

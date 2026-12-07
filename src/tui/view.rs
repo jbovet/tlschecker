@@ -11,7 +11,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use tlschecker::verdict::{classify, Severity};
+use tlschecker::verdict::{classify_under, Severity};
 use tlschecker::{SecurityWarning, TLS};
 
 use super::state::{unverified_checks, App, ExportPrompt, FlashKind, OnDemand, Screen, Verdict};
@@ -35,7 +35,8 @@ fn severity_mark(severity: Severity) -> (&'static str, Style) {
 /// explorer's left margin (the fleet pane has none).
 fn warning_line(app: &App, warning: &SecurityWarning, indent: &str) -> Line<'static> {
     let (kind, msg) = warning_label(warning);
-    let (mark, style) = severity_mark(classify(warning).1);
+    // Under the run's policy, so `--require-pq` shows a warning mark.
+    let (mark, style) = severity_mark(classify_under(warning, &app.policy).1);
     let mut spans = vec![
         Span::styled(format!("{indent}{mark} {kind}: "), style),
         Span::raw(msg.to_string()),
@@ -1582,6 +1583,38 @@ mod tests {
         let explorer = render_sized(&app, 110, 70);
         assert!(explorer.contains("  ⚠ INCOMPLETE CHAIN: issuer missing (allowed)"));
         assert!(explorer.contains("  · NOT IN CT LOG: not logged"));
+    }
+
+    #[test]
+    fn test_require_pq_marks_a_classical_key_exchange_as_a_warning() {
+        let classical = || {
+            let mut tls = make_test_tls();
+            tls.certificate.security_warnings =
+                vec![tlschecker::SecurityWarning::ClassicalKeyExchange(
+                    "classical x25519".to_string(),
+                )];
+            tls
+        };
+        let labels = ["pq.example".to_string()];
+
+        let mut app = App::with_policy(&labels, tlschecker::verdict::VerdictPolicy::default());
+        app.record(0, HostOutcome::Checked(Box::new(classical())));
+        let content = render(&app);
+        assert!(content.contains("· NOT POST-QUANTUM: classical x25519"));
+        assert!(content.contains("1 healthy"));
+
+        let mut app = App::with_policy(
+            &labels,
+            tlschecker::verdict::VerdictPolicy {
+                require_pq: true,
+                ..Default::default()
+            },
+        );
+        app.record(0, HostOutcome::Checked(Box::new(classical())));
+        let content = render(&app);
+        // The mark agrees with the verdict it causes.
+        assert!(content.contains("⚠ NOT POST-QUANTUM: classical x25519"));
+        assert!(content.contains("1 warning"));
     }
 
     #[test]

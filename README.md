@@ -268,7 +268,7 @@ there are none):
 | Weak key exchange negotiated, or accepted (`--scan`) (DHE < 2048, ECDHE < 224 bits) | `weak-key-exchange` | Warning | `WEAK KEY EXCHANGE` | yes |
 | Issuance best-practice violation | `misissuance` | Warning | `MISISSUANCE` | yes |
 | Not in public CT logs (`--ct-check`) | `not-in-ct` | Info | `NOT IN CT LOG` | yes |
-| Key exchange not post-quantum (`--pq-check`) | `classical-key-exchange` | Info | `NOT POST-QUANTUM` | yes |
+| Key exchange not post-quantum (`--pq-check`) | `classical-key-exchange` | Info (Warning with `--require-pq`) | `NOT POST-QUANTUM` | yes |
 
 **Never a finding**, at any level: a revocation or CT check that came back
 `Unknown` (or was not requested), trust `Unknown` (no system CA bundle), and the
@@ -712,18 +712,32 @@ need to move:
 ➜ tlschecker --pq-check --hosts-file hosts.txt
 ```
 
-With `--scan` as well, the finding says when the server already accepts a
-post-quantum group, which changes the fix:
+The finding says what stands in the way when it can tell:
 
-- `the server also accepts X25519MLKEM768 but prefers the classical group`:
-  move `X25519MLKEM768` ahead of the classical groups in the server's group
-  preference.
-- `the server also accepts SecP384r1MLKEM1024, which browsers do not offer`:
-  enable `X25519MLKEM768`.
+- `post-quantum key exchange needs TLS 1.3, and the connection used TLSv1.2`:
+  every post-quantum group is TLS 1.3 only, so enable TLS 1.3 first.
+- With `--scan` as well, `the server also accepts X25519MLKEM768 but prefers
+  the classical group`: move `X25519MLKEM768` ahead of the classical groups in
+  the server's group preference.
+- With `--scan` as well, `the server also accepts SecP384r1MLKEM1024, which
+  browsers do not offer`: enable `X25519MLKEM768`.
 
-Like `not-in-ct`, it affects neither the status nor the grade: post-quantum key
-exchange is still being rolled out, so its absence says where a host stands,
-not that it is misconfigured.
+Like `not-in-ct`, it affects neither the status nor the grade unless you
+require it (below): post-quantum key exchange is still being rolled out, so its
+absence says where a host stands, not that it is misconfigured.
+
+To hold a fleet to post-quantum key exchange, `--require-pq` (which implies
+`--pq-check`) makes the finding a Warning, so `--fail-on warning` fails the
+run on any host that is not post-quantum yet:
+
+```sh
+➜ tlschecker --require-pq --fail-on warning --hosts-file hosts.txt
+```
+
+`--allow classical-key-exchange` still accepts it for a host you cannot move
+yet. A key exchange tlschecker could not identify is never a finding, so it
+cannot fail the run either; such hosts are counted in a note on stderr. The
+grade is unchanged.
 
 ### Security Warnings
 
@@ -742,7 +756,7 @@ In addition to revocation and grading, tlschecker surfaces certificate problems 
 - **Weak key exchange** (Warning) — the connection negotiated a DHE group under 2048 bits (Logjam-era parameters) or an elliptic curve under 224 bits, or, with `--scan`, the server accepts one; caps the grade at C
 - **Misissuance** (Warning) — the leaf deviates from issuance best practice (see *Certificate Metadata*)
 - **Not in CT log** (Info, `--ct-check`) — the presented certificate was not found in any public Certificate Transparency log
-- **Not post-quantum** (Info, `--pq-check`) — the negotiated key exchange is classical (see *Post-quantum key exchange*)
+- **Not post-quantum** (Info, `--pq-check`; Warning with `--require-pq`) — the negotiated key exchange is classical (see *Post-quantum key exchange*)
 
 A hostname mismatch, an untrusted chain, an invalid chain signature, a weak key, a weak key exchange (scanned or negotiated), support for an obsolete protocol (SSLv3/TLS 1.0), or acceptance of a weak cipher (scanned or negotiated) each cap the TLS grade at C, the same as a self-signed certificate.
 
