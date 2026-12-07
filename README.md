@@ -637,7 +637,7 @@ In addition to revocation and grading, tlschecker surfaces certificate problems 
 
 - **Hostname mismatch** (Critical) — the certificate is not valid for the hostname you checked (no matching SAN, with wildcard support, or Common Name)
 - **Untrusted** (Warning) — the chain does not build to a system root (see *Trust Validation*)
-- **Weak signature algorithm** (Warning) — the certificate or a chain certificate is signed with SHA-1 or MD5
+- **Weak signature algorithm** (Warning) — the certificate or an intermediate is signed with SHA-1 or MD5 (a root the server sends is not checked: clients never verify a trust anchor's own signature)
 - **Weak key** (Warning) — the certificate or an intermediate has an RSA or DSA key under 2048 bits or an EC key under 224 bits; caps the grade at C. A root the server sends is not checked, since clients use their own copy
 - **Incomplete chain** (Warning) — the certificate's issuer was not found in the presented chain
 - **Invalid chain order** (Warning) — the chain is not in issuer order (each certificate should be followed by the one that issued it)

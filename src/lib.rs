@@ -473,37 +473,34 @@ pub fn analyze_certificate_chain(cert: &X509, chain: &[X509]) -> Vec<SecurityWar
         )));
     }
 
+    // The leaf has checks of its own; the per-certificate checks below look
+    // at the intermediates only (no leaf, no self-signed root, each once).
+    let intermediates = presented_intermediates(cert, chain);
+
     // Check for weak algorithms in the chain
-    for chain_cert in chain.iter() {
+    for chain_cert in &intermediates {
         let chain_sig_alg = chain_cert.signature_algorithm().object().to_string();
         if is_weak_algorithm(&chain_sig_alg) {
             warnings.push(SecurityWarning::WeakSignatureAlgorithm(format!(
                 "Chain certificate '{}' uses weak signature algorithm: {}",
-                common_name_or_unknown(chain_cert),
+                subject_display_name(chain_cert),
                 chain_sig_alg
             )));
         }
     }
 
-    // Check for public keys too small to be safe: the leaf, then every
-    // presented intermediate. Self-signed roots are skipped like in the expiry
-    // check below: clients ship their own trust anchors, so a presented root's
-    // key is not what they rely on. A self-signed *leaf* is still covered by
-    // the first check.
-    let leaf_der = cert.to_der().ok();
+    // Check for public keys too small to be safe: the leaf (self-signed or
+    // not), then every presented intermediate.
     if let Some(reason) = weak_key_reason(cert) {
         warnings.push(SecurityWarning::WeakKey(format!(
             "Certificate uses a weak {reason}"
         )));
     }
-    for chain_cert in chain.iter() {
-        if chain_cert.to_der().ok() == leaf_der || is_self_signed_certificate(chain_cert) {
-            continue;
-        }
+    for chain_cert in &intermediates {
         if let Some(reason) = weak_key_reason(chain_cert) {
             warnings.push(SecurityWarning::WeakKey(format!(
                 "Intermediate certificate '{}' uses a weak {reason}",
-                common_name_or_unknown(chain_cert)
+                subject_display_name(chain_cert)
             )));
         }
     }
@@ -529,22 +526,9 @@ pub fn analyze_certificate_chain(cert: &X509, chain: &[X509]) -> Vec<SecurityWar
     }
 
     // Check for intermediate certificates that have expired or are expiring soon.
-    // The leaf is reported separately via `is_expired`, and self-signed roots are
-    // skipped (clients ship their own trusted roots, so a presented root's expiry
-    // is not actionable).
-    for chain_cert in chain.iter() {
-        // Skip the leaf itself (its expiry is reported separately via
-        // `is_expired`). Compare as `Option`s so that if serialization fails the
-        // matching `None == None` still skips the leaf rather than analysing it
-        // a second time.
-        let chain_der = chain_cert.to_der().ok();
-        if chain_der == leaf_der {
-            continue;
-        }
-        if is_self_signed_certificate(chain_cert) {
-            continue; // skip roots
-        }
-        let subject = common_name_or_unknown(chain_cert);
+    // The leaf's expiry is reported separately via `is_expired`.
+    for chain_cert in &intermediates {
+        let subject = subject_display_name(chain_cert);
 
         if has_expired(chain_cert.not_after()) {
             warnings.push(SecurityWarning::ExpiringIntermediate(format!(
@@ -920,14 +904,64 @@ fn weak_key_reason(cert: &X509Ref) -> Option<String> {
     (bits < min).then(|| format!("{name} {bits}-bit key (minimum {min})"))
 }
 
-/// A certificate's subject Common Name, or `"Unknown"` when it has none, for
-/// naming chain certificates in warning messages.
-fn common_name_or_unknown(cert: &X509Ref) -> String {
-    cert.subject_name()
+/// Names a certificate in warning messages: its subject Common Name or, for
+/// one without a CN (common among older CAs, named by O/OU only), its whole
+/// subject DN in DER order, e.g. `C=US, O=VeriSign, Inc., OU=Class 3 Public
+/// Primary Certification Authority`. `"Unknown"` when the subject is empty.
+fn subject_display_name(cert: &X509Ref) -> String {
+    let name = cert.subject_name();
+    if let Some(cn) = name
         .entries_by_nid(Nid::COMMONNAME)
         .next()
         .and_then(|e| e.data().to_string().ok())
-        .unwrap_or_else(|| "Unknown".to_string())
+    {
+        return cn;
+    }
+    let dn: Vec<String> = name
+        .entries()
+        .filter_map(|e| {
+            let key = e.object().nid().short_name().ok()?;
+            let value = e.data().to_string().ok()?;
+            Some(format!("{key}={value}"))
+        })
+        .collect();
+    if dn.is_empty() {
+        "Unknown".to_string()
+    } else {
+        dn.join(", ")
+    }
+}
+
+/// The presented intermediates: every certificate in `chain` except the leaf
+/// `cert` and self-signed roots, each once, in the order presented.
+///
+/// These are what a client validates through. The leaf has checks of its
+/// own, and a self-signed root the server sends is not what clients rely on:
+/// they use their own copy of the trust anchor, so its signature, key and
+/// expiry are not actionable. A certificate sent twice, a common
+/// misconfiguration, is returned once so it is not reported twice.
+fn presented_intermediates<'a>(cert: &X509Ref, chain: &'a [X509]) -> Vec<&'a X509> {
+    // Compare DER as `Option`s so that if serialization fails, the matching
+    // `None == None` still skips the leaf rather than analysing it again.
+    let leaf_der = cert.to_der().ok();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    chain
+        .iter()
+        .filter(|chain_cert| {
+            let der = chain_cert.to_der().ok();
+            if der == leaf_der || is_self_signed_certificate(chain_cert) {
+                return false;
+            }
+            match der {
+                Some(der) if seen.contains(&der) => false,
+                Some(der) => {
+                    seen.push(der);
+                    true
+                }
+                None => true,
+            }
+        })
+        .collect()
 }
 
 /// Checks if a signature algorithm is considered weak.
@@ -4069,9 +4103,26 @@ mod tests {
         key: &PKey<Private>,
         issuer: Option<(&X509, &PKey<Private>)>,
     ) -> X509 {
+        make_test_cert_named(
+            &[(openssl::nid::Nid::COMMONNAME, common_name)],
+            key,
+            issuer,
+            MessageDigest::sha256(),
+        )
+    }
+
+    /// Like [`make_test_cert_with_key`], with a caller-chosen subject (in
+    /// order) and signature digest.
+    fn make_test_cert_named(
+        subject: &[(openssl::nid::Nid, &str)],
+        key: &PKey<Private>,
+        issuer: Option<(&X509, &PKey<Private>)>,
+        digest: MessageDigest,
+    ) -> X509 {
         let mut name = X509NameBuilder::new().unwrap();
-        name.append_entry_by_nid(openssl::nid::Nid::COMMONNAME, common_name)
-            .unwrap();
+        for (nid, value) in subject {
+            name.append_entry_by_nid(*nid, value).unwrap();
+        }
         let name = name.build();
 
         let mut serial = BigNum::new().unwrap();
@@ -4096,7 +4147,7 @@ mod tests {
             .set_not_after(&Asn1Time::days_from_now(365).unwrap())
             .unwrap();
         let signing_key = issuer.map_or(key, |(_, issuer_key)| issuer_key);
-        builder.sign(signing_key, MessageDigest::sha256()).unwrap();
+        builder.sign(signing_key, digest).unwrap();
         builder.build()
     }
 
@@ -4136,6 +4187,30 @@ mod tests {
             Some("RSA 2047-bit key (minimum 2048)")
         );
         assert_eq!(reason(rsa_key(2048)), None);
+
+        // RSA-PSS keys (id-RSASSA-PSS) are judged like rsaEncryption ones.
+        let rsa_pss_key = |bits: u32| {
+            let mut ctx = openssl::pkey_ctx::PkeyCtx::new_id(openssl::pkey::Id::RSA_PSS).unwrap();
+            ctx.keygen_init().unwrap();
+            ctx.set_rsa_keygen_bits(bits).unwrap();
+            ctx.keygen().unwrap()
+        };
+        let pss_cert = make_test_cert_with_key(
+            "pss.example.com",
+            &rsa_pss_key(1024),
+            Some((&ca_cert, &ca_key)),
+        );
+        assert_eq!(
+            pss_cert.public_key().unwrap().id(),
+            openssl::pkey::Id::RSA_PSS,
+            "the certificate must carry an RSA-PSS key for this case to mean anything"
+        );
+        assert_eq!(
+            super::weak_key_reason(&pss_cert).as_deref(),
+            Some("RSA 1024-bit key (minimum 2048)")
+        );
+        assert_eq!(reason(rsa_pss_key(2048)), None);
+
         assert_eq!(
             reason(PKey::from_dsa(openssl::dsa::Dsa::generate(1024).unwrap()).unwrap()).as_deref(),
             Some("DSA 1024-bit key (minimum 2048)")
@@ -4214,6 +4289,161 @@ mod tests {
         assert_eq!(
             weak_key_messages(&warnings),
             ["Certificate uses a weak RSA 1024-bit key (minimum 2048)"],
+            "got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_analyze_chain_duplicate_intermediate_reported_once() {
+        // Servers sometimes send the same intermediate twice; it is one
+        // certificate and one finding.
+        let (root_cert, root_key) = make_test_ca("Strong Root");
+        let int_key = rsa_key(1024);
+        let int_cert =
+            make_test_cert_with_key("Weak Intermediate", &int_key, Some((&root_cert, &root_key)));
+        let leaf = make_test_cert_with_key(
+            "ok.example.com",
+            &rsa_key(2048),
+            Some((&int_cert, &int_key)),
+        );
+
+        let warnings = super::analyze_certificate_chain(
+            &leaf,
+            &[leaf.clone(), int_cert.clone(), int_cert, root_cert],
+        );
+        assert_eq!(weak_key_messages(&warnings).len(), 1, "got: {warnings:?}");
+    }
+
+    #[test]
+    fn test_analyze_chain_names_cn_less_intermediate_by_dn() {
+        use openssl::nid::Nid;
+
+        // Older CAs, the ones likely to have weak keys, are often named by
+        // O/OU only: the message must still say which certificate it is.
+        let (root_cert, root_key) = make_test_ca("Strong Root");
+        let int_key = rsa_key(1024);
+        let int_cert = make_test_cert_named(
+            &[
+                (Nid::ORGANIZATIONNAME, "Legacy Trust"),
+                (Nid::ORGANIZATIONALUNITNAME, "Class 3 CA"),
+            ],
+            &int_key,
+            Some((&root_cert, &root_key)),
+            MessageDigest::sha256(),
+        );
+        let leaf = make_test_cert_with_key(
+            "ok.example.com",
+            &rsa_key(2048),
+            Some((&int_cert, &int_key)),
+        );
+
+        let warnings =
+            super::analyze_certificate_chain(&leaf, &[leaf.clone(), int_cert, root_cert]);
+        assert_eq!(
+            weak_key_messages(&warnings),
+            [
+                "Intermediate certificate 'O=Legacy Trust, OU=Class 3 CA' uses a weak RSA \
+              1024-bit key (minimum 2048)"
+            ],
+            "got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_subject_display_name() {
+        use openssl::nid::Nid;
+
+        let key = rsa_key(2048);
+        let name = |subject: &[(Nid, &str)]| {
+            super::subject_display_name(&make_test_cert_named(
+                subject,
+                &key,
+                None,
+                MessageDigest::sha256(),
+            ))
+        };
+        // The CN wins when there is one...
+        assert_eq!(
+            name(&[(Nid::ORGANIZATIONNAME, "Org"), (Nid::COMMONNAME, "Some CA")]),
+            "Some CA"
+        );
+        // ...otherwise the whole DN, in order...
+        assert_eq!(
+            name(&[
+                (Nid::COUNTRYNAME, "US"),
+                (Nid::ORGANIZATIONNAME, "Org, Inc.")
+            ]),
+            "C=US, O=Org, Inc."
+        );
+        // ...and "Unknown" only for an empty subject.
+        assert_eq!(name(&[]), "Unknown");
+    }
+
+    #[test]
+    fn test_analyze_chain_weak_signature_leaf_reported_once() {
+        // The presented chain starts with the leaf; a SHA-1 leaf is one
+        // finding, not a second one from the chain loop.
+        let (ca_cert, ca_key) = make_test_ca("Strong CA");
+        let weak_leaf = make_test_x509_weak_sig("weak.example.com", &ca_cert, &ca_key);
+
+        let warnings = super::analyze_certificate_chain(&weak_leaf, &[weak_leaf.clone(), ca_cert]);
+        let weak_signatures = warnings
+            .iter()
+            .filter(|w| matches!(w, SecurityWarning::WeakSignatureAlgorithm(_)))
+            .count();
+        assert_eq!(weak_signatures, 1, "got: {warnings:?}");
+    }
+
+    #[test]
+    fn test_analyze_chain_sha1_root_signature_is_skipped() {
+        // A root's own signature is never checked by clients, so a SHA-1
+        // self-signed root the server sends is not a finding; a SHA-1
+        // intermediate still is.
+        let root_key = rsa_key(2048);
+        let root_cert = make_test_cert_named(
+            &[(openssl::nid::Nid::COMMONNAME, "SHA-1 Root")],
+            &root_key,
+            None,
+            MessageDigest::sha1(),
+        );
+        let leaf = make_test_cert_with_key(
+            "ok.example.com",
+            &rsa_key(2048),
+            Some((&root_cert, &root_key)),
+        );
+        let warnings = super::analyze_certificate_chain(&leaf, &[leaf.clone(), root_cert.clone()]);
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| matches!(w, SecurityWarning::WeakSignatureAlgorithm(_))),
+            "got: {warnings:?}"
+        );
+
+        let int_key = rsa_key(2048);
+        let sha1_int = make_test_cert_named(
+            &[(openssl::nid::Nid::COMMONNAME, "SHA-1 Intermediate")],
+            &int_key,
+            Some((&root_cert, &root_key)),
+            MessageDigest::sha1(),
+        );
+        let leaf = make_test_cert_with_key(
+            "ok.example.com",
+            &rsa_key(2048),
+            Some((&sha1_int, &int_key)),
+        );
+        let warnings =
+            super::analyze_certificate_chain(&leaf, &[leaf.clone(), sha1_int, root_cert]);
+        let messages: Vec<&str> = warnings
+            .iter()
+            .filter(|w| matches!(w, SecurityWarning::WeakSignatureAlgorithm(_)))
+            .map(|w| w.message())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "Chain certificate 'SHA-1 Intermediate' uses weak signature algorithm: \
+              sha1WithRSAEncryption"
+            ],
             "got: {warnings:?}"
         );
     }

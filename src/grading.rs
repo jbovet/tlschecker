@@ -234,8 +234,13 @@ pub fn calculate_grade(input: &GradingInput) -> TLSGrade {
     let (protocol_score, protocol_reason) = score_protocol(&input.protocol_version);
     let (cipher_score, cipher_reason) = score_cipher_bits(input.cipher_bits);
     let (kex_score, kex_reason) = score_key_exchange(&input.cipher_name);
-    let (key_size_score, key_size_reason) =
+    let (key_size_score, mut key_size_reason) =
         score_cert_key_size(input.cert_key_bits, &input.cert_key_algorithm);
+    if input.has_weak_key {
+        // The category scores only the leaf, so without this a weak
+        // intermediate would cap the grade with nothing saying why.
+        key_size_reason.push_str("; weak key in the chain caps the grade at C");
+    }
     let (trust_score, trust_reason) = score_certificate_trust(input);
 
     let categories = vec![
@@ -837,12 +842,30 @@ mod tests {
         assert_eq!(capped.grade, "C");
 
         // A weak intermediate key is not scored by the key-size category (it
-        // only sees the leaf), so the cap is what moves the grade.
+        // only sees the leaf), so the cap is what moves the grade, and the
+        // category's reason is what explains it.
         let weak_intermediate = calculate_grade(&make_input(|i| {
             i.cert_key_bits = 4096;
             i.has_weak_key = true;
         }));
         assert_eq!(weak_intermediate.grade, "C");
+        let key_size = weak_intermediate
+            .categories
+            .iter()
+            .find(|c| c.category == "Certificate Key Size")
+            .unwrap();
+        assert_eq!(key_size.score, 100);
+        assert_eq!(
+            key_size.reason,
+            "RSA 4096-bit - Excellent; weak key in the chain caps the grade at C"
+        );
+
+        // Without a weak key the reason is unchanged.
+        let strong = calculate_grade(&make_input(|i| i.cert_key_bits = 4096));
+        assert!(strong
+            .categories
+            .iter()
+            .all(|c| !c.reason.contains("weak key")));
     }
 
     #[test]

@@ -17,10 +17,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- A weak key caps the grade at C, like a weak cipher. On its own, the
-  key-size category left a 1024-bit RSA key on an otherwise modern server at A.
+- A weak key caps the grade at C, like a weak cipher, and the Certificate Key
+  Size reason says so. On its own, the key-size category left a 1024-bit RSA
+  key on an otherwise modern server at A.
+- A chain certificate without a Common Name is named by its subject DN in
+  findings (e.g. `O=Legacy Trust, OU=Class 3 CA`) instead of `Unknown`.
 - The Docker image is now built with Rust 1.100.1 (was 1.98). The MSRV stays
   at 1.88.0.
+
+### Fixed
+
+- A leaf signed with SHA-1 or MD5 was reported twice as `weak-signature`.
+- A self-signed root the server sends was reported as `weak-signature` for its
+  own SHA-1 signature, which no client checks. Roots are now skipped, as they
+  already were for `expiring-intermediate`.
+- An intermediate the server sends twice was reported twice
+  (`expiring-intermediate`).
 
 ### Breaking
 
