@@ -1088,6 +1088,20 @@ fn scan_accepts_weak_cipher(scan: &probe::TlsScan) -> bool {
         .any(|p| p.supported && p.ciphers.iter().any(|c| is_weak_cipher(c)))
 }
 
+/// The key exchanges the scan found the server accepting, across versions.
+fn accepted_key_exchanges(scan: &probe::TlsScan) -> impl Iterator<Item = &kex::KeyExchange> {
+    scan.protocols
+        .iter()
+        .filter(|p| p.supported)
+        .filter_map(|p| p.key_exchanges.as_deref())
+        .flatten()
+}
+
+/// Returns true if the scan shows the server accepting any weak key exchange.
+fn scan_accepts_weak_key_exchange(scan: &probe::TlsScan) -> bool {
+    accepted_key_exchanges(scan).any(|k| k.weakness().is_some())
+}
+
 /// Derives security warnings from the connection that was actually
 /// negotiated: an obsolete (SSLv2/SSLv3) or deprecated (TLS 1.0/1.1) protocol
 /// version, a weak cipher suite ([`is_weak_cipher`]), or a weak key exchange
@@ -1129,8 +1143,10 @@ fn analyze_negotiated(cipher: &Cipher) -> Vec<SecurityWarning> {
 /// Derives security warnings from protocol/cipher enumeration results.
 ///
 /// Produces a [`SecurityWarning::WeakProtocol`] for each supported obsolete
-/// (SSLv3) or deprecated (TLS 1.0 / TLS 1.1) protocol version, and a single
-/// [`SecurityWarning::WeakCipher`] per distinct weak cipher the server accepts.
+/// (SSLv3) or deprecated (TLS 1.0 / TLS 1.1) protocol version, a single
+/// [`SecurityWarning::WeakCipher`] per distinct weak cipher the server accepts,
+/// and a single [`SecurityWarning::WeakKeyExchange`] per distinct weak key
+/// exchange it accepts ([`kex::KeyExchange::weakness`]).
 ///
 /// # Arguments
 ///
@@ -1175,6 +1191,22 @@ pub fn analyze_scan(scan: &probe::TlsScan) -> Vec<SecurityWarning> {
         )));
     }
 
+    // The same weak group can be accepted at TLS 1.2 and 1.3: report it once.
+    let mut weak_kex: Vec<String> = Vec::new();
+    for kex in accepted_key_exchanges(scan) {
+        let Some(reason) = kex.weakness() else {
+            continue;
+        };
+        let message = match &kex.group {
+            Some(group) => format!("Server accepts weak key exchange group {group}: {reason}"),
+            None => format!("Server accepts a weak key exchange: {reason}"),
+        };
+        if !weak_kex.contains(&message) {
+            weak_kex.push(message);
+        }
+    }
+    warnings.extend(weak_kex.into_iter().map(SecurityWarning::WeakKeyExchange));
+
     warnings
 }
 
@@ -1214,6 +1246,9 @@ fn build_grading_input(
         // *accepts* beyond the one negotiated here.
         accepts_weak_cipher: is_weak_cipher(&cipher.name)
             || scan.map(scan_accepts_weak_cipher).unwrap_or(false),
+        // A weak *negotiated* key exchange caps the grade through
+        // `key_exchange`; this adds the ones the server merely accepts.
+        accepts_weak_key_exchange: scan.map(scan_accepts_weak_key_exchange).unwrap_or(false),
         is_revoked: matches!(certificate.revocation_status, RevocationStatus::Revoked(_)),
         is_untrusted: matches!(certificate.trust, TrustStatus::Untrusted { .. }),
     }
@@ -2155,6 +2190,11 @@ impl TLS {
     /// nothing, like an unknown CT status. Calling it again adds no second
     /// warning.
     ///
+    /// Call it after [`TLS::apply_scan`]: when the scan found the server
+    /// accepting a post-quantum group, the message says so, since the fix is
+    /// then the server's group preference ([`kex::BROWSER_PQ_GROUP`] accepted
+    /// but not chosen) or the group itself (only groups browsers do not offer).
+    ///
     /// Informational, and the grade is unchanged: post-quantum key exchange is
     /// still being rolled out, so its absence says where a host stands rather
     /// than that it is misconfigured.
@@ -2170,10 +2210,34 @@ impl TLS {
         {
             return;
         }
-        warnings.push(SecurityWarning::ClassicalKeyExchange(format!(
+        let mut message = format!(
             "Connection negotiated classical key exchange {}: traffic recorded now could be decrypted by a future quantum computer",
             kex.label()
-        )));
+        );
+        let mut accepted_pq: Vec<&str> = Vec::new();
+        for group in self
+            .scan
+            .iter()
+            .flat_map(accepted_key_exchanges)
+            .filter(|k| k.is_post_quantum())
+            .filter_map(|k| k.group.as_deref())
+        {
+            if !accepted_pq.contains(&group) {
+                accepted_pq.push(group);
+            }
+        }
+        if accepted_pq.contains(&kex::BROWSER_PQ_GROUP) {
+            message.push_str(&format!(
+                "; the server also accepts {} but prefers the classical group",
+                kex::BROWSER_PQ_GROUP
+            ));
+        } else if !accepted_pq.is_empty() {
+            message.push_str(&format!(
+                "; the server also accepts {}, which browsers do not offer",
+                accepted_pq.join(", ")
+            ));
+        }
+        warnings.push(SecurityWarning::ClassicalKeyExchange(message));
     }
 
     /// Incorporates the outcome of [`ct::check_ct_status`].
@@ -2995,6 +3059,7 @@ mod tests {
             has_invalid_chain_signature: false,
             supports_obsolete_protocol: false,
             accepts_weak_cipher: false,
+            accepts_weak_key_exchange: false,
             is_revoked: false,
             is_untrusted: false,
         };
@@ -5047,6 +5112,7 @@ mod tests {
             tested: true,
             supported,
             ciphers: ciphers.iter().map(|s| s.to_string()).collect(),
+            key_exchanges: None,
         }
     }
 
@@ -5239,6 +5305,138 @@ mod tests {
         );
         assert!(ciphers.iter().any(|m| m.contains("RC4-SHA")));
         assert!(ciphers.iter().any(|m| m.contains("DES-CBC3-SHA")));
+    }
+
+    fn kex(
+        method: crate::kex::KexMethod,
+        group: Option<&str>,
+        bits: Option<u32>,
+    ) -> crate::kex::KeyExchange {
+        crate::kex::KeyExchange {
+            method,
+            group: group.map(str::to_string),
+            bits,
+        }
+    }
+
+    /// A scan whose only entries are TLS 1.2 and 1.3, accepting `tls12` and
+    /// `tls13` key exchanges.
+    fn kex_scan(
+        tls12: Vec<crate::kex::KeyExchange>,
+        tls13: Vec<crate::kex::KeyExchange>,
+    ) -> crate::probe::TlsScan {
+        let mut v12 = proto(ProtoVersion::Tls1_2, true, &["ECDHE-RSA-AES256-GCM-SHA384"]);
+        v12.key_exchanges = Some(tls12);
+        let mut v13 = proto(ProtoVersion::Tls1_3, true, &["TLS_AES_256_GCM_SHA384"]);
+        v13.key_exchanges = Some(tls13);
+        crate::probe::TlsScan {
+            protocols: vec![v12, v13],
+        }
+    }
+
+    #[test]
+    fn test_analyze_scan_flags_weak_key_exchanges() {
+        use crate::kex::KexMethod::{Dhe, Ecdhe, MlKem};
+        let p192 = kex(Ecdhe, Some("secp192r1"), Some(192));
+        let scan = kex_scan(
+            vec![
+                kex(Ecdhe, Some("x25519"), Some(253)),
+                p192.clone(),
+                kex(Dhe, None, Some(1024)),
+            ],
+            // The same weak group at TLS 1.3 is reported once.
+            vec![kex(MlKem, Some("X25519MLKEM768"), None), p192],
+        );
+        let messages: Vec<String> = super::analyze_scan(&scan)
+            .iter()
+            .filter(|w| matches!(w, SecurityWarning::WeakKeyExchange(_)))
+            .map(|w| w.message().to_string())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "Server accepts weak key exchange group secp192r1: ECDHE 192-bit curve (minimum 224)",
+                "Server accepts a weak key exchange: DHE 1024-bit group (minimum 2048)",
+            ]
+        );
+
+        // An unsupported version's list is not read.
+        let mut scan = kex_scan(vec![kex(Dhe, None, Some(1024))], vec![]);
+        scan.protocols[0].supported = false;
+        assert!(super::analyze_scan(&scan).is_empty());
+    }
+
+    #[test]
+    fn test_scan_weak_key_exchange_caps_the_grade() {
+        let mut tls = make_test_tls_with_grade();
+        assert_eq!(tls.grade.as_ref().unwrap().grade, "A+");
+        let strong = kex_scan(
+            vec![kex(crate::kex::KexMethod::Dhe, None, Some(2048))],
+            vec![],
+        );
+        let input = super::build_grading_input(&tls.cipher, &tls.certificate, Some(&strong));
+        assert!(!input.accepts_weak_key_exchange);
+
+        tls.apply_scan(kex_scan(
+            vec![kex(crate::kex::KexMethod::Dhe, None, Some(1024))],
+            vec![],
+        ));
+        assert_eq!(tls.grade.as_ref().unwrap().grade, "C");
+    }
+
+    #[test]
+    fn test_apply_pq_check_names_post_quantum_groups_the_scan_found() {
+        use crate::kex::KexMethod::{Ecdhe, MlKem};
+        let classical = |scan| {
+            let mut tls = make_test_tls();
+            tls.cipher.key_exchange = Some(kex(Ecdhe, Some("x25519"), Some(253)));
+            tls.scan = Some(scan);
+            tls.apply_pq_check();
+            tls.certificate
+                .security_warnings
+                .last()
+                .unwrap()
+                .message()
+                .to_string()
+        };
+
+        // The browser group accepted but not chosen: a preference problem.
+        let message = classical(kex_scan(
+            vec![],
+            vec![
+                kex(MlKem, Some("X25519MLKEM768"), None),
+                kex(MlKem, Some("SecP256r1MLKEM768"), None),
+                kex(Ecdhe, Some("x25519"), Some(253)),
+            ],
+        ));
+        assert!(
+            message.ends_with(
+                "; the server also accepts X25519MLKEM768 but prefers the classical group"
+            ),
+            "{message}"
+        );
+
+        // Only groups browsers do not offer.
+        let message = classical(kex_scan(
+            vec![],
+            vec![
+                kex(MlKem, Some("SecP256r1MLKEM768"), None),
+                kex(MlKem, Some("SecP384r1MLKEM1024"), None),
+            ],
+        ));
+        assert!(
+            message.ends_with(
+                "; the server also accepts SecP256r1MLKEM768, SecP384r1MLKEM1024, which browsers do not offer"
+            ),
+            "{message}"
+        );
+
+        // No post-quantum group found: the plain message.
+        let message = classical(kex_scan(
+            vec![],
+            vec![kex(Ecdhe, Some("x25519"), Some(253))],
+        ));
+        assert!(message.ends_with("future quantum computer"), "{message}");
     }
 
     #[test]

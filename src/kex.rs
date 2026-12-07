@@ -53,6 +53,11 @@ use crate::MIN_EC_KEY_BITS;
 /// 2014.
 pub const MIN_DHE_BITS: u32 = 2048;
 
+/// The post-quantum group browsers offer (Chrome, Firefox, Safari), and the
+/// first one tlschecker offers. A server that accepts post-quantum key
+/// exchange only through another group is classical to a browser.
+pub const BROWSER_PQ_GROUP: &str = "X25519MLKEM768";
+
 /// How the session key was agreed.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -279,7 +284,7 @@ fn classify(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     #[cfg(ossl350)]
     use {
@@ -507,8 +512,9 @@ mod tests {
     // These pin OpenSSL 3.5+ behaviour (ML-KEM groups), which the vendored
     // build always has.
 
+    /// A self-signed RSA-2048 certificate and its key, for loopback servers.
     #[cfg(ossl350)]
-    fn server_identity() -> (X509, PKey<Private>) {
+    pub(crate) fn server_identity() -> (X509, PKey<Private>) {
         let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
         let mut name = X509NameBuilder::new().unwrap();
         name.append_entry_by_text("CN", "kex test").unwrap();

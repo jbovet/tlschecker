@@ -9,6 +9,11 @@
 //! This is opt-in (`--scan`) because it opens many short-lived connections and
 //! is therefore slower than a normal certificate check.
 //!
+//! At TLS 1.2 and 1.3 it also enumerates the key exchanges the server accepts
+//! (see [`ProtocolSupport::key_exchanges`]): whether it takes a post-quantum
+//! group it does not prefer, and whether it still takes a weak one (a curve
+//! below 224 bits, or 1024-bit DHE) that the negotiated connection never shows.
+//!
 //! Probes run at OpenSSL security level 0. The default level (2 in OpenSSL
 //! 3.2+) refuses TLS 1.0/1.1 outright, so without this a scan could never
 //! detect the legacy versions it exists to find — and the result would depend
@@ -24,6 +29,7 @@ use openssl::ssl::{HandshakeError, Ssl, SslContext, SslMethod, SslVerifyMode, Ss
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tracing::instrument;
 
+use crate::kex::{self, KexMethod, KeyExchange};
 use crate::TLSError;
 
 /// A TLS/SSL protocol version probed by the scanner.
@@ -134,6 +140,68 @@ const TLS13_CIPHERS: &[&str] = &[
     "TLS_AES_128_CCM_8_SHA256",
 ];
 
+/// Key exchange groups offered at TLS 1.3, post-quantum first. Every group
+/// OpenSSL 3.6 can negotiate in TLS 1.3, spelled as OpenSSL reports the
+/// negotiated group, which is how [`enumerate_groups`] knows which one to drop
+/// from the next offer.
+const TLS13_GROUPS: &[&str] = &[
+    "X25519MLKEM768",
+    "SecP256r1MLKEM768",
+    "SecP384r1MLKEM1024",
+    "MLKEM512",
+    "MLKEM768",
+    "MLKEM1024",
+    "x25519",
+    "secp256r1",
+    "x448",
+    "secp384r1",
+    "secp521r1",
+    "brainpoolP256r1tls13",
+    "brainpoolP384r1tls13",
+    "brainpoolP512r1tls13",
+    "ffdhe2048",
+    "ffdhe3072",
+    "ffdhe4096",
+    "ffdhe6144",
+    "ffdhe8192",
+];
+
+/// Elliptic curves offered for ECDHE at TLS 1.2: the modern ones, then every
+/// curve RFC 4492 defined, including those below 224 bits, so a server that
+/// still takes one is reported. The `sect*` curves are binary-field curves.
+const TLS12_CURVES: &[&str] = &[
+    "x25519",
+    "secp256r1",
+    "x448",
+    "secp384r1",
+    "secp521r1",
+    "brainpoolP256r1",
+    "brainpoolP384r1",
+    "brainpoolP512r1",
+    "secp256k1",
+    "secp224r1",
+    "secp224k1",
+    "secp192r1",
+    "secp192k1",
+    "secp160r1",
+    "secp160r2",
+    "secp160k1",
+    "sect571r1",
+    "sect571k1",
+    "sect409r1",
+    "sect409k1",
+    "sect283r1",
+    "sect283k1",
+    "sect239k1",
+    "sect233r1",
+    "sect233k1",
+    "sect193r2",
+    "sect193r1",
+    "sect163r2",
+    "sect163r1",
+    "sect163k1",
+];
+
 /// Protocol versions probed, from oldest/weakest to newest. Pairs the OpenSSL
 /// version constant used for the handshake with our typed [`ProtoVersion`].
 const VERSIONS: &[(SslVersion, ProtoVersion)] = &[
@@ -165,6 +233,16 @@ pub struct ProtocolSupport {
     pub supported: bool,
     /// Cipher suites the server accepted at this version (negotiated names).
     pub ciphers: Vec<String>,
+    /// Key exchanges the server accepted at this version: at TLS 1.3 every
+    /// group it takes, at TLS 1.2 every ECDHE curve, then DHE (with the size
+    /// of the server's group) and RSA key transport when it takes them.
+    ///
+    /// `None` when they were not enumerated: other versions, a version the
+    /// server does not support, or an OpenSSL older than 3.2, which cannot
+    /// name the negotiated group. A group this OpenSSL cannot offer is never
+    /// listed, so an absent group is not proof that the server lacks it.
+    #[serde(default)]
+    pub key_exchanges: Option<Vec<KeyExchange>>,
 }
 
 /// JSON written before `tested` existed only ever held probed versions.
@@ -172,26 +250,37 @@ fn tested_by_default() -> bool {
     true
 }
 
-/// Builds a client context pinned to exactly one protocol version (and
-/// optionally one cipher / TLS 1.3 ciphersuite), at security level 0 so legacy
-/// versions and suites can actually be offered (see the module docs).
+/// What a probe offers beyond its protocol version; `None` leaves OpenSSL's
+/// default.
+#[derive(Debug, Default, Clone, Copy)]
+struct Offer<'a> {
+    /// TLS 1.2-and-below cipher list (`set_cipher_list`).
+    cipher_list: Option<&'a str>,
+    /// TLS 1.3 ciphersuites (`set_ciphersuites`).
+    ciphersuites: Option<&'a str>,
+    /// Key exchange groups (`set_groups_list`).
+    groups: Option<&'a str>,
+}
+
+/// Builds a client context pinned to exactly one protocol version, offering
+/// what `offer` names, at security level 0 so legacy versions, suites and
+/// groups can actually be offered (see the module docs).
 ///
-/// Returns `None` if the linked OpenSSL rejects the version or cipher.
-fn probe_context(
-    version: SslVersion,
-    cipher_list: Option<&str>,
-    ciphersuites: Option<&str>,
-) -> Option<SslContext> {
+/// Returns `None` if the linked OpenSSL rejects the version, ciphers or groups.
+fn probe_context(version: SslVersion, offer: Offer) -> Option<SslContext> {
     let mut ctx = SslContext::builder(SslMethod::tls()).ok()?;
     ctx.set_verify(SslVerifyMode::empty());
     ctx.set_security_level(0);
     ctx.set_min_proto_version(Some(version)).ok()?;
     ctx.set_max_proto_version(Some(version)).ok()?;
-    if let Some(list) = cipher_list {
+    if let Some(list) = offer.cipher_list {
         ctx.set_cipher_list(list).ok()?;
     }
-    if let Some(suites) = ciphersuites {
+    if let Some(suites) = offer.ciphersuites {
         ctx.set_ciphersuites(suites).ok()?;
+    }
+    if let Some(groups) = offer.groups {
+        ctx.set_groups_list(groups).ok()?;
     }
     Some(ctx.build())
 }
@@ -223,7 +312,7 @@ impl Write for OfflineStream {
 /// [`OfflineStream`] exposes that without touching the network: a ClientHello
 /// that was sent leaves the handshake waiting to read (`WouldBlock`).
 fn can_offer(version: SslVersion) -> bool {
-    probe_context(version, None, None)
+    probe_context(version, Offer::default())
         .and_then(|ctx| Ssl::new(&ctx).ok())
         .is_some_and(|ssl| {
             matches!(
@@ -233,20 +322,28 @@ fn can_offer(version: SslVersion) -> bool {
         })
 }
 
-/// Attempts a single handshake restricted to one protocol version (and
-/// optionally one cipher / TLS 1.3 ciphersuite).
+/// What a successful probe handshake negotiated.
+struct Accepted {
+    /// The cipher suite, as OpenSSL names it.
+    cipher: String,
+    /// The key exchange, when OpenSSL reports enough to tell
+    /// ([`kex::negotiated`]).
+    key_exchange: Option<KeyExchange>,
+}
+
+/// Attempts a single handshake restricted to one protocol version, offering
+/// what `offer` names.
 ///
-/// Returns the negotiated cipher name on success, or `None` if the version /
-/// cipher could not be set or the handshake failed for any reason.
+/// Returns what was negotiated, or `None` if the version / ciphers / groups
+/// could not be set or the handshake failed for any reason.
 fn try_handshake(
     host: &str,
     addr: std::net::SocketAddr,
     version: SslVersion,
-    cipher_list: Option<&str>,
-    ciphersuites: Option<&str>,
+    offer: Offer,
     timeout: Duration,
-) -> Option<String> {
-    let ctx = probe_context(version, cipher_list, ciphersuites)?;
+) -> Option<Accepted> {
+    let ctx = probe_context(version, offer)?;
     let mut ssl = Ssl::new(&ctx).ok()?;
     ssl.set_hostname(host).ok()?;
 
@@ -255,14 +352,146 @@ fn try_handshake(
     tcp.set_write_timeout(Some(timeout)).ok()?;
 
     let stream = ssl.connect(tcp).ok()?;
-    stream.ssl().current_cipher().map(|c| c.name().to_string())
+    let ssl = stream.ssl();
+    let cipher = ssl.current_cipher()?.name().to_string();
+    let key_exchange = kex::negotiated(ssl, ssl.version_str(), &cipher);
+    Some(Accepted {
+        cipher,
+        key_exchange,
+    })
 }
 
-/// Probes a server for supported TLS protocol versions and cipher suites.
+/// Finds which of `candidates` a server accepts, by elimination: offer them
+/// all, record the group the server picks, offer the rest, and so on until a
+/// handshake fails. That costs one handshake per accepted group plus one,
+/// rather than one per candidate.
+///
+/// With `keep_found`, the groups already found stay on offer, after the rest.
+/// A TLS 1.2 server with an ECDSA certificate needs that: the certificate's
+/// curve must be among the client's groups, so dropping it would end the
+/// list. A server that follows the client's order still picks a group not yet
+/// found while there is one; one that imposes its own order may pick a found
+/// group again, which ends the list early.
+///
+/// `probe` runs one handshake offering the given groups and returns what was
+/// negotiated. It stops when no key exchange or group is reported, or when the
+/// server picks a group that was already found or never offered, so it always
+/// ends. The result follows the order of `candidates`, not of discovery.
+fn enumerate_groups(
+    candidates: &[&str],
+    keep_found: bool,
+    mut probe: impl FnMut(&[&str]) -> Option<KeyExchange>,
+) -> Vec<KeyExchange> {
+    let mut remaining = candidates.to_vec();
+    let mut found_names: Vec<&str> = Vec::new();
+    let mut found = Vec::new();
+    while !remaining.is_empty() {
+        let mut offer = remaining.clone();
+        if keep_found {
+            offer.extend(&found_names);
+        }
+        let Some(kex) = probe(&offer) else { break };
+        let Some(pos) = kex
+            .group
+            .as_deref()
+            .and_then(|g| remaining.iter().position(|c| c.eq_ignore_ascii_case(g)))
+        else {
+            break;
+        };
+        let name = remaining.remove(pos);
+        found_names.push(name);
+        let rank = candidates.iter().position(|c| *c == name);
+        found.push((rank, kex));
+    }
+    found.sort_by_key(|(rank, _)| *rank);
+    found.into_iter().map(|(_, kex)| kex).collect()
+}
+
+/// A group list for `set_groups_list` in which each group is optional (`?`),
+/// so one this OpenSSL lacks is skipped rather than failing the whole list.
+fn optional_groups(groups: &[&str]) -> String {
+    groups
+        .iter()
+        .map(|g| format!("?{g}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// Enumerates the key exchanges the server accepts at `version` (TLS 1.2 or
+/// 1.3; see [`ProtocolSupport::key_exchanges`]), or `None` for another version,
+/// when this OpenSSL cannot name the negotiated group (before 3.2), which the
+/// elimination needs, or when it refuses the candidate list (no `?` prefix):
+/// "not enumerated", never "none accepted".
+fn scan_key_exchanges(
+    host: &str,
+    addr: std::net::SocketAddr,
+    version: SslVersion,
+    timeout: Duration,
+) -> Option<Vec<KeyExchange>> {
+    let candidates = if version == SslVersion::TLS1_3 {
+        TLS13_GROUPS
+    } else if version == SslVersion::TLS1_2 {
+        TLS12_CURVES
+    } else {
+        return None;
+    };
+    let offerable = |list: &str| {
+        let offer = Offer {
+            groups: Some(list),
+            ..Offer::default()
+        };
+        probe_context(version, offer).is_some()
+    };
+    if !cfg!(ossl320) || !offerable(&optional_groups(candidates)) {
+        return None;
+    }
+    let handshake = |offer: Offer| try_handshake(host, addr, version, offer, timeout);
+    let groups = |cipher_list: Option<&str>, keep_found: bool| {
+        enumerate_groups(candidates, keep_found, |offered| {
+            let groups = optional_groups(offered);
+            handshake(Offer {
+                cipher_list,
+                groups: Some(&groups),
+                ..Offer::default()
+            })?
+            .key_exchange
+        })
+    };
+    // One handshake restricted to the suites of one key exchange method,
+    // offering only elliptic curves: no FFDHE group, as a legacy client, so
+    // an RFC 7919 server shows the DH group it gives clients that cannot
+    // negotiate one, rather than the ffdhe2048 it picks when offered.
+    let only = |cipher_list: &str, method: KexMethod| {
+        handshake(Offer {
+            cipher_list: Some(cipher_list),
+            groups: Some("?x25519:?secp256r1:?secp384r1"),
+            ..Offer::default()
+        })
+        .and_then(|a| a.key_exchange)
+        .filter(|k| k.method == method)
+    };
+
+    if version == SslVersion::TLS1_3 {
+        return Some(groups(None, false));
+    }
+    // TLS 1.2. Through an RSA certificate the curve is free; an ECDSA
+    // certificate's curve must stay on offer (see `enumerate_groups`), so
+    // that is only the fallback for a server without an RSA certificate.
+    let mut found = groups(Some("kECDHE+aRSA"), false);
+    if found.is_empty() {
+        found = groups(Some("kECDHE"), true);
+    }
+    found.extend(only("kDHE", KexMethod::Dhe));
+    found.extend(only("kRSA", KexMethod::Rsa));
+    Some(found)
+}
+
+/// Probes a server for supported TLS protocol versions, cipher suites and key
+/// exchanges.
 ///
 /// For each protocol version a handshake is attempted; if it succeeds, the
 /// individual candidate ciphers are then probed to enumerate what the server
-/// accepts at that version.
+/// accepts at that version, and at TLS 1.2 and 1.3 its key exchanges.
 ///
 /// # Arguments
 ///
@@ -283,7 +512,7 @@ pub fn scan_tls(host: &str, port: Option<u16>) -> Result<TlsScan, TLSError> {
 /// The timeout is capped at [`PROBE_TIMEOUT`]: a scan issues on the order of a
 /// hundred handshakes, so a long connect budget that is reasonable for a single
 /// check would make a scan of a black-holed host take minutes. Lowering the
-/// timeout below the cap does take effect, which is how `--timeout` speeds up
+/// timeout below the cap does take effect, which is how `--connect-timeout` speeds up
 /// scans of hosts known to be fast.
 #[instrument]
 pub fn scan_tls_with_timeout(
@@ -318,38 +547,49 @@ pub fn scan_tls_with_timeout(
         let tested = can_offer(ssl_version);
         // Is this version accepted at all (with a default cipher selection)?
         let supported =
-            tested && try_handshake(host, addr, ssl_version, None, None, timeout).is_some();
+            tested && try_handshake(host, addr, ssl_version, Offer::default(), timeout).is_some();
 
         let mut ciphers = Vec::new();
         if supported {
             if ssl_version == SslVersion::TLS1_3 {
                 for suite in TLS13_CIPHERS {
-                    if let Some(name) =
-                        try_handshake(host, addr, ssl_version, None, Some(suite), timeout)
-                    {
-                        if !ciphers.contains(&name) {
-                            ciphers.push(name);
+                    let offer = Offer {
+                        ciphersuites: Some(suite),
+                        ..Offer::default()
+                    };
+                    if let Some(a) = try_handshake(host, addr, ssl_version, offer, timeout) {
+                        if !ciphers.contains(&a.cipher) {
+                            ciphers.push(a.cipher);
                         }
                     }
                 }
             } else {
                 for cipher in LEGACY_CIPHERS {
-                    if let Some(name) =
-                        try_handshake(host, addr, ssl_version, Some(cipher), None, timeout)
-                    {
-                        if !ciphers.contains(&name) {
-                            ciphers.push(name);
+                    let offer = Offer {
+                        cipher_list: Some(cipher),
+                        ..Offer::default()
+                    };
+                    if let Some(a) = try_handshake(host, addr, ssl_version, offer, timeout) {
+                        if !ciphers.contains(&a.cipher) {
+                            ciphers.push(a.cipher);
                         }
                     }
                 }
             }
         }
 
+        let key_exchanges = if supported {
+            scan_key_exchanges(host, addr, ssl_version, timeout)
+        } else {
+            None
+        };
+
         protocols.push(ProtocolSupport {
             version,
             tested,
             supported,
             ciphers,
+            key_exchanges,
         });
     }
 
@@ -359,6 +599,283 @@ pub fn scan_tls_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(ossl350)]
+    use {
+        openssl::dh::Dh,
+        openssl::ssl::{SslAcceptor, SslAcceptorBuilder},
+        std::net::TcpListener,
+    };
+
+    fn kex(method: KexMethod, group: &str, bits: Option<u32>) -> KeyExchange {
+        KeyExchange {
+            method,
+            group: Some(group.to_string()),
+            bits,
+        }
+    }
+
+    #[test]
+    fn test_enumerate_groups_by_elimination() {
+        // A fake server that takes secp256r1 over x25519 and nothing else.
+        let server = ["secp256r1", "x25519"];
+        let mut offers = Vec::new();
+        let found = enumerate_groups(TLS13_GROUPS, false, |offered| {
+            offers.push(offered.len());
+            let group = server.iter().find(|g| offered.contains(g))?;
+            Some(kex(KexMethod::Ecdhe, group, None))
+        });
+        // One handshake per accepted group, plus the one that fails.
+        assert_eq!(offers, [19, 18, 17]);
+        // Listed in candidate order, not in the server's.
+        let groups: Vec<_> = found.iter().map(|k| k.group.as_deref().unwrap()).collect();
+        assert_eq!(groups, ["x25519", "secp256r1"]);
+    }
+
+    #[test]
+    fn test_enumerate_groups_always_ends() {
+        // A group that is not on offer, or none at all, stops the elimination
+        // rather than offering the same list again.
+        let mut calls = 0;
+        let found = enumerate_groups(TLS12_CURVES, false, |_| {
+            calls += 1;
+            Some(kex(KexMethod::Ecdhe, "curve-not-offered", None))
+        });
+        assert!(found.is_empty());
+        assert_eq!(calls, 1);
+
+        let mut calls = 0;
+        let found = enumerate_groups(TLS12_CURVES, false, |_| {
+            calls += 1;
+            Some(KeyExchange {
+                method: KexMethod::Ecdhe,
+                group: None,
+                bits: Some(256),
+            })
+        });
+        assert!(found.is_empty());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn test_enumerate_groups_keeping_found_groups_on_offer() {
+        // A fake ECDSA P-256 server: refuses an offer without P-256, follows
+        // the client's order, and takes x25519, P-256 and P-192.
+        let accepted = ["x25519", "secp256r1", "secp192r1"];
+        let found = enumerate_groups(TLS12_CURVES, true, |offered| {
+            if !offered.contains(&"secp256r1") {
+                return None;
+            }
+            let group = offered.iter().find(|g| accepted.contains(g))?;
+            Some(kex(KexMethod::Ecdhe, group, None))
+        });
+        let groups: Vec<_> = found.iter().map(|k| k.group.as_deref().unwrap()).collect();
+        assert_eq!(groups, ["x25519", "secp256r1", "secp192r1"]);
+
+        // Without keeping them, the list ends once P-256 is found.
+        let found = enumerate_groups(TLS12_CURVES, false, |offered| {
+            if !offered.contains(&"secp256r1") {
+                return None;
+            }
+            let group = offered.iter().find(|g| accepted.contains(g))?;
+            Some(kex(KexMethod::Ecdhe, group, None))
+        });
+        assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn test_optional_groups() {
+        assert_eq!(
+            optional_groups(&["x25519", "MLKEM512"]),
+            "?x25519:?MLKEM512"
+        );
+    }
+
+    #[test]
+    #[cfg(ossl350)] // the ML-KEM groups need OpenSSL 3.5 (vendored: 3.6)
+    fn test_candidate_groups_are_known_to_this_openssl() {
+        // A misspelt candidate would be skipped silently (`?`), and its group
+        // never reported. Every one must be accepted on its own.
+        for group in TLS13_GROUPS.iter().chain(TLS12_CURVES) {
+            let offer = Offer {
+                groups: Some(group),
+                ..Offer::default()
+            };
+            assert!(
+                probe_context(SslVersion::TLS1_2, offer).is_some(),
+                "{group}"
+            );
+        }
+    }
+
+    /// A loopback server, set up by `configure`, that serves every probe.
+    #[cfg(ossl350)]
+    fn spawn(configure: impl FnOnce(&mut SslAcceptorBuilder)) -> u16 {
+        let (cert, key) = crate::kex::tests::server_identity();
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor.set_private_key(&key).unwrap();
+        acceptor.set_certificate(&cert).unwrap();
+        configure(&mut acceptor);
+        let acceptor = acceptor.build();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = acceptor.accept(stream);
+            }
+        });
+        port
+    }
+
+    #[cfg(ossl350)]
+    fn scanned(port: u16, version: ProtoVersion) -> Option<Vec<String>> {
+        let scan = scan_tls_with_timeout("127.0.0.1", Some(port), Duration::from_secs(5)).unwrap();
+        let proto = scan
+            .protocols
+            .iter()
+            .find(|p| p.version == version)
+            .unwrap();
+        proto
+            .key_exchanges
+            .as_ref()
+            .map(|k| k.iter().map(KeyExchange::label).collect())
+    }
+
+    #[test]
+    #[cfg(ossl350)]
+    fn test_scan_lists_key_exchanges_of_a_modern_server() {
+        // Groups set explicitly, so an OpenSSL update that changes the
+        // server's defaults does not change the answer.
+        let port = spawn(|a| {
+            a.set_groups_list("X25519MLKEM768:x25519:secp384r1:ffdhe3072")
+                .unwrap()
+        });
+        assert_eq!(
+            scanned(port, ProtoVersion::Tls1_3).unwrap(),
+            [
+                "X25519MLKEM768 (post-quantum)",
+                "ECDHE x25519",
+                "ECDHE secp384r1",
+                "DHE ffdhe3072",
+            ]
+        );
+        // TLS 1.2 ECDHE takes the curves; DHE uses the server's own group,
+        // the 2048-bit one `mozilla_intermediate_v5` sets.
+        assert_eq!(
+            scanned(port, ProtoVersion::Tls1_2).unwrap(),
+            ["ECDHE x25519", "ECDHE secp384r1", "DHE 2048-bit"]
+        );
+        // Not supported, so not enumerated.
+        assert_eq!(scanned(port, ProtoVersion::Tls1_1), None);
+    }
+
+    /// A self-signed certificate on a P-256 key, for an ECDSA-only server.
+    #[cfg(ossl350)]
+    fn ecdsa_identity() -> (
+        openssl::x509::X509,
+        openssl::pkey::PKey<openssl::pkey::Private>,
+    ) {
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::nid::Nid;
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = openssl::pkey::PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let mut name = openssl::x509::X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "ecdsa probe test").unwrap();
+        let name = name.build();
+        let mut builder = openssl::x509::X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&openssl::asn1::Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&openssl::asn1::Asn1Time::days_from_now(30).unwrap())
+            .unwrap();
+        builder
+            .sign(&key, openssl::hash::MessageDigest::sha256())
+            .unwrap();
+        (builder.build(), key)
+    }
+
+    #[test]
+    #[cfg(ossl350)]
+    fn test_scan_lists_every_tls12_curve_behind_an_ecdsa_certificate() {
+        // In TLS 1.2 the certificate's curve must be among the offered
+        // groups, so dropping P-256 from the offer must not end the list.
+        let (cert, key) = ecdsa_identity();
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor.set_security_level(0);
+        acceptor.set_private_key(&key).unwrap();
+        acceptor.set_certificate(&cert).unwrap();
+        acceptor
+            .set_max_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        acceptor
+            .set_groups_list("x25519:secp256r1:secp384r1:secp192r1")
+            .unwrap();
+        let acceptor = acceptor.build();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = acceptor.accept(stream);
+            }
+        });
+        assert_eq!(
+            scanned(port, ProtoVersion::Tls1_2).unwrap(),
+            [
+                "ECDHE x25519",
+                "ECDHE secp256r1",
+                "ECDHE secp384r1",
+                "ECDHE secp192r1"
+            ]
+        );
+    }
+
+    #[test]
+    #[cfg(ossl350)]
+    fn test_scan_finds_weak_key_exchanges_the_connection_does_not_use() {
+        // Prefers P-256, still takes P-192, 1024-bit DHE and RSA key
+        // transport; TLS 1.2 only.
+        let port = spawn(|a| {
+            a.set_security_level(0);
+            a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+            a.set_groups_list("secp256r1:secp192r1").unwrap();
+            a.set_cipher_list(
+                "ECDHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES128-GCM-SHA256:AES128-GCM-SHA256",
+            )
+            .unwrap();
+            a.set_tmp_dh(&Dh::get_1024_160().unwrap()).unwrap();
+        });
+        let scan = scan_tls_with_timeout("127.0.0.1", Some(port), Duration::from_secs(5)).unwrap();
+        let tls12 = scan
+            .protocols
+            .iter()
+            .find(|p| p.version == ProtoVersion::Tls1_2)
+            .unwrap();
+        let kexes = tls12.key_exchanges.as_ref().unwrap();
+        let labels: Vec<_> = kexes.iter().map(KeyExchange::label).collect();
+        assert_eq!(
+            labels,
+            [
+                "ECDHE secp256r1",
+                "ECDHE secp192r1",
+                "DHE 1024-bit",
+                "RSA (no forward secrecy)",
+            ]
+        );
+        let weak: Vec<_> = kexes.iter().filter_map(KeyExchange::weakness).collect();
+        assert_eq!(
+            weak,
+            [
+                "ECDHE 192-bit curve (minimum 224)",
+                "DHE 1024-bit group (minimum 2048)",
+            ]
+        );
+        assert_eq!(scanned(port, ProtoVersion::Tls1_3), None);
+    }
 
     #[test]
     fn test_can_offer_legacy_tls_versions() {

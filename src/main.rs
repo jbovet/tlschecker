@@ -753,6 +753,31 @@ impl Formatter for TextFormat {
                         writeln!(output, "  {}: not supported", proto.version).unwrap();
                     }
                 }
+
+                // Only TLS 1.2 and 1.3 are enumerated (see ProtocolSupport).
+                let enumerated: Vec<_> = scan
+                    .protocols
+                    .iter()
+                    .filter_map(|p| Some((p.version, p.key_exchanges.as_ref()?)))
+                    .collect();
+                if !enumerated.is_empty() {
+                    writeln!(output, "\nSupported Key Exchanges:").unwrap();
+                    for (version, kexes) in enumerated {
+                        if kexes.is_empty() {
+                            writeln!(output, "  {version}: none identified").unwrap();
+                            continue;
+                        }
+                        writeln!(output, "  {version}:").unwrap();
+                        for kex in kexes {
+                            let weak = if kex.weakness().is_some() {
+                                " (weak)"
+                            } else {
+                                ""
+                            };
+                            writeln!(output, "    - {}{weak}", kex.label()).unwrap();
+                        }
+                    }
+                }
             }
 
             if let Some(ref grade) = rs.grade {
@@ -3127,18 +3152,21 @@ pub(crate) mod tests {
                     tested: true,
                     supported: true,
                     ciphers: vec!["TLS_AES_256_GCM_SHA384".to_string()],
+                    key_exchanges: None,
                 },
                 tlschecker::probe::ProtocolSupport {
                     version: tlschecker::probe::ProtoVersion::Tls1_0,
                     tested: true,
                     supported: false,
                     ciphers: vec![],
+                    key_exchanges: None,
                 },
                 tlschecker::probe::ProtocolSupport {
                     version: tlschecker::probe::ProtoVersion::Ssl3,
                     tested: false,
                     supported: false,
                     ciphers: vec![],
+                    key_exchanges: None,
                 },
             ],
         });
@@ -3153,6 +3181,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_scanned_key_exchanges_in_text_and_json() {
+        use tlschecker::kex::{KexMethod, KeyExchange};
+        use tlschecker::probe::{ProtoVersion, ProtocolSupport, TlsScan};
+        let proto = |version, key_exchanges| ProtocolSupport {
+            version,
+            tested: true,
+            supported: true,
+            ciphers: vec![],
+            key_exchanges,
+        };
+        let mut tls_entry = make_test_tls();
+        tls_entry.scan = Some(TlsScan {
+            protocols: vec![
+                proto(ProtoVersion::Tls1_1, None),
+                proto(
+                    ProtoVersion::Tls1_2,
+                    Some(vec![KeyExchange {
+                        method: KexMethod::Dhe,
+                        group: None,
+                        bits: Some(1024),
+                    }]),
+                ),
+                proto(
+                    ProtoVersion::Tls1_3,
+                    Some(vec![KeyExchange {
+                        method: KexMethod::MlKem,
+                        group: Some("X25519MLKEM768".to_string()),
+                        bits: None,
+                    }]),
+                ),
+            ],
+        });
+        let reports = reports(vec![tls_entry]);
+
+        let text = TextFormat.format(&reports);
+        assert!(
+            text.contains(
+                "Supported Key Exchanges:\n  TLSv1.2:\n    - DHE 1024-bit (weak)\n  TLSv1.3:\n    - X25519MLKEM768 (post-quantum)\n"
+            ),
+            "{text}"
+        );
+        // A version that was not enumerated is left out, not listed as empty.
+        assert!(!text.contains("TLSv1.1:\n"), "{text}");
+
+        let v: serde_json::Value = serde_json::from_str(&JsonFormat.format(&reports)).unwrap();
+        let protocols = &v["results"][0]["scan"]["protocols"];
+        assert!(protocols[0]["key_exchanges"].is_null());
+        assert_eq!(
+            protocols[1]["key_exchanges"][0],
+            serde_json::json!({
+                "method": "dhe",
+                "group": null,
+                "bits": 1024,
+                "post_quantum": false,
+                "forward_secrecy": true,
+            })
+        );
+        assert_eq!(protocols[2]["key_exchanges"][0]["post_quantum"], true);
+    }
+
+    #[test]
     fn test_json_format_includes_scan_when_present() {
         let mut tls_entry = make_test_tls();
         tls_entry.scan = Some(tlschecker::probe::TlsScan {
@@ -3161,6 +3250,7 @@ pub(crate) mod tests {
                 tested: true,
                 supported: true,
                 ciphers: vec!["ECDHE-RSA-AES256-GCM-SHA384".to_string()],
+                key_exchanges: None,
             }],
         });
         let output = JsonFormat.format(&reports(vec![tls_entry]));

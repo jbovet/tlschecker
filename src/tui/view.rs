@@ -132,8 +132,8 @@ fn fact_key(key: &str) -> Span<'static> {
 }
 
 /// The negotiated key exchange, green when post-quantum and red when weak.
-fn key_exchange_span(tls: &TLS) -> Span<'static> {
-    match &tls.cipher.key_exchange {
+fn key_exchange_span(kex: Option<&tlschecker::kex::KeyExchange>) -> Span<'static> {
+    match kex {
         Some(kex) if kex.weakness().is_some() => {
             Span::styled(kex.label(), Style::new().fg(Color::Red))
         }
@@ -385,7 +385,10 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
                 None => format!("{} · {}", tls.cipher.version, tls.cipher.name),
             }),
         ]),
-        Line::from(vec![fact_key("Exchange"), key_exchange_span(tls)]),
+        Line::from(vec![
+            fact_key("Exchange"),
+            key_exchange_span(tls.cipher.key_exchange.as_ref()),
+        ]),
         Line::from(vec![
             fact_key("Issuer"),
             Span::raw(format!(
@@ -760,6 +763,29 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                         }
                     } else {
                         lines.push(kv(proto.version.label(), "not supported".to_string()));
+                    }
+                }
+
+                // Only TLS 1.2 and 1.3 are enumerated (see ProtocolSupport).
+                let enumerated: Vec<_> = scan
+                    .protocols
+                    .iter()
+                    .filter_map(|p| Some((p.version, p.key_exchanges.as_ref()?)))
+                    .collect();
+                if !enumerated.is_empty() {
+                    lines.push(section("Key Exchange Scan"));
+                    for (version, kexes) in enumerated {
+                        if kexes.is_empty() {
+                            lines.push(kv(version.label(), "none identified"));
+                            continue;
+                        }
+                        lines.push(kv(version.label(), ""));
+                        for kex in kexes {
+                            lines.push(Line::from(vec![
+                                Span::raw("      · "),
+                                key_exchange_span(Some(kex)),
+                            ]));
+                        }
                     }
                 }
             }
@@ -1319,6 +1345,11 @@ mod tests {
                 tested: true,
                 supported: true,
                 ciphers: vec!["TLS_AES_256_GCM_SHA384".to_string()],
+                key_exchanges: Some(vec![tlschecker::kex::KeyExchange {
+                    method: tlschecker::kex::KexMethod::Ecdhe,
+                    group: Some("x25519".to_string()),
+                    bits: Some(253),
+                }]),
             }],
         });
         let mut app = app_with(
@@ -1328,7 +1359,7 @@ mod tests {
         app.open_detail();
 
         // Tall enough to show the whole report without scrolling.
-        let content = render_sized(&app, 110, 70);
+        let content = render_sized(&app, 110, 80);
         // Sections
         for heading in [
             "Subject",
@@ -1340,6 +1371,7 @@ mod tests {
             "Subject Alternative Names (2)",
             "Certificate Chain (1)",
             "Protocol & Cipher Scan",
+            "Key Exchange Scan",
         ] {
             assert!(content.contains(heading), "missing section {heading:?}");
         }
@@ -1358,6 +1390,7 @@ mod tests {
             "  {:<22}X25519MLKEM768 (post-quantum)",
             "Key Exchange"
         )));
+        assert!(content.contains("      · ECDHE x25519")); // scanned key exchange
         assert!(content.contains("esc back")); // explorer footer
     }
 

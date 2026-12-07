@@ -535,6 +535,9 @@ struct ScanProtocol {
     tested: bool,
     supported: bool,
     ciphers: Vec<String>,
+    /// The key exchanges the server accepted at this version; `null` when
+    /// they were not enumerated (only TLS 1.2 and 1.3 are, when supported).
+    key_exchanges: Option<Vec<KeyExchange>>,
 }
 
 impl From<&tlschecker::probe::TlsScan> for Scan {
@@ -548,6 +551,10 @@ impl From<&tlschecker::probe::TlsScan> for Scan {
                     tested: p.tested,
                     supported: p.supported,
                     ciphers: p.ciphers.clone(),
+                    key_exchanges: p
+                        .key_exchanges
+                        .as_ref()
+                        .map(|k| k.iter().map(KeyExchange::from).collect()),
                 })
                 .collect(),
         }
