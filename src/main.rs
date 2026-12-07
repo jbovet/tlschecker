@@ -127,7 +127,8 @@ struct Args {
     /// repeated. One of: hostname-mismatch, self-signed, untrusted,
     /// invalid-chain-signature, incomplete-chain, invalid-chain-order,
     /// weak-signature, weak-key, expiring-intermediate, weak-protocol,
-    /// weak-cipher, misissuance, not-in-ct.
+    /// weak-cipher, weak-key-exchange, misissuance, not-in-ct,
+    /// classical-key-exchange.
     #[arg(
         long,
         value_name = "FINDING",
@@ -232,6 +233,16 @@ struct Args {
     /// informational finding: it affects neither the status nor the grade.
     #[arg(long)]
     ct_check: bool,
+
+    /// Report a key exchange that is not post-quantum.
+    ///
+    /// The negotiated key exchange (for example X25519MLKEM768, a hybrid with
+    /// the post-quantum ML-KEM, or the classical x25519) is always shown. With
+    /// this flag a classical one is also listed as an informational finding,
+    /// `classical-key-exchange`: traffic recorded now could be decrypted by a
+    /// future quantum computer. It affects neither the status nor the grade.
+    #[arg(long)]
+    pq_check: bool,
 }
 
 /// Parses one `--allow` value, rejecting findings that cannot be accepted.
@@ -263,7 +274,7 @@ fn parse_allowed_finding(s: &str) -> Result<FindingCode, String> {
 ///
 /// The summary table includes Host, Days left, Issuer, Protocol, Revocation
 /// and Status (Healthy/Warning/Critical), plus Grade / CT when they ran;
-/// `--wide` adds Hours left and Cipher Suite.
+/// `--wide` adds Hours left, Cipher Suite and Key Exchange.
 ///
 /// # Status
 ///
@@ -517,6 +528,14 @@ struct SummaryFormat {
     wide: bool,
 }
 
+/// The negotiated key exchange's display form, or `unknown`.
+fn key_exchange_text(cipher: &tlschecker::Cipher) -> String {
+    cipher
+        .key_exchange
+        .as_ref()
+        .map_or_else(|| "unknown".to_string(), |k| k.label())
+}
+
 /// The issuer to show in one cell: its organization, else its common name
 /// (many private and test CAs set only a CN), else `-`.
 fn issuer_name(issuer: &tlschecker::Issuer) -> &str {
@@ -638,6 +657,7 @@ impl Formatter for TextFormat {
             )
             .unwrap();
             writeln!(output, "Protocol: {}", rs.cipher.version).unwrap();
+            writeln!(output, "Key exchange: {}", key_exchange_text(&rs.cipher)).unwrap();
             if let Some(alpn) = &rs.cipher.alpn {
                 writeln!(output, "ALPN: {}", alpn).unwrap();
             }
@@ -802,7 +822,7 @@ impl Formatter for SummaryFormat {
         }
         header.extend(["Issuer", "Protocol"]);
         if self.wide {
-            header.push("Cipher Suite");
+            header.extend(["Cipher Suite", "Key Exchange"]);
         }
         header.extend(["Revocation", "Status"]);
         if show_grade {
@@ -864,6 +884,13 @@ impl Formatter for SummaryFormat {
                         .add_attribute(Attribute::Bold)
                         .fg(Color::Green),
                 );
+                let kex_color = match &rs.cipher.key_exchange {
+                    Some(k) if k.weakness().is_some() => Color::Red,
+                    Some(k) if k.is_post_quantum() => Color::Green,
+                    Some(_) => Color::Reset,
+                    None => Color::DarkGrey,
+                };
+                row.push(Cell::new(key_exchange_text(&rs.cipher)).fg(kex_color));
             }
             row.push(revocation_cell);
             row.push(status_cell);
@@ -1209,6 +1236,9 @@ fn check_host(host_port: &HostPort, opts: CheckOptions) -> Result<TLS, TLSError>
             &cert.certificate.cert_sha256,
         ));
     }
+    if opts.do_pq {
+        cert.apply_pq_check();
+    }
     Ok(cert)
 }
 
@@ -1219,6 +1249,8 @@ struct CheckOptions {
     calculate_grade: bool,
     do_scan: bool,
     do_ct: bool,
+    /// Report a classical key exchange as a finding (see `--pq-check`).
+    do_pq: bool,
     /// Budget for the connect phase of a single host (see `--connect-timeout`).
     connect_timeout: Duration,
     /// Host checks run at once (see `--concurrency`).
@@ -1520,6 +1552,7 @@ fn run(cli: Args) -> Result<RunStatus> {
         calculate_grade: should_grade(final_config.grade, cli.scan) || dashboard,
         do_scan: cli.scan,
         do_ct: cli.ct_check,
+        do_pq: cli.pq_check,
     };
 
     let rx = spawn_checks(jobs, opts);
@@ -1881,6 +1914,7 @@ pub(crate) mod tests {
             calculate_grade: false,
             do_scan: false,
             do_ct: false,
+            do_pq: false,
             connect_timeout: Duration::from_secs(1),
             concurrency: DEFAULT_CONCURRENCY,
         }
@@ -2474,6 +2508,11 @@ pub(crate) mod tests {
                 version: "TLSv1.3".to_string(),
                 bits: 256,
                 alpn: Some("h2".to_string()),
+                key_exchange: Some(tlschecker::kex::KeyExchange {
+                    method: tlschecker::kex::KexMethod::MlKem,
+                    group: Some("X25519MLKEM768".to_string()),
+                    bits: None,
+                }),
             },
             certificate: tlschecker::CertificateInfo {
                 hostname: "test.example.com".to_string(),
@@ -2619,6 +2658,53 @@ pub(crate) mod tests {
         );
         assert_eq!(chain[1]["key"]["bits"], 1024);
         assert!(chain[2]["key"].is_null() && chain[2].get("key").is_some());
+    }
+
+    #[test]
+    fn test_key_exchange_in_text_and_json() {
+        let tls = make_test_tls(); // X25519MLKEM768
+        let text = TextFormat.format(&reports(vec![tls.clone()]));
+        assert!(
+            text.contains("Protocol: TLSv1.3\nKey exchange: X25519MLKEM768 (post-quantum)\n"),
+            "{text}"
+        );
+
+        let mut dhe = tls.clone();
+        dhe.cipher.key_exchange = Some(tlschecker::kex::KeyExchange {
+            method: tlschecker::kex::KexMethod::Dhe,
+            group: None,
+            bits: Some(1024),
+        });
+        let mut unknown = tls.clone();
+        unknown.cipher.key_exchange = None;
+        let text = TextFormat.format(&reports(vec![unknown.clone()]));
+        assert!(text.contains("Key exchange: unknown\n"), "{text}");
+
+        let v: serde_json::Value =
+            serde_json::from_str(&JsonFormat.format(&reports(vec![tls, dhe, unknown]))).unwrap();
+        let kex = |i: usize| v["results"][i]["connection"]["key_exchange"].clone();
+        assert_eq!(
+            kex(0),
+            serde_json::json!({
+                "method": "ml_kem",
+                "group": "X25519MLKEM768",
+                "bits": null,
+                "post_quantum": true,
+                "forward_secrecy": true
+            })
+        );
+        assert_eq!(
+            kex(1),
+            serde_json::json!({
+                "method": "dhe",
+                "group": null,
+                "bits": 1024,
+                "post_quantum": false,
+                "forward_secrecy": true
+            })
+        );
+        let connection = &v["results"][2]["connection"];
+        assert!(connection["key_exchange"].is_null() && connection.get("key_exchange").is_some());
     }
 
     #[test]
@@ -2903,12 +2989,20 @@ pub(crate) mod tests {
                 "Issuer",
                 "Protocol",
                 "Cipher Suite",
+                "Key Exchange",
                 "Revocation",
                 "Status"
             ]
         );
         assert!(output.contains("TLS_AES_256_GCM_SHA384"));
+        assert!(output.contains("X25519MLKEM768 (post-quantum)"));
         assert!(output.contains("8760"));
+
+        // A key exchange that could not be determined says so.
+        let mut tls = make_test_tls();
+        tls.cipher.key_exchange = None;
+        let output = SummaryFormat { wide: true }.format(&reports(vec![tls]));
+        assert!(output.contains("unknown"), "{output}");
     }
 
     #[test]

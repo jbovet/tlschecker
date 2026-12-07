@@ -14,6 +14,12 @@ repository = "https://github.com/jbovet/tlschecker"
 [dependencies]
 prometheus = { version = "0.14.0", features = ["process", "push"] }
 openssl = { version = "0.10.82", features = ["vendored"] }
+# Raw OpenSSL calls the `openssl` crate has no wrapper for: the negotiated
+# key-exchange group (`SSL_get0_group_name`, OpenSSL 3.2+; vendored is 3.6).
+# `foreign-types` provides `as_ptr()` on the `openssl` types. Both are already
+# in the tree through `openssl`; keep their versions in step with it.
+openssl-sys = "0.9.118"
+foreign-types = "0.3.2"
 # Locates the OS trust store; needed because `openssl` is vendored, so its
 # compiled-in default cert paths do not exist on macOS (and vary on Linux).
 openssl-probe = "0.2.2"

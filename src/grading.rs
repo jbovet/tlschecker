@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::kex::{KexMethod, KeyExchange};
+
 /// Individual category score on a 0-100 scale.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct CategoryScore {
@@ -35,6 +37,10 @@ pub struct GradingInput {
     pub protocol_version: String,
     pub cipher_name: String,
     pub cipher_bits: i32,
+    /// The negotiated key exchange, when it could be determined. Scores the
+    /// Key Exchange category (the cipher name is the fallback), and a weak one
+    /// ([`KeyExchange::weakness`]) caps the grade at C.
+    pub key_exchange: Option<KeyExchange>,
     pub cert_key_bits: u32,
     pub cert_key_algorithm: String,
     pub is_expired: bool,
@@ -89,9 +95,28 @@ fn score_cipher_bits(bits: i32) -> (u8, String) {
 
 /// Score the key exchange mechanism.
 ///
-/// Forward secrecy (ECDHE/DHE) is strongly preferred.
-/// TLS 1.3 ciphers (prefixed with `TLS_`) always use ephemeral key exchange.
-fn score_key_exchange(cipher_name: &str) -> (u8, String) {
+/// Forward secrecy (ECDHE/DHE) is strongly preferred. The negotiated key
+/// exchange decides when it is known, so a TLS 1.3 FFDHE group scores as DHE
+/// and a small DHE group as weak; otherwise the cipher suite name is the
+/// guide, and TLS 1.3 suites (prefixed with `TLS_`) count as ECDHE.
+fn score_key_exchange(cipher_name: &str, kex: Option<&KeyExchange>) -> (u8, String) {
+    if let Some(kex) = kex {
+        if let Some(weakness) = kex.weakness() {
+            return (20, format!("{weakness} - Weak; caps the grade at C"));
+        }
+        return match kex.method {
+            KexMethod::MlKem => (
+                100,
+                format!(
+                    "{} - Post-quantum, forward secrecy",
+                    kex.group.as_deref().unwrap_or("ML-KEM")
+                ),
+            ),
+            KexMethod::Ecdhe => (100, format!("{} - Forward secrecy", kex.label())),
+            KexMethod::Dhe => (80, format!("{} - Forward secrecy", kex.label())),
+            KexMethod::Rsa => (30, "RSA key exchange - No forward secrecy".into()),
+        };
+    }
     if cipher_name.contains("ECDHE") || cipher_name.starts_with("TLS_") {
         (100, "ECDHE - Forward secrecy".into())
     } else if cipher_name.contains("DHE") {
@@ -200,8 +225,8 @@ const CAP_NEGOTIATED_OBSOLETE_PROTOCOL: u8 = 54; // D max
 
 /// Ceiling applied for trust problems (self-signed, untrusted chain, hostname
 /// mismatch, invalid chain signature), for a weak key in the leaf or an
-/// intermediate, and for scan-/negotiation-discovered weaknesses (obsolete
-/// protocol support, weak cipher).
+/// intermediate, for a weak negotiated key exchange, and for scan-/
+/// negotiation-discovered weaknesses (obsolete protocol support, weak cipher).
 ///
 /// Set to the top of the C band in [`score_to_letter`] so the cap means
 /// "C at best" — keep this in lockstep with that band if it ever changes.
@@ -233,7 +258,8 @@ const CAP_TRUST_OR_WEAKNESS: u8 = 69; // C max
 pub fn calculate_grade(input: &GradingInput) -> TLSGrade {
     let (protocol_score, protocol_reason) = score_protocol(&input.protocol_version);
     let (cipher_score, cipher_reason) = score_cipher_bits(input.cipher_bits);
-    let (kex_score, kex_reason) = score_key_exchange(&input.cipher_name);
+    let (kex_score, kex_reason) =
+        score_key_exchange(&input.cipher_name, input.key_exchange.as_ref());
     let (key_size_score, mut key_size_reason) =
         score_cert_key_size(input.cert_key_bits, &input.cert_key_algorithm);
     if input.has_weak_key {
@@ -303,6 +329,13 @@ pub fn calculate_grade(input: &GradingInput) -> TLSGrade {
     if input.has_weak_key {
         composite = composite.min(CAP_TRUST_OR_WEAKNESS);
     }
+    if input
+        .key_exchange
+        .as_ref()
+        .is_some_and(|k| k.weakness().is_some())
+    {
+        composite = composite.min(CAP_TRUST_OR_WEAKNESS);
+    }
 
     let grade = score_to_letter(composite);
 
@@ -322,6 +355,7 @@ mod tests {
             protocol_version: "TLSv1.3".into(),
             cipher_name: "TLS_AES_256_GCM_SHA384".into(),
             cipher_bits: 256,
+            key_exchange: None,
             cert_key_bits: 2048,
             cert_key_algorithm: "RSA".into(),
             is_expired: false,
@@ -604,10 +638,73 @@ mod tests {
 
     #[test]
     fn test_key_exchange_scoring() {
-        assert_eq!(score_key_exchange("ECDHE-RSA-AES256-GCM-SHA384").0, 100);
-        assert_eq!(score_key_exchange("TLS_AES_256_GCM_SHA384").0, 100);
-        assert_eq!(score_key_exchange("DHE-RSA-AES256-GCM-SHA384").0, 80);
-        assert_eq!(score_key_exchange("AES256-GCM-SHA384").0, 20); // unknown
+        // Without a known key exchange, the suite name is the guide.
+        assert_eq!(
+            score_key_exchange("ECDHE-RSA-AES256-GCM-SHA384", None).0,
+            100
+        );
+        assert_eq!(score_key_exchange("TLS_AES_256_GCM_SHA384", None).0, 100);
+        assert_eq!(score_key_exchange("DHE-RSA-AES256-GCM-SHA384", None).0, 80);
+        assert_eq!(score_key_exchange("AES256-GCM-SHA384", None).0, 20); // unknown
+    }
+
+    fn kex(method: KexMethod, group: Option<&str>, bits: Option<u32>) -> KeyExchange {
+        KeyExchange {
+            method,
+            group: group.map(str::to_string),
+            bits,
+        }
+    }
+
+    #[test]
+    fn test_key_exchange_scoring_uses_the_negotiated_group() {
+        let tls13 = "TLS_AES_256_GCM_SHA384";
+        let pq = kex(KexMethod::MlKem, Some("X25519MLKEM768"), None);
+        assert_eq!(
+            score_key_exchange(tls13, Some(&pq)),
+            (
+                100,
+                "X25519MLKEM768 - Post-quantum, forward secrecy".to_string()
+            )
+        );
+        let ecdhe = kex(KexMethod::Ecdhe, Some("x25519"), Some(253));
+        assert_eq!(
+            score_key_exchange(tls13, Some(&ecdhe)),
+            (100, "ECDHE x25519 - Forward secrecy".to_string())
+        );
+        // A TLS 1.3 suite name used to count every group as ECDHE.
+        let ffdhe = kex(KexMethod::Dhe, Some("ffdhe2048"), Some(2048));
+        assert_eq!(
+            score_key_exchange(tls13, Some(&ffdhe)),
+            (80, "DHE ffdhe2048 - Forward secrecy".to_string())
+        );
+        // A suite naming no key exchange used to score as unknown.
+        let rsa = kex(KexMethod::Rsa, None, None);
+        assert_eq!(score_key_exchange("AES256-GCM-SHA384", Some(&rsa)).0, 30);
+        let weak = kex(KexMethod::Dhe, None, Some(1024));
+        assert_eq!(
+            score_key_exchange("DHE-RSA-AES128-GCM-SHA256", Some(&weak)),
+            (
+                20,
+                "DHE 1024-bit group (minimum 2048) - Weak; caps the grade at C".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_weak_key_exchange_caps_at_c() {
+        let dhe = |bits| {
+            make_input(|i| {
+                i.protocol_version = "TLSv1.2".into();
+                i.cipher_name = "DHE-RSA-AES256-GCM-SHA384".into();
+                i.key_exchange = Some(kex(KexMethod::Dhe, None, Some(bits)));
+            })
+        };
+        let strong = calculate_grade(&dhe(2048));
+        assert!(strong.score > 69, "{strong:?}");
+        let weak = calculate_grade(&dhe(1024));
+        assert_eq!(weak.score, 69);
+        assert_eq!(weak.grade, "C");
     }
 
     // ── score_cipher_bits edge cases ─────────────────────────────────
@@ -870,11 +967,11 @@ mod tests {
 
     #[test]
     fn test_key_exchange_ecdh_static() {
-        assert_eq!(score_key_exchange("ECDH-RSA-AES256-SHA384").0, 50);
+        assert_eq!(score_key_exchange("ECDH-RSA-AES256-SHA384", None).0, 50);
     }
 
     #[test]
     fn test_key_exchange_rsa() {
-        assert_eq!(score_key_exchange("RSA-AES256-SHA256").0, 30);
+        assert_eq!(score_key_exchange("RSA-AES256-SHA256", None).0, 30);
     }
 }

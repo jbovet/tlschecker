@@ -30,6 +30,7 @@ pub mod certext;
 pub mod ct;
 mod der;
 pub mod grading;
+pub mod kex;
 pub mod probe;
 pub mod sct;
 pub mod verdict;
@@ -151,6 +152,14 @@ pub enum SecurityWarning {
     /// be safe (RSA/DSA below [`MIN_RSA_KEY_BITS`], EC below
     /// [`MIN_EC_KEY_BITS`]). Caps the grade at C.
     WeakKey(String),
+    /// The negotiated key exchange is too small to be safe: a DHE group below
+    /// [`kex::MIN_DHE_BITS`] or an ECDHE curve below [`MIN_EC_KEY_BITS`]
+    /// ([`kex::KeyExchange::weakness`]). Caps the grade at C.
+    WeakKeyExchange(String),
+    /// The negotiated key exchange is classical, not post-quantum (only with
+    /// `--pq-check`, via [`TLS::apply_pq_check`]). Informational: does not
+    /// affect the grade.
+    ClassicalKeyExchange(String),
 }
 
 impl SecurityWarning {
@@ -171,7 +180,9 @@ impl SecurityWarning {
             | SecurityWarning::Untrusted(msg)
             | SecurityWarning::CertificateMisissuance(msg)
             | SecurityWarning::InvalidChainSignature(msg)
-            | SecurityWarning::WeakKey(msg) => msg,
+            | SecurityWarning::WeakKey(msg)
+            | SecurityWarning::WeakKeyExchange(msg)
+            | SecurityWarning::ClassicalKeyExchange(msg) => msg,
         }
     }
 }
@@ -267,6 +278,10 @@ pub struct Cipher {
     /// or `None` if the server did not select one.
     #[serde(default)]
     pub alpn: Option<String>,
+    /// The negotiated key exchange (group, method, size), or `None` when it
+    /// could not be determined. See [`kex`].
+    #[serde(default)]
+    pub key_exchange: Option<kex::KeyExchange>,
 }
 
 /// Comprehensive X.509 certificate information.
@@ -1075,7 +1090,8 @@ fn scan_accepts_weak_cipher(scan: &probe::TlsScan) -> bool {
 
 /// Derives security warnings from the connection that was actually
 /// negotiated: an obsolete (SSLv2/SSLv3) or deprecated (TLS 1.0/1.1) protocol
-/// version, or a weak cipher suite ([`is_weak_cipher`]).
+/// version, a weak cipher suite ([`is_weak_cipher`]), or a weak key exchange
+/// ([`kex::KeyExchange::weakness`]).
 ///
 /// Runs on every check, unlike [`analyze_scan`], which reports what the server
 /// *supports* and needs `--scan`. Without it, a host reachable only through
@@ -1100,6 +1116,11 @@ fn analyze_negotiated(cipher: &Cipher) -> Vec<SecurityWarning> {
         warnings.push(SecurityWarning::WeakCipher(format!(
             "Connection negotiated weak cipher {}",
             cipher.name
+        )));
+    }
+    if let Some(reason) = cipher.key_exchange.as_ref().and_then(|k| k.weakness()) {
+        warnings.push(SecurityWarning::WeakKeyExchange(format!(
+            "Connection negotiated a weak key exchange: {reason}"
         )));
     }
     warnings
@@ -1174,6 +1195,7 @@ fn build_grading_input(
         protocol_version: cipher.version.clone(),
         cipher_name: cipher.name.clone(),
         cipher_bits: cipher.bits,
+        key_exchange: cipher.key_exchange.clone(),
         cert_key_bits: certificate.cert_key_bits,
         cert_key_algorithm: certificate.cert_key_algorithm.clone(),
         is_expired: certificate.is_expired,
@@ -1874,14 +1896,17 @@ impl TLS {
         // `Ssl` object associated with this stream
         let ssl = stream.ssl();
 
+        let cipher_name = ssl
+            .current_cipher()
+            .map(|c| c.name().to_string())
+            .unwrap_or_else(|| "Unknown".to_string());
+        // The connection's protocol — not `SslCipherRef::version`, which is
+        // the oldest version the suite exists in.
+        let version = ssl.version_str().to_string();
         let cipher = Cipher {
-            name: ssl
-                .current_cipher()
-                .map(|c| c.name().to_string())
-                .unwrap_or_else(|| "Unknown".to_string()),
-            // The connection's protocol — not `SslCipherRef::version`, which is
-            // the oldest version the suite exists in.
-            version: ssl.version_str().to_string(),
+            key_exchange: kex::negotiated(ssl, &version, &cipher_name),
+            name: cipher_name,
+            version,
             bits: ssl.current_cipher().map(|c| c.bits().secret).unwrap_or(0),
             // The negotiated ALPN protocol, if any (e.g. "h2", "http/1.1").
             alpn: ssl
@@ -2122,6 +2147,35 @@ impl TLS {
         }
     }
 
+    /// Reports a classical key exchange (`--pq-check`).
+    ///
+    /// Appends a [`SecurityWarning::ClassicalKeyExchange`] when the negotiated
+    /// key exchange is known and not post-quantum
+    /// ([`kex::KeyExchange::is_post_quantum`]). An unknown key exchange adds
+    /// nothing, like an unknown CT status. Calling it again adds no second
+    /// warning.
+    ///
+    /// Informational, and the grade is unchanged: post-quantum key exchange is
+    /// still being rolled out, so its absence says where a host stands rather
+    /// than that it is misconfigured.
+    pub fn apply_pq_check(&mut self) {
+        let Some(kex) = &self.cipher.key_exchange else {
+            return;
+        };
+        let warnings = &mut self.certificate.security_warnings;
+        if kex.is_post_quantum()
+            || warnings
+                .iter()
+                .any(|w| matches!(w, SecurityWarning::ClassicalKeyExchange(_)))
+        {
+            return;
+        }
+        warnings.push(SecurityWarning::ClassicalKeyExchange(format!(
+            "Connection negotiated classical key exchange {}: traffic recorded now could be decrypted by a future quantum computer",
+            kex.label()
+        )));
+    }
+
     /// Incorporates the outcome of [`ct::check_ct_status`].
     ///
     /// A definitive answer goes through [`TLS::apply_ct`]. An `Err` ("could
@@ -2183,13 +2237,21 @@ impl TLS {
     }
 }
 
+/// The groups the legacy retry offers: the default ones first (the key share
+/// goes to the first), then the post-quantum and finite-field groups browsers
+/// leave out.
+const LEGACY_GROUPS: &str = "?X25519MLKEM768:?X25519:?secp256r1:?X448:?secp384r1:?secp521r1:\
+?SecP256r1MLKEM768:?SecP384r1MLKEM1024:?MLKEM512:?MLKEM768:?MLKEM1024:\
+?ffdhe2048:?ffdhe3072:?ffdhe4096:?ffdhe6144:?ffdhe8192";
+
 /// Connects to `addrs` and completes the inspecting handshake with `host`.
 ///
 /// Peer verification is disabled on purpose (see [`TLS::from_with_timeout`]).
 /// With `legacy`, OpenSSL's security level is lowered to 0 so protocol
 /// versions and parameters the default level refuses (TLS 1.0/1.1, SHA-1
-/// signatures, small keys) can still be negotiated — only used to retry a
-/// server that rejected the default handshake.
+/// signatures, small keys) can still be negotiated, and every key exchange
+/// group is offered ([`LEGACY_GROUPS`]) — only used to retry a server that
+/// rejected the default handshake.
 fn inspecting_handshake(
     host: &str,
     addrs: &[SocketAddr],
@@ -2202,6 +2264,11 @@ fn inspecting_handshake(
     context.set_verify(SslVerifyMode::empty());
     if legacy {
         context.set_security_level(0);
+        // Every group, not only the browser-like defaults the first attempt
+        // offers, so a server that takes only, say, SecP384r1MLKEM1024 or
+        // ffdhe4096 can still be inspected. Best-effort: `?` skips a group
+        // this OpenSSL lacks, and if the list is refused the defaults stay.
+        let _ = context.set_groups_list(LEGACY_GROUPS);
     }
     // Advertise HTTP/2 and HTTP/1.1 via ALPN so we can report what the
     // server negotiates. Wire format: each protocol is a length-prefixed
@@ -2834,6 +2901,11 @@ mod tests {
                 version: "TLSv1.3".to_string(),
                 bits: 256,
                 alpn: Some("h2".to_string()),
+                key_exchange: Some(crate::kex::KeyExchange {
+                    method: crate::kex::KexMethod::MlKem,
+                    group: Some("X25519MLKEM768".to_string()),
+                    bits: None,
+                }),
             },
             certificate: CertificateInfo {
                 hostname: "test.example.com".to_string(),
@@ -2911,6 +2983,7 @@ mod tests {
             protocol_version: tls.cipher.version.clone(),
             cipher_name: tls.cipher.name.clone(),
             cipher_bits: tls.cipher.bits,
+            key_exchange: tls.cipher.key_exchange.clone(),
             cert_key_bits: tls.certificate.cert_key_bits,
             cert_key_algorithm: tls.certificate.cert_key_algorithm.clone(),
             is_expired: tls.certificate.is_expired,
@@ -5000,6 +5073,7 @@ mod tests {
             version: version.to_string(),
             bits: 128,
             alpn: None,
+            key_exchange: None,
         }
     }
 
@@ -5036,6 +5110,85 @@ mod tests {
         // Both at once: one warning each.
         let w = super::analyze_negotiated(&negotiated_cipher("TLSv1", "RC4-MD5"));
         assert_eq!(w.len(), 2, "{w:?}");
+    }
+
+    fn dhe(bits: u32) -> crate::kex::KeyExchange {
+        crate::kex::KeyExchange {
+            method: crate::kex::KexMethod::Dhe,
+            group: None,
+            bits: Some(bits),
+        }
+    }
+
+    #[test]
+    fn test_analyze_negotiated_flags_weak_key_exchange() {
+        let mut cipher = negotiated_cipher("TLSv1.2", "DHE-RSA-AES128-GCM-SHA256");
+        cipher.key_exchange = Some(dhe(1024));
+        let w = super::analyze_negotiated(&cipher);
+        assert!(
+            matches!(&w[..], [super::SecurityWarning::WeakKeyExchange(m)]
+                if m == "Connection negotiated a weak key exchange: DHE 1024-bit group (minimum 2048)"),
+            "{w:?}"
+        );
+        // A 2048-bit group, or a key exchange that could not be read, is clean.
+        cipher.key_exchange = Some(dhe(2048));
+        assert!(super::analyze_negotiated(&cipher).is_empty());
+        cipher.key_exchange = None;
+        assert!(super::analyze_negotiated(&cipher).is_empty());
+    }
+
+    #[test]
+    fn test_weak_key_exchange_caps_the_grade() {
+        let mut tls = make_test_tls();
+        tls.cipher.key_exchange = Some(dhe(1024));
+        let input = super::build_grading_input(&tls.cipher, &tls.certificate, None);
+        assert_eq!(input.key_exchange, Some(dhe(1024)));
+        assert_eq!(grading::calculate_grade(&input).grade, "C");
+    }
+
+    fn classical_findings(tls: &TLS) -> usize {
+        tls.certificate
+            .security_warnings
+            .iter()
+            .filter(|w| matches!(w, SecurityWarning::ClassicalKeyExchange(_)))
+            .count()
+    }
+
+    #[test]
+    fn test_apply_pq_check() {
+        // Post-quantum (the test default): nothing to report.
+        let mut tls = make_test_tls();
+        tls.apply_pq_check();
+        assert_eq!(classical_findings(&tls), 0);
+
+        // Unknown: neither post-quantum nor classical, so no finding.
+        tls.cipher.key_exchange = None;
+        tls.apply_pq_check();
+        assert_eq!(classical_findings(&tls), 0);
+
+        // Classical: one Info finding, however often it is applied.
+        tls.cipher.key_exchange = Some(crate::kex::KeyExchange {
+            method: crate::kex::KexMethod::Ecdhe,
+            group: Some("x25519".to_string()),
+            bits: Some(253),
+        });
+        let before = tls
+            .assess(&crate::verdict::VerdictPolicy::default())
+            .verdict;
+        tls.apply_pq_check();
+        tls.apply_pq_check();
+        assert_eq!(classical_findings(&tls), 1);
+        let message = tls.certificate.security_warnings.last().unwrap().message();
+        assert!(
+            message.contains("classical key exchange ECDHE x25519"),
+            "{message}"
+        );
+        // Informational: the status is unchanged.
+        let after = tls.assess(&crate::verdict::VerdictPolicy::default());
+        assert_eq!(after.verdict, before);
+        assert!(after.findings.iter().any(|f| f.code
+            == crate::verdict::FindingCode::ClassicalKeyExchange
+            && f.severity == crate::verdict::Severity::Info));
     }
 
     #[test]
