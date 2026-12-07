@@ -199,6 +199,26 @@ pub struct Chain {
     pub valid_to_unix: i64,
     /// Signature algorithm used by the certificate
     pub signature_algorithm: String,
+    /// Public key algorithm, named as [`CertificateInfo::cert_key_algorithm`]
+    /// names the leaf's (e.g. `"RSA"`, `"EC"`); `"Unknown"` when the key
+    /// could not be read.
+    #[serde(default)]
+    pub key_algorithm: String,
+    /// Public key size in bits; 0 when the key could not be read.
+    #[serde(default)]
+    pub key_bits: u32,
+}
+
+impl Chain {
+    /// The public key for display, e.g. `"RSA 1024-bit"`; `"unknown"` when
+    /// the key could not be read.
+    pub fn key_label(&self) -> String {
+        if self.key_bits == 0 {
+            "unknown".to_string()
+        } else {
+            format!("{} {}-bit", self.key_algorithm, self.key_bits)
+        }
+    }
 }
 
 /// Complete TLS connection information including cipher and certificate details.
@@ -902,6 +922,46 @@ fn weak_key_reason(cert: &X509Ref) -> Option<String> {
     };
     let bits = key.bits();
     (bits < min).then(|| format!("{name} {bits}-bit key (minimum {min})"))
+}
+
+/// Names a public key algorithm for display, as
+/// [`CertificateInfo::cert_key_algorithm`] and [`Chain::key_algorithm`]
+/// report it: `"RSA"`, `"RSA-PSS"`, `"EC"`, `"DSA"`, `"DH"`, `"ED25519"`,
+/// `"ED448"`, or `"Unknown"` for anything else.
+fn key_algorithm_name(id: openssl::pkey::Id) -> String {
+    use openssl::pkey::Id;
+
+    match id {
+        Id::RSA => "RSA",
+        Id::RSA_PSS => "RSA-PSS",
+        Id::EC => "EC",
+        Id::DSA => "DSA",
+        Id::DH => "DH",
+        Id::ED25519 => "ED25519",
+        Id::ED448 => "ED448",
+        _ => "Unknown",
+    }
+    .to_string()
+}
+
+/// Describes one presented certificate for [`CertificateInfo::chain`],
+/// including its public key, so a weak link can be found in the listing.
+fn chain_entry(cert: &X509Ref) -> Chain {
+    let (key_algorithm, key_bits) = match cert.public_key() {
+        Ok(key) => (key_algorithm_name(key.id()), key.bits()),
+        Err(_) => ("Unknown".to_string(), 0),
+    };
+    Chain {
+        subject: from_entries(cert.subject_name().entries_by_nid(Nid::COMMONNAME)),
+        valid_to: cert.not_after().to_string(),
+        valid_from: cert.not_before().to_string(),
+        valid_from_unix: asn1_time_to_unix(cert.not_before()),
+        valid_to_unix: asn1_time_to_unix(cert.not_after()),
+        issuer: from_entries(cert.issuer_name().entries_by_nid(Nid::COMMONNAME)),
+        signature_algorithm: cert.signature_algorithm().object().to_string(),
+        key_algorithm,
+        key_bits,
+    }
 }
 
 /// Names a certificate in warning messages: its subject Common Name or, for
@@ -1783,8 +1843,6 @@ impl TLS {
         calculate_grade: bool,
         timeout: Duration,
     ) -> Result<TLS, TLSError> {
-        use openssl::nid::Nid;
-
         // Trim any whitespace, and strip brackets that wrap IPv6 literals
         // (e.g. "[::1]" -> "::1") so address resolution and hostname matching
         // both operate on a bare address. Internationalized hostnames are
@@ -1839,15 +1897,7 @@ impl TLS {
         // Create the Chain objects for return data
         let chain_info = peer_cert_chain
             .iter()
-            .map(|chain| Chain {
-                subject: from_entries(chain.subject_name().entries_by_nid(Nid::COMMONNAME)),
-                valid_to: chain.not_after().to_string(),
-                valid_from: chain.not_before().to_string(),
-                valid_from_unix: asn1_time_to_unix(chain.not_before()),
-                valid_to_unix: asn1_time_to_unix(chain.not_after()),
-                issuer: from_entries(chain.issuer_name().entries_by_nid(Nid::COMMONNAME)),
-                signature_algorithm: chain.signature_algorithm().object().to_string(),
-            })
+            .map(chain_entry)
             .collect::<Vec<Chain>>();
 
         let x509_ref = ssl
@@ -1957,15 +2007,7 @@ impl TLS {
             .public_key()
             .map_err(|e| TLSError::Certificate(e.to_string()))?;
         let cert_key_bits = public_key.bits();
-        let cert_key_algorithm = match public_key.id() {
-            openssl::pkey::Id::RSA => "RSA".to_string(),
-            openssl::pkey::Id::EC => "EC".to_string(),
-            openssl::pkey::Id::DSA => "DSA".to_string(),
-            openssl::pkey::Id::DH => "DH".to_string(),
-            openssl::pkey::Id::ED25519 => "ED25519".to_string(),
-            openssl::pkey::Id::ED448 => "ED448".to_string(),
-            _ => "Unknown".to_string(),
-        };
+        let cert_key_algorithm = key_algorithm_name(public_key.id());
 
         let certificate = CertificateInfo {
             hostname: host.to_string(),
@@ -2830,6 +2872,8 @@ mod tests {
                     valid_from_unix: 1_735_689_600,
                     valid_to_unix: 1_798_761_599,
                     signature_algorithm: "sha256WithRSAEncryption".to_string(),
+                    key_algorithm: "RSA".to_string(),
+                    key_bits: 2048,
                 }]),
                 revocation_status: RevocationStatus::NotChecked,
                 revocation_detail: None,
@@ -4446,6 +4490,55 @@ mod tests {
             ],
             "got: {warnings:?}"
         );
+    }
+
+    #[test]
+    fn test_chain_entry_describes_the_key() {
+        use openssl::nid::Nid;
+
+        let (ca_cert, ca_key) = make_test_ca("Key CA");
+        let entry = |key: PKey<Private>| {
+            super::chain_entry(&make_test_cert_with_key(
+                "int.example.com",
+                &key,
+                Some((&ca_cert, &ca_key)),
+            ))
+        };
+
+        let rsa = entry(rsa_key(1024));
+        assert_eq!((rsa.key_algorithm.as_str(), rsa.key_bits), ("RSA", 1024));
+        assert_eq!(rsa.key_label(), "RSA 1024-bit");
+        assert_eq!(rsa.subject, "int.example.com");
+        assert_eq!(rsa.issuer, "Key CA");
+
+        assert_eq!(
+            entry(ec_key(Nid::X9_62_PRIME256V1)).key_label(),
+            "EC 256-bit"
+        );
+        assert_eq!(
+            entry(PKey::generate_ed25519().unwrap()).key_algorithm,
+            "ED25519"
+        );
+
+        // A key that could not be read, e.g. a library result deserialized
+        // from before the field existed.
+        let unread = Chain {
+            key_algorithm: String::new(),
+            key_bits: 0,
+            ..rsa
+        };
+        assert_eq!(unread.key_label(), "unknown");
+    }
+
+    #[test]
+    fn test_key_algorithm_names() {
+        use openssl::pkey::Id;
+
+        assert_eq!(super::key_algorithm_name(Id::RSA), "RSA");
+        assert_eq!(super::key_algorithm_name(Id::RSA_PSS), "RSA-PSS");
+        assert_eq!(super::key_algorithm_name(Id::EC), "EC");
+        assert_eq!(super::key_algorithm_name(Id::ED448), "ED448");
+        assert_eq!(super::key_algorithm_name(Id::X25519), "Unknown");
     }
 
     #[test]

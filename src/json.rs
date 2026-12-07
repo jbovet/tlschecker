@@ -438,6 +438,8 @@ struct ChainCert {
     not_before_unix: Option<i64>,
     not_after_unix: Option<i64>,
     signature_algorithm: String,
+    /// `null` when the key could not be read.
+    key: Option<Key>,
 }
 
 impl From<&Chain> for ChainCert {
@@ -450,6 +452,10 @@ impl From<&Chain> for ChainCert {
             not_before_unix: unix(c.valid_from_unix),
             not_after_unix: unix(c.valid_to_unix),
             signature_algorithm: c.signature_algorithm.clone(),
+            key: (c.key_bits > 0).then(|| Key {
+                algorithm: c.key_algorithm.clone(),
+                bits: c.key_bits,
+            }),
         }
     }
 }

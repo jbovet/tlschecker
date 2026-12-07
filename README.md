@@ -375,7 +375,8 @@ in input order — including hosts that could not be checked:
         "revocation": { "status": "not_checked", "reason": null, "detail": null },
         "urls": { "ocsp": [], "ca_issuers": [], "crl": [] },
         "chain": [ { "subject": "example.com", "issuer": "Example CA",
-                     "not_before": "…", "not_after": "…", "…": "…" } ],
+                     "not_before": "…", "not_after": "…",
+                     "key": { "algorithm": "RSA", "bits": 2048 }, "…": "…" } ],
         "…": "…"
       },
       "grade": null,
@@ -410,7 +411,9 @@ in input order — including hosts that could not be checked:
 - **`status`** is the same verdict and findings the summary, dashboard,
   Prometheus and exit code use (see *Status & exit codes*).
 - **Timestamps** are RFC 3339 UTC strings with the Unix seconds alongside;
-  `chain` lists every certificate the server presented, leaf first.
+  `chain` lists every certificate the server presented, leaf first, each with
+  its own `key` (`null` if it could not be read), so a `weak-key` finding on an
+  intermediate can be traced to its entry.
 - **Stability:** from `schema_version` 1 on, changes are additive (new keys).
   Renaming, removing or retyping a key bumps the version.
 

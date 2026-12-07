@@ -14,6 +14,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lowered the grade, and the grade never sets the status. A root the server
   sends is not checked, since clients use their own copy. Accept it with
   `--allow weak-key`.
+- Each certificate in the chain now shows its public key: a `Key:` line in
+  the text output's chain listing and in the dashboard explorer, and a `key`
+  object (`algorithm`, `bits`; `null` if unreadable) on every JSON `chain`
+  entry. Before, only the leaf's key was shown anywhere.
 
 ### Changed
 
@@ -22,6 +26,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   key on an otherwise modern server at A.
 - A chain certificate without a Common Name is named by its subject DN in
   findings (e.g. `O=Legacy Trust, OU=Class 3 CA`) instead of `Unknown`.
+- An RSA-PSS key is named `RSA-PSS` instead of `Unknown`.
 - The Docker image is now built with Rust 1.100.1 (was 1.98). The MSRV stays
   at 1.88.0.
 
@@ -37,7 +42,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking
 
 - Library only (the command line is not affected): `SecurityWarning` has a new
-  `WeakKey` variant, and `grading::GradingInput` a new `has_weak_key` field.
+  `WeakKey` variant, `grading::GradingInput` a new `has_weak_key` field, and
+  `Chain` new `key_algorithm` / `key_bits` fields.
 
 ## [3.0.0] - 2026-10-16
 

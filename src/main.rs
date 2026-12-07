@@ -767,6 +767,7 @@ impl Formatter for TextFormat {
                     writeln!(output, "\tValid until: {:?}", c.valid_to).unwrap();
                     writeln!(output, "\tIssuer: {:?}", c.issuer).unwrap();
                     writeln!(output, "\tSignature algorithm: {:?}", c.signature_algorithm).unwrap();
+                    writeln!(output, "\tKey: {:?}", c.key_label()).unwrap();
                 }
             }
         }
@@ -2511,6 +2512,8 @@ pub(crate) mod tests {
                     valid_from_unix: 1_735_689_600,
                     valid_to_unix: 1_798_761_599,
                     signature_algorithm: "sha256WithRSAEncryption".to_string(),
+                    key_algorithm: "RSA".to_string(),
+                    key_bits: 2048,
                 }]),
                 revocation_status: RevocationStatus::NotChecked,
                 revocation_detail: None,
@@ -2580,6 +2583,42 @@ pub(crate) mod tests {
         // Every key is present; what does not apply is null.
         assert!(r["grade"].is_null() && r.get("grade").is_some());
         assert!(r["error"].is_null());
+    }
+
+    #[test]
+    fn test_chain_key_in_text_and_json() {
+        let mut tls = make_test_tls();
+        let mut weak = tls.certificate.chain.as_ref().unwrap()[0].clone();
+        weak.subject = "Weak Intermediate".to_string();
+        weak.key_bits = 1024;
+        let mut unreadable = weak.clone();
+        unreadable.subject = "Odd Intermediate".to_string();
+        unreadable.key_algorithm = "Unknown".to_string();
+        unreadable.key_bits = 0;
+        tls.certificate
+            .chain
+            .as_mut()
+            .unwrap()
+            .extend([weak, unreadable]);
+
+        // Text: each chain entry says which key it carries.
+        let text = TextFormat.format(&reports(vec![tls.clone()]));
+        let chain = &text[text.find("Additional Certificates").unwrap()..];
+        assert!(chain.contains("Chain #2\n\tSubject: \"Weak Intermediate\""));
+        assert!(chain.contains("\tKey: \"RSA 2048-bit\""));
+        assert!(chain.contains("\tKey: \"RSA 1024-bit\""));
+        assert!(chain.contains("\tKey: \"unknown\""));
+
+        // JSON: a `key` object per chain entry, null when it could not be read.
+        let v: serde_json::Value =
+            serde_json::from_str(&JsonFormat.format(&reports(vec![tls]))).unwrap();
+        let chain = &v["results"][0]["certificate"]["chain"];
+        assert_eq!(
+            chain[0]["key"],
+            serde_json::json!({ "algorithm": "RSA", "bits": 2048 })
+        );
+        assert_eq!(chain[1]["key"]["bits"], 1024);
+        assert!(chain[2]["key"].is_null() && chain[2].get("key").is_some());
     }
 
     #[test]
