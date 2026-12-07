@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-07
+
+Weak and pre-post-quantum cryptography: weak keys and weak key exchanges are
+now findings, every connection reports its key exchange and whether it is
+post-quantum, `--scan` lists every key exchange the server accepts, and
+`--pq-check` / `--require-pq` report or require post-quantum key exchange. See
+the README's *Post-quantum key exchange* section. The command line changes
+only additively; JSON stays at `schema_version` 1.
+
 ### Added
 
 - A `weak-key` finding (Warning, label `WEAK KEY`) for a certificate or
@@ -369,7 +378,8 @@ scanning, and Certificate Transparency support.
 
 See the Git history for changes in 1.1.1 and earlier.
 
-[Unreleased]: https://github.com/jbovet/tlschecker/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/jbovet/tlschecker/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/jbovet/tlschecker/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/jbovet/tlschecker/compare/v2.0.2...v3.0.0
 [2.0.1]: https://github.com/jbovet/tlschecker/compare/v2.0.0...v2.0.1
 [2.0.2]: https://github.com/jbovet/tlschecker/compare/v2.0.1...v2.0.2
