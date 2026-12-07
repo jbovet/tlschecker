@@ -32,6 +32,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `--pq-check` lists a classical key exchange as a `classical-key-exchange`
   finding (Info, label `NOT POST-QUANTUM`). Like `not-in-ct`, it changes
   neither the status nor the grade.
+- `--scan` lists the key exchanges the server accepts at TLS 1.2 and 1.3:
+  every TLS 1.3 group (post-quantum, elliptic-curve, finite-field), every
+  TLS 1.2 elliptic curve including the legacy ones under 224 bits, DHE with
+  the size of the server's group, and RSA key transport. It is a "Supported
+  Key Exchanges" block in text output, a "Key Exchange Scan" section in the
+  dashboard explorer, and `scan.protocols[].key_exchanges` in JSON (additive,
+  schema 1). A weak one the server accepts but did not negotiate, such as
+  1024-bit DHE behind a preferred ECDHE, is a `weak-key-exchange` finding and
+  caps the grade at C. With `--pq-check`, the `classical-key-exchange` finding
+  says when the server accepts `X25519MLKEM768` but prefers a classical group,
+  or accepts post-quantum only through groups browsers do not offer.
 
 ### Changed
 
@@ -66,9 +77,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Library only (the command line is not affected): `SecurityWarning` has new
   `WeakKey`, `WeakKeyExchange` and `ClassicalKeyExchange` variants,
-  `grading::GradingInput` new `has_weak_key` and `key_exchange` fields, `Cipher`
-  a new `key_exchange` field (see the new `kex` module), and `Chain` new
-  `key_algorithm` / `key_bits` fields.
+  `grading::GradingInput` new `has_weak_key`, `key_exchange` and
+  `accepts_weak_key_exchange` fields, `Cipher` a new `key_exchange` field (see
+  the new `kex` module), `probe::ProtocolSupport` a new `key_exchanges` field,
+  and `Chain` new `key_algorithm` / `key_bits` fields.
 
 ## [3.0.0] - 2026-10-16
 

@@ -58,6 +58,10 @@ pub struct GradingInput {
     pub supports_obsolete_protocol: bool,
     /// Server accepts a weak cipher suite, via `--scan`.
     pub accepts_weak_cipher: bool,
+    /// Server accepts a weak key exchange ([`KeyExchange::weakness`]) that it
+    /// did not negotiate here, via `--scan`. Caps the grade at C, like a weak
+    /// negotiated one.
+    pub accepts_weak_key_exchange: bool,
     pub is_revoked: bool,
     /// The presented chain did not build to a trusted system root.
     pub is_untrusted: bool,
@@ -250,6 +254,8 @@ const CAP_TRUST_OR_WEAKNESS: u8 = 69; // C max
 ///   the grade honest when no system trust store is available (trust `Unknown`)
 /// - Accepts a weak cipher (negotiated, or discovered via `--scan`) or supports
 ///   an obsolete protocol (SSLv3/TLS 1.0, via `--scan`): score capped at 69 (C max)
+/// - Weak key exchange (DHE < 2048 bits, ECDHE < 224 bits), negotiated or
+///   accepted (`--scan`): score capped at 69 (C max)
 /// - Weak key in the leaf or an intermediate (RSA/DSA < 2048 bits, EC < 224
 ///   bits): score capped at 69 (C max). The key-size category already scores
 ///   the leaf low, but at 15% weight that alone leaves a 1024-bit RSA leaf on
@@ -258,8 +264,14 @@ const CAP_TRUST_OR_WEAKNESS: u8 = 69; // C max
 pub fn calculate_grade(input: &GradingInput) -> TLSGrade {
     let (protocol_score, protocol_reason) = score_protocol(&input.protocol_version);
     let (cipher_score, cipher_reason) = score_cipher_bits(input.cipher_bits);
-    let (kex_score, kex_reason) =
+    let (kex_score, mut kex_reason) =
         score_key_exchange(&input.cipher_name, input.key_exchange.as_ref());
+    if input.accepts_weak_key_exchange {
+        // The category scores the negotiated key exchange, so without this a
+        // weak one the server merely accepts would cap the grade unexplained.
+        kex_reason
+            .push_str("; the server also accepts a weak key exchange, which caps the grade at C");
+    }
     let (key_size_score, mut key_size_reason) =
         score_cert_key_size(input.cert_key_bits, &input.cert_key_algorithm);
     if input.has_weak_key {
@@ -329,10 +341,11 @@ pub fn calculate_grade(input: &GradingInput) -> TLSGrade {
     if input.has_weak_key {
         composite = composite.min(CAP_TRUST_OR_WEAKNESS);
     }
-    if input
-        .key_exchange
-        .as_ref()
-        .is_some_and(|k| k.weakness().is_some())
+    if input.accepts_weak_key_exchange
+        || input
+            .key_exchange
+            .as_ref()
+            .is_some_and(|k| k.weakness().is_some())
     {
         composite = composite.min(CAP_TRUST_OR_WEAKNESS);
     }
@@ -367,6 +380,7 @@ mod tests {
             has_invalid_chain_signature: false,
             supports_obsolete_protocol: false,
             accepts_weak_cipher: false,
+            accepts_weak_key_exchange: false,
             is_revoked: false,
             is_untrusted: false,
         };
@@ -973,5 +987,31 @@ mod tests {
     #[test]
     fn test_key_exchange_rsa() {
         assert_eq!(score_key_exchange("RSA-AES256-SHA256", None).0, 30);
+    }
+
+    #[test]
+    fn test_scan_accepted_weak_key_exchange_caps_at_c() {
+        // Negotiated post-quantum, but a scan found the server also taking a
+        // 1024-bit DHE group.
+        let input = make_input(|i| {
+            i.cert_key_bits = 4096;
+            i.accepts_weak_key_exchange = true;
+        });
+        let grade = calculate_grade(&input);
+        assert_eq!(grade.score, CAP_TRUST_OR_WEAKNESS);
+        assert_eq!(grade.grade, "C");
+        // The breakdown says why.
+        let kex = grade
+            .categories
+            .iter()
+            .find(|c| c.category == "Key Exchange")
+            .unwrap();
+        assert!(
+            kex.reason.ends_with(
+                "; the server also accepts a weak key exchange, which caps the grade at C"
+            ),
+            "{}",
+            kex.reason
+        );
     }
 }

@@ -895,6 +895,7 @@ mod tests {
                 has_invalid_chain_signature: false,
                 supports_obsolete_protocol: false,
                 accepts_weak_cipher: false,
+                accepts_weak_key_exchange: false,
                 is_revoked: false,
                 is_untrusted: false,
             },

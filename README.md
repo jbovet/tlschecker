@@ -265,7 +265,7 @@ there are none):
 | Intermediate expired or expiring | `expiring-intermediate` | Warning | `EXPIRING INTERMEDIATE` | yes |
 | Obsolete protocol negotiated, or supported (`--scan`) | `weak-protocol` | Warning | `WEAK PROTOCOL` | yes |
 | Weak cipher negotiated, or accepted (`--scan`) | `weak-cipher` | Warning | `WEAK CIPHER` | yes |
-| Weak key exchange negotiated (DHE < 2048, ECDHE < 224 bits) | `weak-key-exchange` | Warning | `WEAK KEY EXCHANGE` | yes |
+| Weak key exchange negotiated, or accepted (`--scan`) (DHE < 2048, ECDHE < 224 bits) | `weak-key-exchange` | Warning | `WEAK KEY EXCHANGE` | yes |
 | Issuance best-practice violation | `misissuance` | Warning | `MISISSUANCE` | yes |
 | Not in public CT logs (`--ct-check`) | `not-in-ct` | Info | `NOT IN CT LOG` | yes |
 | Key exchange not post-quantum (`--pq-check`) | `classical-key-exchange` | Info | `NOT POST-QUANTUM` | yes |
@@ -426,6 +426,9 @@ in input order — including hosts that could not be checked:
   TLS 1.2 DHE and RSA key transport), `bits` of the server's ephemeral key
   (`null` when unreadable, as for hybrid groups), and `post_quantum` /
   `forward_secrecy`. The whole object is `null` when it could not be determined.
+- **`scan.protocols[].key_exchanges`** (`--scan`) lists the key exchanges the
+  server accepted at that version, as objects of the same shape; `null` when
+  they were not enumerated (only TLS 1.2 and 1.3 are, when supported).
 - **Stability:** from `schema_version` 1 on, changes are additive (new keys).
   Renaming, removing or retyping a key bumps the version.
 
@@ -608,15 +611,29 @@ This works for multiple hosts too; each host's chain is printed in sequence.
 
 ### TLS Protocol & Cipher Scanning
 
-By default tlschecker reports only the protocol and cipher that were negotiated for a single connection. With `--scan` it actively probes the server to enumerate **every** TLS protocol version (SSLv3 through TLS 1.3) and the cipher suites accepted at each version:
+By default tlschecker reports only the protocol and cipher that were negotiated for a single connection. With `--scan` it actively probes the server to enumerate **every** TLS protocol version (SSLv3 through TLS 1.3), the cipher suites accepted at each version, and at TLS 1.2 and 1.3 the key exchanges it accepts:
 
 ```sh
-➜ tlschecker --scan example.com
+➜ tlschecker --scan -o text cloudflare.com
+...
+Supported Key Exchanges:
+  TLSv1.2:
+    - ECDHE x25519
+    - ECDHE secp256r1
+    - RSA (no forward secrecy)
+  TLSv1.3:
+    - X25519MLKEM768 (post-quantum)
+    - ECDHE x25519
+    - ECDHE secp256r1
+    - ECDHE secp384r1
+    - ECDHE secp521r1
 ```
 
-Because this performs many short handshakes (one per version/cipher), it is slower than a normal check. Results are included in `text` and `json` output.
+The key exchanges are every group the server takes at TLS 1.3 (post-quantum, elliptic-curve and finite-field), and at TLS 1.2 every elliptic curve (including the legacy ones under 224 bits), then DHE with the size of the server's group and RSA key transport. Each group is found by offering all of them, noting the one the server picks and offering the rest again, so the cost is one handshake per accepted group, plus one. DHE is probed offering no finite-field group, as an older client would, so a server that negotiates `ffdhe2048` with modern clients still shows the group it gives the rest. A TLS 1.2 server with only an ECDSA certificate needs its certificate's curve kept on offer; if it also imposes its own curve order, its TLS 1.2 list can be incomplete. A group the linked OpenSSL cannot offer is never listed, and listing needs OpenSSL 3.2 or later (the vendored build is 3.6).
 
-`--scan` implies `--grade` (the scan is surfaced through the grade, including in the summary table). Scan results feed the analysis: supporting an obsolete/deprecated protocol or accepting a weak cipher produces security warnings (see below) and lowers the grade. This makes the grade reflect the server's *full* posture rather than only the single negotiated connection (e.g. a server that negotiates TLS 1.3 but still allows TLS 1.0 will no longer score an A).
+Because this performs many short handshakes (one per version/cipher), it is slower than a normal check. Results are included in `text`, `json` and the dashboard's explorer.
+
+`--scan` implies `--grade` (the scan is surfaced through the grade, including in the summary table). Scan results feed the analysis: supporting an obsolete/deprecated protocol or accepting a weak cipher or a weak key exchange produces security warnings (see below) and lowers the grade. This makes the grade reflect the server's *full* posture rather than only the single negotiated connection (e.g. a server that negotiates TLS 1.3 but still allows TLS 1.0 will no longer score an A).
 
 ### Embedded SCTs (offline Certificate Transparency)
 
@@ -686,13 +703,23 @@ verified when the connection is made and recording traffic gains nothing
 against it.
 
 A DHE group under 2048 bits (or a curve under 224 bits) is always a
-`WEAK KEY EXCHANGE` finding (Warning) and caps the grade at C. With `--pq-check`, a classical key exchange is also
+`WEAK KEY EXCHANGE` finding (Warning) and caps the grade at C; with `--scan`,
+so is one the server accepts but did not negotiate. With `--pq-check`, a classical key exchange is also
 listed as an informational `NOT POST-QUANTUM` finding, to see which hosts still
 need to move:
 
 ```sh
 ➜ tlschecker --pq-check --hosts-file hosts.txt
 ```
+
+With `--scan` as well, the finding says when the server already accepts a
+post-quantum group, which changes the fix:
+
+- `the server also accepts X25519MLKEM768 but prefers the classical group`:
+  move `X25519MLKEM768` ahead of the classical groups in the server's group
+  preference.
+- `the server also accepts SecP384r1MLKEM1024, which browsers do not offer`:
+  enable `X25519MLKEM768`.
 
 Like `not-in-ct`, it affects neither the status nor the grade: post-quantum key
 exchange is still being rolled out, so its absence says where a host stands,
@@ -712,12 +739,12 @@ In addition to revocation and grading, tlschecker surfaces certificate problems 
 - **Expiring intermediate** (Warning) — an intermediate certificate in the chain has expired or expires within 30 days
 - **Weak protocol** (Warning) — the connection negotiated an obsolete (SSLv3) or deprecated (TLS 1.0/1.1) protocol version, or, with `--scan`, the server still supports one
 - **Weak cipher** (Warning) — the connection negotiated a weak cipher suite (RC4, DES/3DES, NULL, EXPORT, anonymous, ...), or, with `--scan`, the server accepts one
-- **Weak key exchange** (Warning) — the connection negotiated a DHE group under 2048 bits (Logjam-era parameters) or an elliptic curve under 224 bits; caps the grade at C
+- **Weak key exchange** (Warning) — the connection negotiated a DHE group under 2048 bits (Logjam-era parameters) or an elliptic curve under 224 bits, or, with `--scan`, the server accepts one; caps the grade at C
 - **Misissuance** (Warning) — the leaf deviates from issuance best practice (see *Certificate Metadata*)
 - **Not in CT log** (Info, `--ct-check`) — the presented certificate was not found in any public Certificate Transparency log
 - **Not post-quantum** (Info, `--pq-check`) — the negotiated key exchange is classical (see *Post-quantum key exchange*)
 
-A hostname mismatch, an untrusted chain, an invalid chain signature, a weak key, a weak key exchange, support for an obsolete protocol (SSLv3/TLS 1.0), or acceptance of a weak cipher (scanned or negotiated) each cap the TLS grade at C, the same as a self-signed certificate.
+A hostname mismatch, an untrusted chain, an invalid chain signature, a weak key, a weak key exchange (scanned or negotiated), support for an obsolete protocol (SSLv3/TLS 1.0), or acceptance of a weak cipher (scanned or negotiated) each cap the TLS grade at C, the same as a self-signed certificate.
 
 ### Troubleshooting Connection Issues
 

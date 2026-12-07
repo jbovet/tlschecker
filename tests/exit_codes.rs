@@ -486,6 +486,68 @@ fn test_weak_key_exchange_is_a_warning() {
 }
 
 #[test]
+#[cfg(ossl350)] // naming groups needs OpenSSL 3.2, ML-KEM 3.5 (vendored: 3.6)
+fn test_scan_reports_key_exchanges_the_connection_does_not_use() {
+    use openssl::dh::Dh;
+    use openssl::ssl::{SslOptions, SslVersion};
+
+    const ALLOW: &str = "self-signed,untrusted,misissuance";
+    let now = now();
+    // DHE-RSA and ECDHE-RSA suites need an RSA certificate.
+    let rsa_identity = || {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        make_cert_with_key(key, San::Ip("127.0.0.1"), now - 65 * DAY, now + 300 * DAY)
+    };
+
+    // Negotiates ECDHE, which the client prefers, but still takes DHE over a
+    // 1024-bit group: only the scan can tell.
+    let port = spawn_server_with(rsa_identity(), |a| {
+        a.set_security_level(0);
+        a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+        a.set_cipher_list("ECDHE-RSA-AES128-GCM-SHA256:DHE-RSA-AES128-GCM-SHA256")
+            .unwrap();
+        a.set_tmp_dh(&Dh::get_1024_160().unwrap()).unwrap();
+    });
+    let host = format!("127.0.0.1:{port}");
+    let output = check(&["--fail-on", "warning", "--allow", ALLOW, &host]);
+    assert_exit(&output, 0);
+    let output = check(&["--scan", "--fail-on", "warning", "--allow", ALLOW, &host]);
+    assert_exit(&output, 1);
+    let out = stdout(&output);
+    assert!(
+        out.contains("Server accepts a weak key exchange: DHE 1024-bit group (minimum 2048)"),
+        "{out}"
+    );
+    assert!(out.contains("\"key_exchanges\": ["), "{out}");
+
+    // Takes X25519MLKEM768 but prefers x25519: the classical finding says
+    // what to change.
+    let port = spawn_server_with(
+        make_cert(San::Ip("127.0.0.1"), now - 65 * DAY, now + 300 * DAY),
+        |a| {
+            a.set_groups_list("x25519:X25519MLKEM768").unwrap();
+            a.set_options(SslOptions::CIPHER_SERVER_PREFERENCE);
+        },
+    );
+    let host = format!("127.0.0.1:{port}");
+    let output = check(&[
+        "--scan",
+        "--pq-check",
+        "--fail-on",
+        "warning",
+        "--allow",
+        ALLOW,
+        &host,
+    ]);
+    assert_exit(&output, 0);
+    let out = stdout(&output);
+    assert!(
+        out.contains("the server also accepts X25519MLKEM768 but prefers the classical group"),
+        "{out}"
+    );
+}
+
+#[test]
 #[cfg(ossl350)] // ML-KEM needs OpenSSL 3.5 (vendored: 3.6)
 fn test_pq_check_reports_a_classical_key_exchange_as_info() {
     const ALLOW: &str = "self-signed,untrusted,misissuance";
