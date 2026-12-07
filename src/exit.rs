@@ -105,6 +105,9 @@ pub(crate) struct RunTally {
     pub pending: usize,
     /// Checked hosts whose trust could not be verified (no system CA bundle).
     pub trust_unknown: usize,
+    /// With `--require-pq`, checked hosts whose key exchange could not be
+    /// identified, so the requirement could not be checked for them.
+    pub kex_unknown: usize,
 }
 
 impl RunTally {
@@ -233,6 +236,12 @@ pub(crate) fn notes(t: &RunTally, gate: Gate, status: RunStatus) -> Vec<String> 
             "trust not verified for {} host(s): no system CA bundle was found, \
              so untrusted chains are not reported",
             t.trust_unknown
+        ));
+    }
+    if t.kex_unknown > 0 {
+        lines.push(format!(
+            "key exchange not identified for {} host(s), so --require-pq could not check them",
+            t.kex_unknown
         ));
     }
     lines
@@ -536,6 +545,7 @@ mod tests {
             healthy: 1,
             unreachable: 2,
             trust_unknown: 1,
+            kex_unknown: 3,
             ..RunTally::default()
         };
         let g = gate(FailOn::Critical, true);
@@ -546,6 +556,8 @@ mod tests {
                 "2 host(s) could not be checked (ignored: --allow-unreachable)".to_string(),
                 "trust not verified for 1 host(s): no system CA bundle was found, so \
                  untrusted chains are not reported"
+                    .to_string(),
+                "key exchange not identified for 3 host(s), so --require-pq could not check them"
                     .to_string(),
             ]
         );

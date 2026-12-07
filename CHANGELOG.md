@@ -43,6 +43,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   caps the grade at C. With `--pq-check`, the `classical-key-exchange` finding
   says when the server accepts `X25519MLKEM768` but prefers a classical group,
   or accepts post-quantum only through groups browsers do not offer.
+- `--require-pq` (implies `--pq-check`) makes `classical-key-exchange` a
+  Warning instead of Info, so `--fail-on warning` fails a run on a host that is
+  not post-quantum. Hosts whose key exchange could not be identified are not
+  findings; a note on stderr counts them. The `classical-key-exchange` message
+  also says when the connection used a protocol older than TLS 1.3, which no
+  post-quantum group supports.
 
 ### Changed
 
@@ -78,7 +84,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Library only (the command line is not affected): `SecurityWarning` has new
   `WeakKey`, `WeakKeyExchange` and `ClassicalKeyExchange` variants,
   `grading::GradingInput` new `has_weak_key`, `key_exchange` and
-  `accepts_weak_key_exchange` fields, `Cipher` a new `key_exchange` field (see
+  `accepts_weak_key_exchange` fields, `verdict::VerdictPolicy` a new
+  `require_pq` field, `Cipher` a new `key_exchange` field (see
   the new `kex` module), `probe::ProtocolSupport` a new `key_exchanges` field,
   and `Chain` new `key_algorithm` / `key_bits` fields.
 

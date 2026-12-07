@@ -24,6 +24,9 @@
 //!   are routinely absent from public CT logs, and `classical-key-exchange`,
 //!   since post-quantum key exchange is still being rolled out. Both are only
 //!   produced on request (`--ct-check`, `--pq-check`).
+//!   [`VerdictPolicy::require_pq`] (`--require-pq`) raises
+//!   `classical-key-exchange` to Warning, for a fleet that has to be
+//!   post-quantum; [`classify_under`] applies it.
 //!
 //! | Source | Code | Severity | Label | Allowable |
 //! |---|---|---|---|---|
@@ -45,7 +48,7 @@
 //! | `WeakKeyExchange` | `weak-key-exchange` | Warning | `WEAK KEY EXCHANGE` | yes |
 //! | `CertificateMisissuance` | `misissuance` | Warning | `MISISSUANCE` | yes |
 //! | `NotInCertificateTransparency` | `not-in-ct` | Info | `NOT IN CT LOG` | yes |
-//! | `ClassicalKeyExchange` | `classical-key-exchange` | Info | `NOT POST-QUANTUM` | yes |
+//! | `ClassicalKeyExchange` | `classical-key-exchange` | Info (Warning with `--require-pq`) | `NOT POST-QUANTUM` | yes |
 //!
 //! # Expiry windows
 //!
@@ -70,6 +73,8 @@
 //!
 //! Raising a severity, or adding a Critical finding, is a breaking change.
 //! Lowering a severity, or adding a Warning or Info finding, is a minor change.
+//! A policy that raises a severity only when the user asks for it
+//! (`--require-pq`) changes nothing for anyone else, so adding one is minor.
 //!
 //! # Example
 //!
@@ -353,6 +358,9 @@ pub struct VerdictPolicy {
     /// Findings accepted by the user (`--allow`). Codes that are not
     /// [allowable](FindingCode::is_allowable) are ignored.
     pub allow: Vec<FindingCode>,
+    /// `--require-pq`: a classical key exchange is a Warning instead of Info,
+    /// so `--fail-on warning` fails a run on a host that is not post-quantum.
+    pub require_pq: bool,
 }
 
 /// Default critical expiry window, in days, for certificates whose lifetime
@@ -363,10 +371,11 @@ pub const DEFAULT_CRITICAL_DAYS: i64 = 15;
 /// 90 days or more.
 pub const DEFAULT_WARNING_DAYS: i64 = 30;
 
-/// Maps a [`SecurityWarning`] to its finding code and severity.
+/// Maps a [`SecurityWarning`] to its finding code and default severity.
 ///
 /// Exhaustive with no catch-all arm on purpose: a new warning variant does not
-/// compile until it is given a severity here.
+/// compile until it is given a severity here. What a run reports is
+/// [`classify_under`] its policy, which can raise a default.
 pub fn classify(w: &SecurityWarning) -> (FindingCode, Severity) {
     match w {
         SecurityWarning::HostnameMismatch(_) => (FindingCode::HostnameMismatch, Severity::Critical),
@@ -499,6 +508,37 @@ fn expiry_finding(
     }
 }
 
+/// Maps a [`SecurityWarning`] to its finding code and its severity under
+/// `policy`: the [`classify`] default, except that
+/// [`VerdictPolicy::require_pq`] raises `classical-key-exchange` to Warning.
+///
+/// Every frontend that shows a severity uses this (through [`assess`] or
+/// directly), so a finding's mark cannot disagree with the verdict it causes.
+///
+/// # Example
+///
+/// ```
+/// use tlschecker::verdict::{classify_under, FindingCode, Severity, VerdictPolicy};
+/// use tlschecker::SecurityWarning;
+///
+/// let classical = SecurityWarning::ClassicalKeyExchange("x25519".to_string());
+/// let default = VerdictPolicy::default();
+/// assert_eq!(classify_under(&classical, &default).1, Severity::Info);
+/// let require_pq = VerdictPolicy { require_pq: true, ..VerdictPolicy::default() };
+/// assert_eq!(
+///     classify_under(&classical, &require_pq),
+///     (FindingCode::ClassicalKeyExchange, Severity::Warning)
+/// );
+/// ```
+pub fn classify_under(w: &SecurityWarning, policy: &VerdictPolicy) -> (FindingCode, Severity) {
+    match classify(w) {
+        (FindingCode::ClassicalKeyExchange, Severity::Info) if policy.require_pq => {
+            (FindingCode::ClassicalKeyExchange, Severity::Warning)
+        }
+        other => other,
+    }
+}
+
 /// Assesses a checked host under `policy`.
 ///
 /// Pure and cheap: call it whenever a status is needed rather than caching
@@ -534,7 +574,7 @@ pub fn assess(tls: &TLS, policy: &VerdictPolicy) -> Assessment {
         );
     }
     for warning in &cert.security_warnings {
-        let (code, severity) = classify(warning);
+        let (code, severity) = classify_under(warning, policy);
         push(code, severity, warning.message().to_string());
     }
 
@@ -797,6 +837,45 @@ mod tests {
             assert_eq!(warning.code(), code);
             assert_eq!(warning.message(), "m");
         }
+    }
+
+    #[test]
+    fn test_require_pq_raises_only_the_classical_key_exchange() {
+        let classical = SecurityWarning::ClassicalKeyExchange("x25519".to_string());
+        let tls = with_warning(classical.clone());
+        let require_pq = VerdictPolicy {
+            require_pq: true,
+            ..VerdictPolicy::default()
+        };
+
+        // Info by default: the host stays Healthy.
+        assert_eq!(
+            tls.assess(&VerdictPolicy::default()).verdict,
+            Verdict::Healthy
+        );
+        // A Warning on request, which `--fail-on warning` fails on.
+        let a = tls.assess(&require_pq);
+        assert_eq!(a.verdict, Verdict::Warning);
+        assert_eq!(a.findings[0].code, FindingCode::ClassicalKeyExchange);
+        assert_eq!(a.findings[0].severity, Severity::Warning);
+
+        // Still allowable.
+        let allowed = VerdictPolicy {
+            allow: vec![FindingCode::ClassicalKeyExchange],
+            ..require_pq.clone()
+        };
+        assert_eq!(tls.assess(&allowed).verdict, Verdict::Healthy);
+
+        // Every other finding keeps its default severity.
+        let not_in_ct = SecurityWarning::NotInCertificateTransparency("m".to_string());
+        assert_eq!(
+            classify_under(&not_in_ct, &require_pq),
+            classify(&not_in_ct)
+        );
+        assert_eq!(
+            classify_under(&mismatch(), &require_pq),
+            classify(&mismatch())
+        );
     }
 
     // 10

@@ -549,6 +549,60 @@ fn test_scan_reports_key_exchanges_the_connection_does_not_use() {
 
 #[test]
 #[cfg(ossl350)] // ML-KEM needs OpenSSL 3.5 (vendored: 3.6)
+fn test_require_pq_makes_a_classical_key_exchange_a_warning() {
+    const ALLOW: &str = "self-signed,untrusted,misissuance";
+    let now = now();
+    let port = spawn_server_with(
+        make_cert(San::Ip("127.0.0.1"), now - 65 * DAY, now + 300 * DAY),
+        |a| a.set_groups_list("x25519").unwrap(),
+    );
+    let classical = format!("127.0.0.1:{port}");
+
+    // Implies --pq-check, and the finding is a warning...
+    let output = check(&["--require-pq", "--allow", ALLOW, &classical]);
+    // ...which the default --fail-on critical does not fail on...
+    assert_exit(&output, 0);
+    let out = stdout(&output);
+    assert!(
+        out.contains("\"code\": \"classical-key-exchange\""),
+        "{out}"
+    );
+    assert!(out.contains("\"severity\": \"warning\""), "{out}");
+    // ...and --fail-on warning does.
+    let output = check(&[
+        "--require-pq",
+        "--fail-on",
+        "warning",
+        "--allow",
+        ALLOW,
+        &classical,
+    ]);
+    assert_exit(&output, 1);
+    assert!(stderr(&output).contains("NOT POST-QUANTUM"));
+
+    // A post-quantum host passes, and an accepted finding does not fail.
+    let output = check(&[
+        "--require-pq",
+        "--fail-on",
+        "warning",
+        "--allow",
+        ALLOW,
+        &valid_host(),
+    ]);
+    assert_exit(&output, 0);
+    let output = check(&[
+        "--require-pq",
+        "--fail-on",
+        "warning",
+        "--allow",
+        &format!("{ALLOW},classical-key-exchange"),
+        &classical,
+    ]);
+    assert_exit(&output, 0);
+}
+
+#[test]
+#[cfg(ossl350)] // ML-KEM needs OpenSSL 3.5 (vendored: 3.6)
 fn test_pq_check_reports_a_classical_key_exchange_as_info() {
     const ALLOW: &str = "self-signed,untrusted,misissuance";
     let now = now();

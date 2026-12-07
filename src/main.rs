@@ -240,9 +240,19 @@ struct Args {
     /// the post-quantum ML-KEM, or the classical x25519) is always shown. With
     /// this flag a classical one is also listed as an informational finding,
     /// `classical-key-exchange`: traffic recorded now could be decrypted by a
-    /// future quantum computer. It affects neither the status nor the grade.
+    /// future quantum computer. It does not affect the grade, nor the status
+    /// unless --require-pq makes it a warning.
     #[arg(long)]
     pq_check: bool,
+
+    /// Require a post-quantum key exchange (implies --pq-check).
+    ///
+    /// A classical key exchange becomes a warning instead of informational,
+    /// so `--fail-on warning` fails the run on a host that is not
+    /// post-quantum yet. A key exchange that could not be identified is not a
+    /// finding; such hosts are counted in a note on stderr.
+    #[arg(long)]
+    require_pq: bool,
 }
 
 /// Parses one `--allow` value, rejecting findings that cannot be accepted.
@@ -1550,6 +1560,7 @@ fn run(cli: Args) -> Result<RunStatus> {
     let policy = VerdictPolicy {
         min_validity_days: final_config.min_validity,
         allow: cli.allow.clone(),
+        require_pq: cli.require_pq,
     };
     let gate = Gate {
         fail_on: final_config.fail_on,
@@ -1577,7 +1588,8 @@ fn run(cli: Args) -> Result<RunStatus> {
         calculate_grade: should_grade(final_config.grade, cli.scan) || dashboard,
         do_scan: cli.scan,
         do_ct: cli.ct_check,
-        do_pq: cli.pq_check,
+        // The finding `--require-pq` raises only exists with `--pq-check`.
+        do_pq: cli.pq_check || cli.require_pq,
     };
 
     let rx = spawn_checks(jobs, opts);
@@ -1662,6 +1674,9 @@ fn collect(
                 }
                 if tls.certificate.trust == TrustStatus::Unknown {
                     tally.trust_unknown += 1;
+                }
+                if policy.require_pq && tls.cipher.key_exchange.is_none() {
+                    tally.kex_unknown += 1;
                 }
                 let label = labels.get(index).cloned().unwrap_or_default();
                 // A checked host's label already parsed once (an unparsable one
@@ -3705,6 +3720,29 @@ pub(crate) mod tests {
         assert_eq!(report_labels, vec!["ok.example", "mismatch"]);
         assert_eq!(reports[0].status.verdict, Verdict::Healthy);
         assert_eq!(reports[1].status.verdict, Verdict::Critical);
+    }
+
+    #[test]
+    fn test_collect_counts_unidentified_key_exchanges_under_require_pq() {
+        let mut unknown = make_test_tls();
+        unknown.cipher.key_exchange = None;
+        let slots = || {
+            vec![
+                Some(HostOutcome::Checked(Box::new(make_test_tls()))),
+                Some(HostOutcome::Checked(Box::new(unknown.clone()))),
+            ]
+        };
+        let labels = ["a".to_string(), "b".to_string()];
+        let (_, _, tally) = collect(slots(), &labels, &VerdictPolicy::default());
+        assert_eq!(tally.kex_unknown, 0);
+        let require_pq = VerdictPolicy {
+            require_pq: true,
+            ..VerdictPolicy::default()
+        };
+        let (_, _, tally) = collect(slots(), &labels, &require_pq);
+        assert_eq!(tally.kex_unknown, 1);
+        // Unknown is never a finding: both hosts stay Healthy.
+        assert_eq!(tally.healthy, 2);
     }
 
     #[test]
