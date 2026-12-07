@@ -126,8 +126,8 @@ struct Args {
     /// longer affects any host's status or the exit code. Comma-separated or
     /// repeated. One of: hostname-mismatch, self-signed, untrusted,
     /// invalid-chain-signature, incomplete-chain, invalid-chain-order,
-    /// weak-signature, expiring-intermediate, weak-protocol, weak-cipher,
-    /// misissuance, not-in-ct.
+    /// weak-signature, weak-key, expiring-intermediate, weak-protocol,
+    /// weak-cipher, misissuance, not-in-ct.
     #[arg(
         long,
         value_name = "FINDING",

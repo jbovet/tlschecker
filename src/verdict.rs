@@ -17,8 +17,8 @@
 //!   the checked name, or inside the critical expiry window.
 //! - **Warning** — the outcome depends on the client or its trust store, or
 //!   security is weakened: self-signed, untrusted chain (private CAs are
-//!   legitimate), chain defects, weak algorithms, issuance problems, or inside
-//!   the warning expiry window.
+//!   legitimate), chain defects, weak algorithms or keys, issuance problems,
+//!   or inside the warning expiry window.
 //! - **Info** — informational only. The one Info finding is `not-in-ct`, since
 //!   private certificates are routinely absent from public CT logs.
 //!
@@ -35,6 +35,7 @@
 //! | `IncompleteChain` | `incomplete-chain` | Warning | `INCOMPLETE CHAIN` | yes |
 //! | `InvalidChainOrder` | `invalid-chain-order` | Warning | `INVALID CHAIN ORDER` | yes |
 //! | `WeakSignatureAlgorithm` | `weak-signature` | Warning | `WEAK ALGORITHM` | yes |
+//! | `WeakKey` | `weak-key` | Warning | `WEAK KEY` | yes |
 //! | `ExpiringIntermediate` | `expiring-intermediate` | Warning | `EXPIRING INTERMEDIATE` | yes |
 //! | `WeakProtocol` | `weak-protocol` | Warning | `WEAK PROTOCOL` | yes |
 //! | `WeakCipher` | `weak-cipher` | Warning | `WEAK CIPHER` | yes |
@@ -178,6 +179,8 @@ pub enum FindingCode {
     InvalidChainOrder,
     /// A SHA-1 / MD5 signature in the leaf or chain.
     WeakSignature,
+    /// A public key too small to be safe in the leaf or an intermediate.
+    WeakKey,
     /// An intermediate has expired or expires soon.
     ExpiringIntermediate,
     /// An obsolete protocol version: negotiated, or supported (`--scan`).
@@ -203,6 +206,7 @@ impl FindingCode {
         FindingCode::IncompleteChain,
         FindingCode::InvalidChainOrder,
         FindingCode::WeakSignature,
+        FindingCode::WeakKey,
         FindingCode::ExpiringIntermediate,
         FindingCode::WeakProtocol,
         FindingCode::WeakCipher,
@@ -224,6 +228,7 @@ impl FindingCode {
             FindingCode::IncompleteChain => "incomplete-chain",
             FindingCode::InvalidChainOrder => "invalid-chain-order",
             FindingCode::WeakSignature => "weak-signature",
+            FindingCode::WeakKey => "weak-key",
             FindingCode::ExpiringIntermediate => "expiring-intermediate",
             FindingCode::WeakProtocol => "weak-protocol",
             FindingCode::WeakCipher => "weak-cipher",
@@ -246,6 +251,7 @@ impl FindingCode {
             FindingCode::IncompleteChain => "INCOMPLETE CHAIN",
             FindingCode::InvalidChainOrder => "INVALID CHAIN ORDER",
             FindingCode::WeakSignature => "WEAK ALGORITHM",
+            FindingCode::WeakKey => "WEAK KEY",
             FindingCode::ExpiringIntermediate => "EXPIRING INTERMEDIATE",
             FindingCode::WeakProtocol => "WEAK PROTOCOL",
             FindingCode::WeakCipher => "WEAK CIPHER",
@@ -359,6 +365,7 @@ pub fn classify(w: &SecurityWarning) -> (FindingCode, Severity) {
         SecurityWarning::WeakSignatureAlgorithm(_) => {
             (FindingCode::WeakSignature, Severity::Warning)
         }
+        SecurityWarning::WeakKey(_) => (FindingCode::WeakKey, Severity::Warning),
         SecurityWarning::ExpiringIntermediate(_) => {
             (FindingCode::ExpiringIntermediate, Severity::Warning)
         }
@@ -697,6 +704,11 @@ mod tests {
             (
                 SecurityWarning::WeakSignatureAlgorithm(s()),
                 FindingCode::WeakSignature,
+                Severity::Warning,
+            ),
+            (
+                SecurityWarning::WeakKey(s()),
+                FindingCode::WeakKey,
                 Severity::Warning,
             ),
             (
@@ -1122,7 +1134,7 @@ mod tests {
     // 17
     #[test]
     fn test_finding_code_strings() {
-        assert_eq!(FindingCode::ALL.len(), 15);
+        assert_eq!(FindingCode::ALL.len(), 16);
         for code in FindingCode::ALL {
             assert_eq!(code.as_str().parse::<FindingCode>(), Ok(*code));
             assert_eq!(
@@ -1154,6 +1166,7 @@ mod tests {
         assert_eq!(Severity::Critical.verdict(), Verdict::Critical);
         assert_eq!(Severity::Info.verdict(), Verdict::Healthy);
         assert_eq!(FindingCode::WeakSignature.label(), "WEAK ALGORITHM");
+        assert_eq!(FindingCode::WeakKey.label(), "WEAK KEY");
         assert_eq!(FindingCode::NotInCt.label(), "NOT IN CT LOG");
     }
 

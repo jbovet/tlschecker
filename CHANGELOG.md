@@ -6,10 +6,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- A `weak-key` finding (Warning, label `WEAK KEY`) for a certificate or
+  intermediate with an RSA or DSA key under 2048 bits or an EC key under 224
+  bits. A 1024-bit RSA certificate used to pass as Healthy: the key size only
+  lowered the grade, and the grade never sets the status. A root the server
+  sends is not checked, since clients use their own copy. Accept it with
+  `--allow weak-key`.
+
 ### Changed
 
+- A weak key caps the grade at C, like a weak cipher. On its own, the
+  key-size category left a 1024-bit RSA key on an otherwise modern server at A.
 - The Docker image is now built with Rust 1.100.1 (was 1.98). The MSRV stays
   at 1.88.0.
+
+### Breaking
+
+- Library only (the command line is not affected): `SecurityWarning` has a new
+  `WeakKey` variant, and `grading::GradingInput` a new `has_weak_key` field.
 
 ## [3.0.0] - 2026-10-16
 

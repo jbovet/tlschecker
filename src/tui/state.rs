@@ -889,6 +889,7 @@ mod tests {
                 is_self_signed: false,
                 has_incomplete_chain: false,
                 has_weak_signature: false,
+                has_weak_key: false,
                 has_hostname_mismatch: false,
                 has_invalid_chain_signature: false,
                 supports_obsolete_protocol: false,

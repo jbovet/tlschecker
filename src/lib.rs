@@ -147,6 +147,10 @@ pub enum SecurityWarning {
     /// A link in the presented chain is not cryptographically signed by the
     /// certificate that follows it. Caps the grade at C.
     InvalidChainSignature(String),
+    /// The leaf or an intermediate certificate has a public key too small to
+    /// be safe (RSA/DSA below [`MIN_RSA_KEY_BITS`], EC below
+    /// [`MIN_EC_KEY_BITS`]). Caps the grade at C.
+    WeakKey(String),
 }
 
 impl SecurityWarning {
@@ -166,7 +170,8 @@ impl SecurityWarning {
             | SecurityWarning::NotInCertificateTransparency(msg)
             | SecurityWarning::Untrusted(msg)
             | SecurityWarning::CertificateMisissuance(msg)
-            | SecurityWarning::InvalidChainSignature(msg) => msg,
+            | SecurityWarning::InvalidChainSignature(msg)
+            | SecurityWarning::WeakKey(msg) => msg,
         }
     }
 }
@@ -443,6 +448,8 @@ pub fn find_issuer_cert<'a>(cert: &X509Ref, chain: &'a [X509]) -> Option<&'a X50
 ///
 /// Checks for:
 /// - Weak signature algorithms (SHA1, MD5)
+/// - Weak public keys in the leaf and intermediates (see [`MIN_RSA_KEY_BITS`]
+///   and [`MIN_EC_KEY_BITS`])
 /// - Chain completeness
 /// - Chain ordering
 ///
@@ -470,15 +477,33 @@ pub fn analyze_certificate_chain(cert: &X509, chain: &[X509]) -> Vec<SecurityWar
     for chain_cert in chain.iter() {
         let chain_sig_alg = chain_cert.signature_algorithm().object().to_string();
         if is_weak_algorithm(&chain_sig_alg) {
-            let subject = chain_cert
-                .subject_name()
-                .entries_by_nid(Nid::COMMONNAME)
-                .next()
-                .and_then(|e| e.data().to_string().ok())
-                .unwrap_or_else(|| "Unknown".to_string());
             warnings.push(SecurityWarning::WeakSignatureAlgorithm(format!(
                 "Chain certificate '{}' uses weak signature algorithm: {}",
-                subject, chain_sig_alg
+                common_name_or_unknown(chain_cert),
+                chain_sig_alg
+            )));
+        }
+    }
+
+    // Check for public keys too small to be safe: the leaf, then every
+    // presented intermediate. Self-signed roots are skipped like in the expiry
+    // check below: clients ship their own trust anchors, so a presented root's
+    // key is not what they rely on. A self-signed *leaf* is still covered by
+    // the first check.
+    let leaf_der = cert.to_der().ok();
+    if let Some(reason) = weak_key_reason(cert) {
+        warnings.push(SecurityWarning::WeakKey(format!(
+            "Certificate uses a weak {reason}"
+        )));
+    }
+    for chain_cert in chain.iter() {
+        if chain_cert.to_der().ok() == leaf_der || is_self_signed_certificate(chain_cert) {
+            continue;
+        }
+        if let Some(reason) = weak_key_reason(chain_cert) {
+            warnings.push(SecurityWarning::WeakKey(format!(
+                "Intermediate certificate '{}' uses a weak {reason}",
+                common_name_or_unknown(chain_cert)
             )));
         }
     }
@@ -507,7 +532,6 @@ pub fn analyze_certificate_chain(cert: &X509, chain: &[X509]) -> Vec<SecurityWar
     // The leaf is reported separately via `is_expired`, and self-signed roots are
     // skipped (clients ship their own trusted roots, so a presented root's expiry
     // is not actionable).
-    let leaf_der = cert.to_der().ok();
     for chain_cert in chain.iter() {
         // Skip the leaf itself (its expiry is reported separately via
         // `is_expired`). Compare as `Option`s so that if serialization fails the
@@ -520,12 +544,7 @@ pub fn analyze_certificate_chain(cert: &X509, chain: &[X509]) -> Vec<SecurityWar
         if is_self_signed_certificate(chain_cert) {
             continue; // skip roots
         }
-        let subject = chain_cert
-            .subject_name()
-            .entries_by_nid(Nid::COMMONNAME)
-            .next()
-            .and_then(|e| e.data().to_string().ok())
-            .unwrap_or_else(|| "Unknown".to_string());
+        let subject = common_name_or_unknown(chain_cert);
 
         if has_expired(chain_cert.not_after()) {
             warnings.push(SecurityWarning::ExpiringIntermediate(format!(
@@ -867,6 +886,50 @@ fn matches_dns_name(pattern: &str, hostname: &str) -> bool {
     }
 }
 
+/// Smallest RSA or DSA key, in bits, that is not reported as
+/// [`SecurityWarning::WeakKey`].
+///
+/// 2048 bits is the CA/Browser Forum Baseline Requirements minimum and NIST's
+/// floor for keys in use (SP 800-131A); 1024-bit keys were disallowed in 2013.
+pub const MIN_RSA_KEY_BITS: u32 = 2048;
+
+/// Smallest elliptic-curve key, in bits, that is not reported as
+/// [`SecurityWarning::WeakKey`].
+///
+/// 224 bits matches the 112-bit security floor of [`MIN_RSA_KEY_BITS`]; it
+/// rules out the 160/192-bit curves, which no browser accepts.
+pub const MIN_EC_KEY_BITS: u32 = 224;
+
+/// Describes a certificate's public key when it is too small to be safe, e.g.
+/// `"RSA 1024-bit key (minimum 2048)"`; `None` when it is large enough.
+///
+/// Only RSA, RSA-PSS, DSA and EC keys have a size to judge. Ed25519/Ed448 are
+/// fixed-strength curves and anything else (including post-quantum
+/// signature keys) is not assessed, so neither is ever reported as weak.
+fn weak_key_reason(cert: &X509Ref) -> Option<String> {
+    use openssl::pkey::Id;
+
+    let key = cert.public_key().ok()?;
+    let (name, min) = match key.id() {
+        Id::RSA | Id::RSA_PSS => ("RSA", MIN_RSA_KEY_BITS),
+        Id::DSA => ("DSA", MIN_RSA_KEY_BITS),
+        Id::EC => ("EC", MIN_EC_KEY_BITS),
+        _ => return None,
+    };
+    let bits = key.bits();
+    (bits < min).then(|| format!("{name} {bits}-bit key (minimum {min})"))
+}
+
+/// A certificate's subject Common Name, or `"Unknown"` when it has none, for
+/// naming chain certificates in warning messages.
+fn common_name_or_unknown(cert: &X509Ref) -> String {
+    cert.subject_name()
+        .entries_by_nid(Nid::COMMONNAME)
+        .next()
+        .and_then(|e| e.data().to_string().ok())
+        .unwrap_or_else(|| "Unknown".to_string())
+}
+
 /// Checks if a signature algorithm is considered weak.
 ///
 /// # Arguments
@@ -1023,6 +1086,7 @@ fn build_grading_input(
         is_self_signed: certificate.is_self_signed,
         has_incomplete_chain: has(|w| matches!(w, SecurityWarning::IncompleteChain(_))),
         has_weak_signature: has(|w| matches!(w, SecurityWarning::WeakSignatureAlgorithm(_))),
+        has_weak_key: has(|w| matches!(w, SecurityWarning::WeakKey(_))),
         has_hostname_mismatch: has(|w| matches!(w, SecurityWarning::HostnameMismatch(_))),
         has_invalid_chain_signature: has(|w| {
             matches!(w, SecurityWarning::InvalidChainSignature(_))
@@ -2775,6 +2839,7 @@ mod tests {
             is_self_signed: tls.certificate.is_self_signed,
             has_incomplete_chain: false,
             has_weak_signature: false,
+            has_weak_key: false,
             has_hostname_mismatch: false,
             has_invalid_chain_signature: false,
             supports_obsolete_protocol: false,
@@ -3993,6 +4058,187 @@ mod tests {
                 .any(|w| matches!(w, SecurityWarning::InvalidChainSignature(_))),
             "mis-ordered but validly-signed chain must not warn about signatures, got: {:?}",
             warnings
+        );
+    }
+
+    /// Builds a certificate for `key`, self-signed when `issuer` is `None`,
+    /// otherwise signed by the issuer's key (so keys that cannot sign, or that
+    /// OpenSSL would refuse to sign with, can still be put in a certificate).
+    fn make_test_cert_with_key(
+        common_name: &str,
+        key: &PKey<Private>,
+        issuer: Option<(&X509, &PKey<Private>)>,
+    ) -> X509 {
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_nid(openssl::nid::Nid::COMMONNAME, common_name)
+            .unwrap();
+        let name = name.build();
+
+        let mut serial = BigNum::new().unwrap();
+        serial.rand(128, MsbOption::MAYBE_ZERO, false).unwrap();
+
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder
+            .set_serial_number(&serial.to_asn1_integer().unwrap())
+            .unwrap();
+        builder.set_subject_name(&name).unwrap();
+        match issuer {
+            Some((issuer_cert, _)) => builder.set_issuer_name(issuer_cert.subject_name()),
+            None => builder.set_issuer_name(&name),
+        }
+        .unwrap();
+        builder.set_pubkey(key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(365).unwrap())
+            .unwrap();
+        let signing_key = issuer.map_or(key, |(_, issuer_key)| issuer_key);
+        builder.sign(signing_key, MessageDigest::sha256()).unwrap();
+        builder.build()
+    }
+
+    fn rsa_key(bits: u32) -> PKey<Private> {
+        PKey::from_rsa(Rsa::generate(bits).unwrap()).unwrap()
+    }
+
+    fn ec_key(curve: openssl::nid::Nid) -> PKey<Private> {
+        let group = openssl::ec::EcGroup::from_curve_name(curve).unwrap();
+        PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap()).unwrap()
+    }
+
+    fn weak_key_messages(warnings: &[SecurityWarning]) -> Vec<&str> {
+        warnings
+            .iter()
+            .filter(|w| matches!(w, SecurityWarning::WeakKey(_)))
+            .map(|w| w.message())
+            .collect()
+    }
+
+    #[test]
+    fn test_weak_key_reason_thresholds() {
+        use openssl::nid::Nid;
+
+        let (ca_cert, ca_key) = make_test_ca("Key Size CA");
+        let reason = |key: PKey<Private>| {
+            let cert = make_test_cert_with_key("key.example.com", &key, Some((&ca_cert, &ca_key)));
+            super::weak_key_reason(&cert)
+        };
+
+        assert_eq!(
+            reason(rsa_key(1024)).as_deref(),
+            Some("RSA 1024-bit key (minimum 2048)")
+        );
+        assert_eq!(
+            reason(rsa_key(2047)).as_deref(),
+            Some("RSA 2047-bit key (minimum 2048)")
+        );
+        assert_eq!(reason(rsa_key(2048)), None);
+        assert_eq!(
+            reason(PKey::from_dsa(openssl::dsa::Dsa::generate(1024).unwrap()).unwrap()).as_deref(),
+            Some("DSA 1024-bit key (minimum 2048)")
+        );
+        assert_eq!(
+            reason(ec_key(Nid::X9_62_PRIME192V1)).as_deref(),
+            Some("EC 192-bit key (minimum 224)")
+        );
+        assert_eq!(reason(ec_key(Nid::SECP224R1)), None);
+        assert_eq!(reason(ec_key(Nid::X9_62_PRIME256V1)), None);
+        // Fixed-strength curves have no size to judge.
+        assert_eq!(reason(PKey::generate_ed25519().unwrap()), None);
+    }
+
+    #[test]
+    fn test_analyze_chain_weak_leaf_key() {
+        let (ca_cert, ca_key) = make_test_ca("Strong CA");
+        let leaf = make_test_cert_with_key(
+            "weak.example.com",
+            &rsa_key(1024),
+            Some((&ca_cert, &ca_key)),
+        );
+
+        let warnings = super::analyze_certificate_chain(&leaf, &[leaf.clone(), ca_cert]);
+        assert_eq!(
+            weak_key_messages(&warnings),
+            ["Certificate uses a weak RSA 1024-bit key (minimum 2048)"],
+            "got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_analyze_chain_weak_intermediate_key() {
+        let (root_cert, root_key) = make_test_ca("Strong Root");
+        let int_key = rsa_key(1024);
+        let int_cert =
+            make_test_cert_with_key("Weak Intermediate", &int_key, Some((&root_cert, &root_key)));
+        let leaf = make_test_cert_with_key(
+            "ok.example.com",
+            &rsa_key(2048),
+            Some((&int_cert, &int_key)),
+        );
+
+        let warnings =
+            super::analyze_certificate_chain(&leaf, &[leaf.clone(), int_cert, root_cert]);
+        assert_eq!(
+            weak_key_messages(&warnings),
+            ["Intermediate certificate 'Weak Intermediate' uses a weak RSA 1024-bit key (minimum 2048)"],
+            "got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_analyze_chain_weak_root_key_is_skipped() {
+        // Clients use their own copy of a trust anchor, so the key of a root
+        // the server happens to send is not reported.
+        let root_key = rsa_key(1024);
+        let root_cert = make_test_cert_with_key("Weak Root", &root_key, None);
+        let leaf = make_test_cert_with_key(
+            "ok.example.com",
+            &rsa_key(2048),
+            Some((&root_cert, &root_key)),
+        );
+
+        let warnings = super::analyze_certificate_chain(&leaf, &[leaf.clone(), root_cert]);
+        assert!(weak_key_messages(&warnings).is_empty(), "got: {warnings:?}");
+    }
+
+    #[test]
+    fn test_analyze_chain_weak_self_signed_leaf_reported_once() {
+        // A self-signed leaf is both the leaf and a "root": it is reported by
+        // the leaf check, and not a second time from the chain.
+        let leaf = make_test_cert_with_key("self.example.com", &rsa_key(1024), None);
+
+        let warnings = super::analyze_certificate_chain(&leaf, std::slice::from_ref(&leaf));
+        assert_eq!(
+            weak_key_messages(&warnings),
+            ["Certificate uses a weak RSA 1024-bit key (minimum 2048)"],
+            "got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_weak_key_caps_grade_via_build_grading_input() {
+        let mut tls = make_test_tls();
+        let strong = crate::build_grading_input(&tls.cipher, &tls.certificate, None);
+        assert!(!strong.has_weak_key);
+
+        tls.certificate
+            .security_warnings
+            .push(SecurityWarning::WeakKey(
+                "Intermediate certificate 'Weak Intermediate' uses a weak RSA 1024-bit key \
+                 (minimum 2048)"
+                    .to_string(),
+            ));
+        let input = crate::build_grading_input(&tls.cipher, &tls.certificate, None);
+        assert!(input.has_weak_key);
+        let grade = grading::calculate_grade(&input);
+        assert!(
+            grade.score <= 69,
+            "a weak key should cap the grade at C (69), got {} ({})",
+            grade.score,
+            grade.grade
         );
     }
 
