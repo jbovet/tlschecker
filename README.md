@@ -569,6 +569,17 @@ Descriptive, changeable metadata therefore lives on a dedicated info metric, `tl
 tlschecker_days_before_expired * on(instance) group_left(grade, issuer) tlschecker_certificate_info
 ```
 
+##### Kubernetes examples
+
+`example/` has a CronJob (`k8s-cronjob.yml`), alert rules
+(`prometheus-alerts.yaml`, a PrometheusRule) and a Grafana dashboard
+(`grafana-dashboard.json`). To try them locally, `example/stack/` runs them
+with Docker Compose against test servers for each case (expired, expiring,
+short-lived, self-signed, weak DHE, classical key exchange, unreachable):
+`example/stack/check.sh` runs tlschecker once and records which alerts fire
+and what each dashboard panel shows. See
+[`example/stack/README.md`](example/stack/README.md).
+
 ### Connection Timeout
 
 Each host gets 30 seconds to connect by default. Use `--connect-timeout` to change that budget (1–3600 seconds):

@@ -1,0 +1,9 @@
+# Hosts the stack's tlschecker run checks: the fixtures in compose.yml.
+tls-ok            # healthy, post-quantum key exchange
+tls-classical     # healthy, classical key exchange (x25519 only)
+tls-weakdhe       # warning: 1024-bit DHE
+tls-expiring      # critical: 5 days left on a 90-day certificate
+tls-expired       # critical: expired 5 days ago
+tls-shortlived    # healthy: 5 days left on a 6-day certificate
+tls-selfsigned    # warning: self-signed
+tls-down          # no such host: not checked (--allow-unreachable)

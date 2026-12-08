@@ -1,0 +1,10 @@
+# Receives every alert and sends it nowhere: check.sh reads them back from the
+# Alertmanager API, which shows what a real receiver would have been sent.
+route:
+  receiver: "null"
+  group_by: ["alertname", "instance"]
+  group_wait: 0s
+  group_interval: 5s
+  repeat_interval: 1h
+receivers:
+  - name: "null"

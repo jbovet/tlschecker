@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `example/stack/`: a Docker Compose stack to try the Kubernetes monitoring
+  examples locally. It runs tlschecker against test servers for each case
+  (expired, expiring, short-lived, self-signed, weak DHE, classical key
+  exchange, unreachable) with a Pushgateway, Prometheus loading
+  `example/prometheus-alerts.yaml`, Alertmanager and Grafana with
+  `example/grafana-dashboard.json`. `check.sh` records which alerts fire and
+  what each dashboard panel shows, and `--ref` does the same with another git
+  ref's example files, for a before/after comparison.
+
 ## [3.1.0] - 2026-12-07
 
 Weak and pre-post-quantum cryptography: weak keys and weak key exchanges are

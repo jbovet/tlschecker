@@ -5,3 +5,4 @@ target
 .vscode
 .idea
 *.log
+example/stack/out

@@ -1,0 +1,145 @@
+# Local observability stack for the Kubernetes examples in example/: TLS test
+# servers, a Pushgateway, Prometheus with the example alert rules, Alertmanager
+# and Grafana with the example dashboard. See README.md; check.sh drives it.
+#
+#   docker compose up -d --wait          # fixtures + monitoring
+#   docker compose run --rm tlschecker   # one check run, pushed to the gateway
+#
+# Ports are published on 127.0.0.1 only: Grafana runs as an anonymous Admin.
+# EXAMPLE_DIR picks the example files to load (default: this checkout's), so
+# check.sh can load another git ref's for a before/after comparison.
+
+name: tlschecker-stack
+
+x-fixture: &fixture
+  build: ./fixtures
+  image: tlschecker-fixture:local
+  volumes:
+    - certs:/certs:ro
+  depends_on:
+    certgen:
+      condition: service_completed_successfully
+  healthcheck:
+    test: ["CMD", "nc", "-z", "127.0.0.1", "443"]
+    interval: 60s
+    start_period: 10s
+    start_interval: 1s
+
+services:
+  # --- TLS fixtures: one server per case, named like the host it is checked as.
+  certgen:
+    build: ./fixtures
+    image: tlschecker-fixture:local
+    command: ["gen-certs.sh"]
+    volumes:
+      - certs:/certs
+
+  tls-ok:
+    <<: *fixture
+    command: ["serve.sh", "tls-ok"]
+  tls-classical:
+    <<: *fixture
+    command: ["serve.sh", "tls-classical", "-groups", "x25519"]
+  tls-weakdhe:
+    <<: *fixture
+    command:
+      - serve.sh
+      - tls-weakdhe
+      - -tls1_2
+      - -cipher
+      - DHE-RSA-AES128-GCM-SHA256:@SECLEVEL=0
+      - -dhparam
+      - /certs/dh1024.pem
+  tls-expiring:
+    <<: *fixture
+    command: ["serve.sh", "tls-expiring"]
+  tls-expired:
+    <<: *fixture
+    command: ["serve.sh", "tls-expired"]
+  tls-shortlived:
+    <<: *fixture
+    command: ["serve.sh", "tls-shortlived"]
+  tls-selfsigned:
+    <<: *fixture
+    command: ["serve.sh", "tls-selfsigned"]
+
+  # --- Monitoring.
+  pushgateway:
+    image: prom/pushgateway:v1.11.1
+    ports: ["127.0.0.1:${PUSHGATEWAY_PORT:-9091}:9091"]
+
+  # The example rules are a PrometheusRule (Kubernetes CRD); Prometheus reads
+  # its `spec`. Every `for:` becomes 0s so alerts fire within seconds: the
+  # stack checks what each expression matches, not how long it waits.
+  rules:
+    image: mikefarah/yq:4.47.1
+    user: root
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        yq '.spec | (.groups[].rules[] | select(has("for")) | .for) = "0s"'
+        /example/prometheus-alerts.yaml > /rules/tlschecker.rules.yml
+    volumes:
+      - ${EXAMPLE_DIR:-..}/prometheus-alerts.yaml:/example/prometheus-alerts.yaml:ro
+      - rules:/rules
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"]
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - rules:/rules:ro
+    depends_on:
+      rules:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 60s
+      start_period: 20s
+      start_interval: 1s
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml"]
+    ports: ["127.0.0.1:${ALERTMANAGER_PORT:-9093}:9093"]
+    volumes:
+      - ./alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    ports: ["127.0.0.1:${GRAFANA_PORT:-3000}:3000"]
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/tlschecker.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ${EXAMPLE_DIR:-..}/grafana-dashboard.json:/var/lib/grafana/dashboards/tlschecker.json:ro
+
+  # --- The checker, run on demand (`docker compose run --rm tlschecker`),
+  # built from this checkout. It trusts the fixtures' test CA only.
+  tlschecker:
+    profiles: ["run"]
+    build: ../..
+    image: tlschecker:dev
+    environment:
+      SSL_CERT_FILE: /certs/ca.pem
+    volumes:
+      - certs:/certs:ro
+      - ./hosts.txt:/stack/hosts.txt:ro
+    command:
+      - --hosts-file=/stack/hosts.txt
+      - --prometheus
+      - --prometheus-address=http://pushgateway:9091
+      - --grade
+      - --check-revocation
+      - --pq-check
+      - --fail-on=never
+      - --allow-unreachable
+      - --output=json
+
+volumes:
+  certs:
+  rules:

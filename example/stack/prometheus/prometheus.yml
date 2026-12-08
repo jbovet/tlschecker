@@ -1,0 +1,19 @@
+# Scrapes the Pushgateway every 5s and evaluates the example rules every 5s.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - /rules/*.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  - job_name: pushgateway
+    # Keep the job/instance labels tlschecker pushed (job="tlschecker").
+    honor_labels: true
+    static_configs:
+      - targets: ["pushgateway:9091"]
