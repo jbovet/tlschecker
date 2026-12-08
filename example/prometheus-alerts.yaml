@@ -98,6 +98,19 @@ spec:
             summary: "tlschecker has not reported {{ $labels.instance }} in over 36h"
             description: "No fresh push for {{ $labels.instance }}. The certificate dashboards may be showing stale data; check the CronJob."
 
+        # A host tlschecker could not check (DNS, connection, handshake…). Its
+        # failure is pushed too (a POST that keeps the last known certificate
+        # values), so push_time_seconds stays fresh and TLSCheckerStale above
+        # only catches a run that stopped altogether.
+        - alert: TLSHostCheckFailing
+          expr: (tlschecker_check_success{job="tlschecker"} == 0) * on(job, instance) group_left(kind) tlschecker_check_error_info{job="tlschecker"}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "tlschecker could not check {{ $labels.instance }} ({{ $labels.kind }})"
+            description: "The last tlschecker run could not check {{ $labels.instance }} (error kind: {{ $labels.kind }}). Its certificate values are from the last successful check (tlschecker_last_success_timestamp_seconds)."
+
         # push_failure_time_seconds > push_time_seconds means the most recent
         # Pushgateway interaction for this group was a failure.
         - alert: TLSCheckerPushFailing

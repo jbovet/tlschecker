@@ -563,7 +563,21 @@ tlschecker_verdict{job="tlschecker"} == 2
 
 `tlschecker_post_quantum_key_exchange` is `1` when the negotiated key exchange is post-quantum (ML-KEM) and `0` when it is classical; it is absent when the key exchange could not be determined.
 
-Descriptive, changeable metadata therefore lives on a dedicated info metric, `tlschecker_certificate_info` (constant value `1`), with labels `cipher`, `cipher_protocol_version`, `issuer`, `grade` (`N/A` when grading did not run) and `key_exchange` (e.g. `X25519MLKEM768 (post-quantum)`, `N/A` when unknown). Join it to the numeric metrics on `instance` in your queries, e.g.:
+`tlschecker_findings` says why a host is not healthy: one series per finding code, with labels `code` (as `--allow` takes it), `severity` (`info`, `warning` or `critical`, under the run's policy, so `--require-pq` shows) and `allowed` (`true` when `--allow` accepted it); the value is how many findings of that code the host has. It is absent when there are none, and a finding that is fixed disappears with the next push. Alert on a finding the verdict alone does not name:
+
+```promql
+tlschecker_findings{code="weak-key-exchange", allowed="false"} > 0
+```
+
+Hosts that could not be checked are pushed too. `tlschecker_check_success` is `1` for a checked host and `0` for one that could not be checked (DNS, connection, handshake…), with `tlschecker_check_error_info{kind="…"}` (constant `1`, `kind` as in the JSON `error.kind`) while it fails. A failure is pushed with a `POST`, which replaces only those two metrics: the host's last known certificate values stay, and `tlschecker_last_success_timestamp_seconds` (set on every successful check) says how old they are. An address that could not be parsed is not pushed.
+
+```promql
+tlschecker_check_success{job="tlschecker"} == 0
+```
+
+Since a failing host is pushed on every run, its Pushgateway `push_time_seconds` stays fresh: an alert on that age only catches a run that stopped altogether, not a host that keeps failing.
+
+Descriptive, changeable metadata therefore lives on a dedicated info metric, `tlschecker_certificate_info` (constant value `1`), with labels `cipher`, `cipher_protocol_version`, `issuer` (the organization, else the common name, else `-`), `grade` (`N/A` when grading did not run) and `key_exchange` (e.g. `X25519MLKEM768 (post-quantum)`, `N/A` when unknown). Join it to the numeric metrics on `instance` in your queries, e.g.:
 
 ```promql
 tlschecker_days_before_expired * on(instance) group_left(grade, issuer) tlschecker_certificate_info

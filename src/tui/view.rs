@@ -1534,8 +1534,9 @@ mod tests {
             // Prometheus.
             let families = crate::metrics::prom::host_metric_families(
                 &reports[0].tls,
-                reports[0].status.verdict,
+                &reports[0].status,
                 0,
+                0.0,
             );
             let gauge = families
                 .iter()

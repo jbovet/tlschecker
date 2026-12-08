@@ -27,7 +27,7 @@ use tlschecker::ct::CtStatus;
 use tlschecker::verdict::{FindingCode, Severity, Verdict};
 use tlschecker::{rfc3339_from_unix, Chain, RevocationStatus, TrustStatus, TLS};
 
-use crate::{display_target, parse_host_port, HostFailure, HostReport};
+use crate::{parse_host_port, HostFailure, HostReport};
 
 /// Version of the JSON schema produced by [`render`].
 pub(crate) const SCHEMA_VERSION: u32 = 1;
@@ -135,10 +135,7 @@ impl Entry {
             .map(|hp| hp.port.unwrap_or(crate::DEFAULT_TLS_PORT));
         Entry {
             input: failure.label.clone(),
-            target: parsed
-                .as_ref()
-                .zip(port)
-                .map(|(hp, p)| display_target(&hp.host, p)),
+            target: failure.target(),
             host: parsed.map(|hp| bare_host(&hp.host)),
             port,
             outcome: Outcome::Error,

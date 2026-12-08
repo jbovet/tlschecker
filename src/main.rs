@@ -365,6 +365,16 @@ impl HostReport {
     }
 }
 
+impl HostFailure {
+    /// The host's name as [`HostReport::target`] would give it, or `None` for
+    /// an address that could not be parsed.
+    pub(crate) fn target(&self) -> Option<String> {
+        parse_host_port(&self.label)
+            .ok()
+            .map(|hp| display_target(&hp.host, hp.port.unwrap_or(DEFAULT_TLS_PORT)))
+    }
+}
+
 /// The port checked when an address names none (same default as
 /// [`TLS::from`]).
 const DEFAULT_TLS_PORT: u16 = 443;
@@ -548,7 +558,7 @@ fn key_exchange_text(cipher: &tlschecker::Cipher) -> String {
 
 /// The issuer to show in one cell: its organization, else its common name
 /// (many private and test CAs set only a CN), else `-`.
-fn issuer_name(issuer: &tlschecker::Issuer) -> &str {
+pub(crate) fn issuer_name(issuer: &tlschecker::Issuer) -> &str {
     [&issuer.organization, &issuer.common_name]
         .into_iter()
         .find(|v| !v.is_empty() && v.as_str() != "None")
@@ -1637,7 +1647,12 @@ fn run(cli: Args) -> Result<RunStatus> {
         let min_validity = final_config
             .min_validity
             .map_or(0, |n| i32::try_from(n).unwrap_or(i32::MAX));
-        metrics::prom::prometheus_metrics(&reports, &final_config.prometheus_address, min_validity);
+        metrics::prom::prometheus_metrics(
+            &reports,
+            &failures,
+            &final_config.prometheus_address,
+            min_validity,
+        );
     }
 
     let status = exit::exit_status(&tally, gate);
@@ -3720,6 +3735,29 @@ pub(crate) mod tests {
         assert_eq!(report_labels, vec!["ok.example", "mismatch"]);
         assert_eq!(reports[0].status.verdict, Verdict::Healthy);
         assert_eq!(reports[1].status.verdict, Verdict::Critical);
+    }
+
+    #[test]
+    fn test_host_failure_target_matches_the_report_naming() {
+        let failure = |label: &str| HostFailure {
+            index: 0,
+            label: label.to_string(),
+            kind: "dns",
+            detail: String::new(),
+        };
+        assert_eq!(
+            failure("example.com").target().as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(
+            failure("https://example.com:8443/x").target().as_deref(),
+            Some("example.com:8443")
+        );
+        assert_eq!(
+            failure("[::1]:8443").target().as_deref(),
+            Some("[::1]:8443")
+        );
+        assert_eq!(failure("example.com:99999").target(), None);
     }
 
     #[test]

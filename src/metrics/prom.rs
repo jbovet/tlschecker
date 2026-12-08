@@ -17,8 +17,29 @@
 //!   post-quantum (ML-KEM), 0 if classical; absent when it could not be
 //!   determined (gauge)
 //!
+//! - `tlschecker_findings` - Number of findings behind `tlschecker_verdict`, by
+//!   `code` (as `--allow` takes it), `severity` (under the run's policy, so
+//!   `--require-pq` shows) and `allowed` (`true`/`false`); absent when there are
+//!   none (gauge)
+//! - `tlschecker_check_success` - 1 if the host was checked, 0 if it could not be
+//!   (DNS, connection, handshake…) (gauge)
+//! - `tlschecker_last_success_timestamp_seconds` - Unix time of the last run that
+//!   checked the host, which is how old the other values are (gauge)
+//! - `tlschecker_check_error_info` - Constant `1` with the failure `kind` (as in
+//!   the JSON `error.kind`), only while the last check failed (gauge)
+//!
 //! - `tlschecker_certificate_info` - Descriptive info metric (constant `1`), carrying
 //!   the cipher/issuer/grade labels (the standard Prometheus "info metric" pattern)
+//!
+//! # Hosts that could not be checked
+//!
+//! A checked host's push is a `PUT`: it replaces everything in the host's group,
+//! so findings that are gone and an earlier failure disappear with it. A host
+//! that could not be checked is pushed with a `POST`, which replaces only the
+//! metrics it carries (`tlschecker_check_success` = 0 and
+//! `tlschecker_check_error_info`): the last known certificate values stay, and
+//! `tlschecker_last_success_timestamp_seconds` says how old they are. An address
+//! that could not be parsed has no instance name and is not pushed.
 //!
 //! # Metric Labels
 //!
@@ -31,7 +52,7 @@
 //! `tlschecker_certificate_info` instead:
 //! - `cipher` - TLS cipher suite name
 //! - `cipher_protocol_version` - TLS protocol version
-//! - `issuer` - Certificate issuer organization
+//! - `issuer` - Certificate issuer: its organization, else its common name, else `-`
 //! - `grade` - TLS configuration grade letter (`N/A` when grading did not run)
 //! - `key_exchange` - Negotiated key exchange, e.g. `X25519MLKEM768 (post-quantum)`
 //!   or `ECDHE x25519` (`N/A` when it could not be determined)
@@ -44,15 +65,21 @@
 //! - `2.0` - Unknown (couldn't determine)
 //! - `3.0` - Revoked
 
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use prometheus::proto::MetricFamily;
-use prometheus::{labels, Gauge, Opts, Registry};
+use prometheus::{labels, Gauge, GaugeVec, Opts, Registry};
 use tracing::warn;
 
-use tlschecker::verdict::Verdict;
+use tlschecker::verdict::{Assessment, Verdict};
 use tlschecker::RevocationStatus;
 use tlschecker::TLS;
 
-use crate::HostReport;
+use crate::{issuer_name, HostFailure, HostReport};
+
+const CHECK_SUCCESS: &str = "tlschecker_check_success";
+const CHECK_SUCCESS_HELP: &str = "1 if the host was checked, 0 if it could not be checked";
 
 /// Returns whether a host's certificate is below the configured minimum validity.
 ///
@@ -71,12 +98,14 @@ fn is_below_min_validity(tls: &TLS, min_validity: i32) -> bool {
 /// host's `tlschecker_grade_score` under its own labels. The grade gauge is
 /// only registered when grading was actually performed for this host.
 ///
-/// `verdict` is the host's status under the run's policy, exported as
-/// `tlschecker_verdict`.
+/// `status` is the host's assessment under the run's policy, exported as
+/// `tlschecker_verdict` and `tlschecker_findings`; `checked_at` (Unix seconds)
+/// becomes `tlschecker_last_success_timestamp_seconds`.
 pub(crate) fn host_metric_families(
     tls: &TLS,
-    verdict: Verdict,
+    status: &Assessment,
     min_validity: i32,
+    checked_at: f64,
 ) -> Vec<MetricFamily> {
     let registry = Registry::new();
 
@@ -128,8 +157,15 @@ pub(crate) fn host_metric_families(
         );
     }
 
+    register_gauge(CHECK_SUCCESS, CHECK_SUCCESS_HELP, 1.0);
+    register_gauge(
+        "tlschecker_last_success_timestamp_seconds",
+        "Unix time of the last run that checked this host",
+        checked_at,
+    );
+
     // 0 = healthy, 1 = warning, 2 = critical
-    let verdict_value = match verdict {
+    let verdict_value = match status.verdict {
         Verdict::Healthy => 0.0,
         Verdict::Warning => 1.0,
         Verdict::Critical => 2.0,
@@ -160,6 +196,35 @@ pub(crate) fn host_metric_families(
         );
     }
 
+    // One series per (code, severity, allowed), counting the findings behind it
+    // (e.g. two expiring intermediates). The message stays out: it is free
+    // text, and a label per message would grow without bound.
+    let mut findings: BTreeMap<(&str, &str, &str), u32> = BTreeMap::new();
+    for f in &status.findings {
+        let allowed = if f.allowed { "true" } else { "false" };
+        *findings
+            .entry((f.code.as_str(), f.severity.label(), allowed))
+            .or_default() += 1;
+    }
+    if !findings.is_empty() {
+        let opts = Opts::new(
+            "tlschecker_findings",
+            "findings behind tlschecker_verdict, by code, severity (under the run's policy) and allowed",
+        );
+        match GaugeVec::new(opts, &["code", "severity", "allowed"]) {
+            Ok(vec) => {
+                for ((code, severity, allowed), n) in findings {
+                    vec.with_label_values(&[code, severity, allowed])
+                        .set(f64::from(n));
+                }
+                if let Err(e) = registry.register(Box::new(vec)) {
+                    warn!("Failed to register metric tlschecker_findings: {}", e);
+                }
+            }
+            Err(e) => warn!("Failed to create metric tlschecker_findings: {}", e),
+        }
+    }
+
     // Info metric (constant 1) carrying the descriptive, changeable labels. Keeping
     // these off the push grouping key is what prevents stale series from piling up in
     // the gateway when a cipher/issuer/grade changes between runs.
@@ -169,7 +234,7 @@ pub(crate) fn host_metric_families(
     )
     .const_label("cipher", &tls.cipher.name)
     .const_label("cipher_protocol_version", &tls.cipher.version)
-    .const_label("issuer", &tls.certificate.issued.organization)
+    .const_label("issuer", issuer_name(&tls.certificate.issued))
     .const_label(
         "grade",
         tls.grade.as_ref().map_or("N/A", |g| g.grade.as_str()),
@@ -186,6 +251,36 @@ pub(crate) fn host_metric_families(
     registry.gather()
 }
 
+/// The metric families pushed for a host that could not be checked:
+/// `tlschecker_check_success` = 0 and `tlschecker_check_error_info{kind}` = 1.
+pub(crate) fn failure_metric_families(kind: &str) -> Vec<MetricFamily> {
+    let registry = Registry::new();
+    let gauges = [
+        (Opts::new(CHECK_SUCCESS, CHECK_SUCCESS_HELP), 0.0),
+        (
+            Opts::new(
+                "tlschecker_check_error_info",
+                "why the last check of this host failed (constant 1, only while it fails)",
+            )
+            .const_label("kind", kind),
+            1.0,
+        ),
+    ];
+    for (opts, value) in gauges {
+        let name = opts.name.clone();
+        match Gauge::with_opts(opts) {
+            Ok(gauge) => {
+                gauge.set(value);
+                if let Err(e) = registry.register(Box::new(gauge)) {
+                    warn!("Failed to register metric {}: {}", name, e);
+                }
+            }
+            Err(e) => warn!("Failed to create metric {}: {}", name, e),
+        }
+    }
+    registry.gather()
+}
+
 /// Pushes TLS certificate metrics to a Prometheus Push Gateway.
 ///
 /// This function exports certificate metrics for each checked host to a Prometheus
@@ -194,6 +289,7 @@ pub(crate) fn host_metric_families(
 /// # Arguments
 ///
 /// * `reports` - Checked hosts with their status
+/// * `failures` - Hosts that could not be checked (see the module documentation)
 /// * `prometheus_address` - URL of the Prometheus Push Gateway (e.g., "http://localhost:9091")
 /// * `min_validity` - Explicit `--min-validity` in days (0 = unset / disabled)
 ///
@@ -204,9 +300,17 @@ pub(crate) fn host_metric_families(
 /// - Days and hours until expiration
 /// - Revocation status (0-3, see module documentation)
 /// - Grade score (only when grading was performed)
-/// - `tlschecker_verdict` (0 healthy, 1 warning, 2 critical)
+/// - `tlschecker_verdict` (0 healthy, 1 warning, 2 critical) and the
+///   `tlschecker_findings` behind it
 /// - `below_min_validity` (0/1)
-/// - `tlschecker_certificate_info` = 1, carrying the `cipher`/`issuer`/`grade` labels
+/// - `tlschecker_post_quantum_key_exchange` (when the key exchange is known)
+/// - `tlschecker_check_success` = 1 and `tlschecker_last_success_timestamp_seconds`
+/// - `tlschecker_certificate_info` = 1, carrying the
+///   `cipher`/`cipher_protocol_version`/`issuer`/`grade`/`key_exchange` labels
+///
+/// For each host that could not be checked, a `POST` of
+/// `tlschecker_check_success` = 0 and `tlschecker_check_error_info{kind}`,
+/// which keeps the host's last known values.
 ///
 /// # Error Handling
 ///
@@ -221,12 +325,20 @@ pub(crate) fn host_metric_families(
 /// // `address` is the push gateway root — `/metrics/job/tlschecker/instance/<target>`
 /// // is appended internally. `min_validity` (days, 0 = off) drives the
 /// // `tlschecker_below_min_validity` gauge.
-/// prometheus_metrics(&reports, "http://localhost:9091", 30);
+/// prometheus_metrics(&reports, &failures, "http://localhost:9091", 30);
 /// ```
-pub fn prometheus_metrics(reports: &[HostReport], prometheus_address: &str, min_validity: i32) {
+pub fn prometheus_metrics(
+    reports: &[HostReport],
+    failures: &[HostFailure],
+    prometheus_address: &str,
+    min_validity: i32,
+) {
+    let checked_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64().floor());
     for report in reports {
         let tls = &report.tls;
-        let metric_families = host_metric_families(tls, report.status.verdict, min_validity);
+        let metric_families = host_metric_families(tls, &report.status, min_validity, checked_at);
 
         // Grouping key = stable identity only. A push_metrics PUT replaces the series
         // under this exact key, so `instance` = target is what lets each host own (and
@@ -250,6 +362,28 @@ pub fn prometheus_metrics(reports: &[HostReport], prometheus_address: &str, min_
         );
 
         if let Err(e) = prometheus_client {
+            warn!(
+                "Failed to push metrics to prometheus for {}: {}",
+                instance, e
+            );
+        }
+    }
+
+    // POST, not PUT: replace only these two metrics, so the host's last known
+    // certificate values stay (with their last-success timestamp).
+    for failure in failures {
+        let Some(instance) = failure.target() else {
+            continue; // an unparsable address has no instance name
+        };
+        if let Err(e) = prometheus::push_add_metrics(
+            "tlschecker",
+            labels! {
+                "instance".to_owned() => instance.clone(),
+            },
+            prometheus_address,
+            failure_metric_families(failure.kind),
+            None,
+        ) {
             warn!(
                 "Failed to push metrics to prometheus for {}: {}",
                 instance, e
@@ -333,10 +467,13 @@ mod tests {
         }
     }
 
-    /// The host's metric families with its verdict under the default policy.
+    /// The host's metric families with its status under the default policy.
     fn families(tls: &TLS, min_validity: i32) -> Vec<MetricFamily> {
-        let verdict = tls.assess(&VerdictPolicy::default()).verdict;
-        host_metric_families(tls, verdict, min_validity)
+        families_under(tls, &VerdictPolicy::default(), min_validity)
+    }
+
+    fn families_under(tls: &TLS, policy: &VerdictPolicy, min_validity: i32) -> Vec<MetricFamily> {
+        host_metric_families(tls, &tls.assess(policy), min_validity, 1_800_000_000.0)
     }
 
     fn gauge_value(families: &[MetricFamily], name: &str) -> f64 {
@@ -511,18 +648,225 @@ mod tests {
             gauge_value(&families(&mismatch, 0), "tlschecker_verdict"),
             2.0
         );
-        let allowed = mismatch
-            .assess(&VerdictPolicy {
-                allow: vec![FindingCode::HostnameMismatch],
-                ..VerdictPolicy::default()
-            })
-            .verdict;
+        let allowed = VerdictPolicy {
+            allow: vec![FindingCode::HostnameMismatch],
+            ..VerdictPolicy::default()
+        };
         assert_eq!(
             gauge_value(
-                &host_metric_families(&mismatch, allowed, 0),
+                &families_under(&mismatch, &allowed, 0),
                 "tlschecker_verdict"
             ),
             0.0
+        );
+    }
+
+    /// Every series of `name` as (sorted `label=value` pairs, value).
+    fn series(families: &[MetricFamily], name: &str) -> Vec<(String, f64)> {
+        let mut out: Vec<(String, f64)> = families
+            .iter()
+            .filter(|f| f.name() == name)
+            .flat_map(|f| f.get_metric())
+            .map(|m| {
+                let mut labels: Vec<String> = m
+                    .get_label()
+                    .iter()
+                    .map(|l| format!("{}={}", l.name(), l.value()))
+                    .collect();
+                labels.sort();
+                (labels.join(","), m.get_gauge().value())
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    #[test]
+    fn test_findings_gauge_counts_by_code_severity_and_allowed() {
+        let tls = make_test_tls();
+        assert!(!family_names(&families(&tls, 0)).contains(&"tlschecker_findings"));
+
+        let mut tls = make_test_tls();
+        tls.certificate.is_self_signed = true;
+        tls.certificate.security_warnings = vec![
+            tlschecker::SecurityWarning::ExpiringIntermediate("a".to_string()),
+            tlschecker::SecurityWarning::ExpiringIntermediate("b".to_string()),
+            tlschecker::SecurityWarning::HostnameMismatch("c".to_string()),
+        ];
+        let policy = VerdictPolicy {
+            allow: vec![FindingCode::HostnameMismatch],
+            ..VerdictPolicy::default()
+        };
+        assert_eq!(
+            series(&families_under(&tls, &policy, 0), "tlschecker_findings"),
+            vec![
+                (
+                    "allowed=false,code=expiring-intermediate,severity=warning".to_string(),
+                    2.0
+                ),
+                (
+                    "allowed=false,code=self-signed,severity=warning".to_string(),
+                    1.0
+                ),
+                (
+                    "allowed=true,code=hostname-mismatch,severity=critical".to_string(),
+                    1.0
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_findings_gauge_uses_the_run_policy_severity() {
+        let mut tls = make_test_tls();
+        tls.certificate.security_warnings =
+            vec![tlschecker::SecurityWarning::ClassicalKeyExchange(
+                "x25519".to_string(),
+            )];
+        let label = |policy: &VerdictPolicy| {
+            series(&families_under(&tls, policy, 0), "tlschecker_findings")[0]
+                .0
+                .clone()
+        };
+        assert_eq!(
+            label(&VerdictPolicy::default()),
+            "allowed=false,code=classical-key-exchange,severity=info"
+        );
+        let require_pq = VerdictPolicy {
+            require_pq: true,
+            ..VerdictPolicy::default()
+        };
+        assert_eq!(
+            label(&require_pq),
+            "allowed=false,code=classical-key-exchange,severity=warning"
+        );
+    }
+
+    #[test]
+    fn test_checked_host_reports_success_and_when() {
+        let gauges = families(&make_test_tls(), 0);
+        assert_eq!(gauge_value(&gauges, "tlschecker_check_success"), 1.0);
+        assert_eq!(
+            gauge_value(&gauges, "tlschecker_last_success_timestamp_seconds"),
+            1_800_000_000.0
+        );
+        // The failure info only exists while a check fails.
+        assert!(!family_names(&gauges).contains(&"tlschecker_check_error_info"));
+    }
+
+    #[test]
+    fn test_failure_metric_families() {
+        let gauges = failure_metric_families("dns");
+        assert_eq!(
+            family_names(&gauges),
+            vec!["tlschecker_check_error_info", "tlschecker_check_success"]
+        );
+        assert_eq!(gauge_value(&gauges, "tlschecker_check_success"), 0.0);
+        assert_eq!(
+            series(&gauges, "tlschecker_check_error_info"),
+            vec![("kind=dns".to_string(), 1.0)]
+        );
+    }
+
+    #[test]
+    fn test_issuer_label_falls_back_to_the_common_name() {
+        let issuer = |tls: &TLS| {
+            families(tls, 0)
+                .iter()
+                .find(|f| f.name() == "tlschecker_certificate_info")
+                .unwrap()
+                .get_metric()[0]
+                .get_label()
+                .iter()
+                .find(|l| l.name() == "issuer")
+                .unwrap()
+                .value()
+                .to_string()
+        };
+        let mut tls = make_test_tls();
+        assert_eq!(issuer(&tls), "Test CA");
+        // No organization: the library's "None" placeholder is not a name.
+        tls.certificate.issued.organization = "None".to_string();
+        assert_eq!(issuer(&tls), "Test CA Root");
+        tls.certificate.issued.common_name = "None".to_string();
+        assert_eq!(issuer(&tls), "-");
+    }
+
+    #[test]
+    fn test_checked_hosts_are_put_and_failures_posted() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        // A gateway that records each request line until it gets /stop.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let gateway = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                stream
+                    .write_all(
+                        b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .unwrap();
+                let request = request.trim_end().to_string();
+                if request.starts_with("GET /stop") {
+                    break;
+                }
+                requests.push(request);
+            }
+            requests
+        });
+
+        let tls = make_test_tls();
+        let reports = [HostReport {
+            index: 0,
+            label: "test.example.com".to_string(),
+            port: 443,
+            status: tls.assess(&VerdictPolicy::default()),
+            tls,
+        }];
+        let failure = |label: &str, kind| HostFailure {
+            index: 1,
+            label: label.to_string(),
+            kind,
+            detail: String::new(),
+        };
+        let failures = [
+            failure("down.example:8443", "dns"),
+            // No instance name: not pushed.
+            failure("example.com:99999", "invalid"),
+        ];
+        prometheus_metrics(&reports, &failures, &format!("http://{addr}"), 0);
+
+        TcpStream::connect(addr)
+            .unwrap()
+            .write_all(b"GET /stop HTTP/1.1\r\n\r\n")
+            .unwrap();
+        assert_eq!(
+            gateway.join().unwrap(),
+            vec![
+                // Replaces the host's whole group...
+                "PUT /metrics/job/tlschecker/instance/test.example.com HTTP/1.1",
+                // ...while a failure keeps its last known values.
+                "POST /metrics/job/tlschecker/instance/down.example:8443 HTTP/1.1",
+            ]
         );
     }
 

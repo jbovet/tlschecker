@@ -8,6 +8,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Prometheus: `tlschecker_findings{code, severity, allowed}` counts the
+  findings behind `tlschecker_verdict`, so an alert can name one (for example
+  `weak-key-exchange`) without running tlschecker by hand.
+- Prometheus: hosts that could not be checked are pushed too, as
+  `tlschecker_check_success` = 0 with `tlschecker_check_error_info{kind}`.
+  Before, they pushed nothing, and a host that never answered had no series
+  at all. The push is a `POST`, so the host's last known certificate values
+  stay; `tlschecker_last_success_timestamp_seconds` says how old they are.
+  Because a failing host is now pushed on every run, its `push_time_seconds`
+  stays fresh: the example `TLSCheckerStale` alert only catches a run that
+  stopped altogether, and the new example alert `TLSHostCheckFailing` covers a
+  host that cannot be checked.
+
 - `example/stack/`: a Docker Compose stack to try the Kubernetes monitoring
   examples locally. It runs tlschecker against test servers for each case
   (expired, expiring, short-lived, self-signed, weak DHE, classical key
@@ -16,6 +29,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `example/grafana-dashboard.json`. `check.sh` records which alerts fire and
   what each dashboard panel shows, and `--ref` does the same with another git
   ref's example files, for a before/after comparison.
+
+### Fixed
+
+- Prometheus: the `issuer` label of `tlschecker_certificate_info` was `None`
+  for a certificate whose issuer has no organization. It now falls back to the
+  issuer's common name, then `-`, like the summary table.
 
 ## [3.1.0] - 2026-12-07
 
