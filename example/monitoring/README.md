@@ -50,8 +50,12 @@ docker compose run --rm tlschecker --prometheus \
   --prometheus-address http://pushgateway:9091 --scan -o summary example.com
 ```
 
-Prometheus scrapes the gateway every 15 seconds, so the dashboard fills in
-within half a minute. Hosts checked without `--scan` show "unknown" in the
+Prometheus scrapes the gateway every 15 seconds, so the tiles and tables fill
+in within half a minute and the over-time panels within a minute or two.
+Those panels draw one point per query step, and Grafana sizes the step from
+the time range: the default 24 hours gives a step of a minute or two, while
+90 days gives two hours, and they stay empty until Prometheus has history
+older than the newest step. Hosts checked without `--scan` show "unknown" in the
 post-quantum support columns: the scan gauges are absent rather than `0` when
 nothing established them.
 

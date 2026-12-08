@@ -42,7 +42,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--scan` gauges as "unknown" when absent. The inventory table is built from
   `tlschecker_certificate_info`, so hosts checked without `--grade` keep their
   issuer, cipher and key exchange. Adds a Host variable; Expired counts by
-  hour, not by day; grade-score colours follow the letter bands.
+  hour, not by day; grade-score colours follow the letter bands. The default
+  time range is 24 hours (was 90 days, whose 2-hour query step left the
+  over-time panels empty until Prometheus had hours of history).
 
 ### Fixed
 

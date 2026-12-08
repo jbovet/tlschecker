@@ -8,7 +8,7 @@
   "tags": [ "tlschecker", "tls", "certificates" ],
   "timezone": "utc",
   "schemaVersion": 39,
-  "time": { "from": "now-90d", "to": "now" },
+  "time": { "from": "now-24h", "to": "now" },
   "refresh": "15m",
   "templating": {
     "list": [
@@ -662,8 +662,7 @@
               }
             }
           ],
-          "thresholds": { "mode": "absolute", "steps": [ { "color": "text", "value": null } ] },
-          "color": { "mode": "thresholds" }
+          "color": { "mode": "fixed", "fixedColor": "text" }
         },
         "overrides": []
       }
@@ -701,8 +700,7 @@
               }
             }
           ],
-          "thresholds": { "mode": "absolute", "steps": [ { "color": "text", "value": null } ] },
-          "color": { "mode": "thresholds" }
+          "color": { "mode": "fixed", "fixedColor": "text" }
         },
         "overrides": []
       }
