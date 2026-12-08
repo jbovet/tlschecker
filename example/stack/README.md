@@ -34,7 +34,7 @@ Needs Docker with Compose, `curl` and `jq`.
 ```sh
 ./check.sh --ref main     # main's example files     -> out/main
 ./check.sh                # the working tree's files -> out/worktree
-diff -r -x example -x tlschecker.json -x compose-up.log out/main out/worktree
+diff -r -x example -x tlschecker.json -x '*.log' out/main out/worktree
 ```
 
 Each run starts from an empty stack, runs tlschecker once and writes the
@@ -51,9 +51,9 @@ following to `out/<label>/`:
 | `tlschecker.json`, `tlschecker.stderr`, `tlschecker.exit` | the run itself |
 
 Two runs on the same files give the same output, except `tlschecker.json`
-(fresh certificates every run) and `compose-up.log`; `example/` holds the
-`--ref` files. The diff above leaves those three out, so it only shows what a
-change did.
+(fresh certificates every run) and the `*.log` files; `example/` holds the
+`--ref` files. The diff above leaves those out, so it only shows what a change
+did.
 
 Every alert's `for:` is set to `0s` in the stack, so alerts fire within
 seconds. The stack checks what each expression matches; how long an alert
@@ -69,5 +69,7 @@ docker compose down -v               # stop and remove everything
 ```
 
 Ports can be moved with `GRAFANA_PORT`, `PROMETHEUS_PORT`, `ALERTMANAGER_PORT`
-and `PUSHGATEWAY_PORT`. `./check.sh --build` rebuilds the tlschecker image
-after a change to the Rust code.
+and `PUSHGATEWAY_PORT`. `check.sh` rebuilds the tlschecker image from the
+checkout on every run, so a change to the Rust code is picked up (the first
+build takes a few minutes; later ones are cached). After `--keep`, rebuild by
+hand with `docker compose --profile run build tlschecker`.

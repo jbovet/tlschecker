@@ -4,28 +4,27 @@
 #
 #   ./check.sh                 # this checkout's example files -> out/worktree
 #   ./check.sh --ref main      # main's example files          -> out/main
-#   diff -r out/main out/worktree
+#   diff -r -x example -x tlschecker.json -x '*.log' out/main out/worktree
 #
 # Options:
 #   --ref REF   load example/prometheus-alerts.yaml and example/grafana-dashboard.json
 #               from git REF instead of the working tree
-#   --build     rebuild the tlschecker image from this checkout first
 #   --keep      leave the stack running afterwards (Grafana on :3000)
 #
-# Every run starts from an empty stack (`down -v`), so runs are comparable.
+# Every run starts from an empty stack (`down -v`), so runs are comparable, and
+# rebuilds the tlschecker image from this checkout (cached when unchanged).
 # Needs docker (with compose), curl and jq.
 set -euo pipefail
 
 cd "$(dirname "$0")"
 repo=$(git rev-parse --show-toplevel)
 
-ref="" build="" keep=""
+ref="" keep=""
 while [ $# -gt 0 ]; do
   case $1 in
     --ref) ref=${2:?--ref needs a git ref}; shift 2 ;;
-    --build) build=1; shift ;;
     --keep) keep=1; shift ;;
-    *) echo "usage: $0 [--ref REF] [--build] [--keep]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--ref REF] [--keep]" >&2; exit 2 ;;
   esac
 done
 
@@ -64,9 +63,16 @@ fi
 docker compose run --rm --no-deps --entrypoint promtool prometheus \
   check rules /rules/tlschecker.rules.yml 2>&1 | grep -v '^ Container ' >"$out/promtool.txt" || true
 
+# Built apart: `run` would print the build progress to stdout, into the JSON.
+echo "==> building tlschecker"
+if ! docker compose --profile run build tlschecker >"$out/build.log" 2>&1; then
+  cat "$out/build.log" >&2
+  exit 1
+fi
+
 echo "==> running tlschecker"
 status=0
-docker compose run --rm ${build:+--build} tlschecker \
+docker compose run --rm tlschecker \
   >"$out/tlschecker.json" 2>"$out/tlschecker.stderr" || status=$?
 # Workers finish in any order: sort so runs compare line by line.
 grep -v '^ Container ' "$out/tlschecker.stderr" | sort -o "$out/tlschecker.stderr" || true
