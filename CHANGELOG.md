@@ -51,6 +51,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   offer (`SecP384r1MLKEM1024`, a pure ML-KEM group, a brainpool curve). The
   TLS 1.3 probe now retries with every candidate group, as the connection
   itself already did.
+- The Prometheus `issuer` label (on `tlschecker_certificate_info`) was the
+  placeholder `None` for an issuer with no organization, common for private
+  and test CAs. It now falls back to the issuer's common name, then `-`, like
+  the summary table's Issuer column.
 - Example alert rules: the `TLSCertExpired` and `TLSCertRevoked` descriptions
   used an `issuer` label that only `tlschecker_certificate_info` carries, so
   they rendered "(issuer )", and `TLSCertExpired` printed a negative day count
