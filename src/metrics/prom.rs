@@ -20,7 +20,8 @@
 //!   accepts any post-quantum key exchange (found by the scan, or negotiated),
 //!   0 if not (no TLS 1.3, or TLS 1.3 groups enumerated with none
 //!   post-quantum); absent when that could not be established: TLS 1.3 groups
-//!   not enumerated or none identified, or an OpenSSL without ML-KEM (gauge)
+//!   not enumerated, cut short (`key_exchanges_complete` false) or none
+//!   identified, or an OpenSSL without ML-KEM (gauge)
 //! - `tlschecker_post_quantum_browser_group_supported` - with `--scan` only: the
 //!   same for `X25519MLKEM768`, the post-quantum group browsers offer. `1` here
 //!   with `tlschecker_post_quantum_key_exchange` `0` means the server prefers a
@@ -647,6 +648,7 @@ mod tests {
                     supported: true,
                     ciphers: vec!["ECDHE-RSA-AES128-GCM-SHA256".to_string()],
                     key_exchanges: Some(vec![kex(KexMethod::Ecdhe, "x25519")]),
+                    key_exchanges_complete: true,
                 },
                 ProtocolSupport {
                     version: ProtoVersion::Tls1_3,
@@ -654,6 +656,7 @@ mod tests {
                     supported: true,
                     ciphers: vec!["TLS_AES_128_GCM_SHA256".to_string()],
                     key_exchanges: tls13,
+                    key_exchanges_complete: true,
                 },
             ],
         }
@@ -728,10 +731,15 @@ mod tests {
         // Every post-quantum group is TLS 1.3 only, so no TLS 1.3 is a definitive 0.
         let mut tls = make_test_tls();
         classical(&mut tls);
+        tls.cipher.version = "TLSv1.2".to_string();
         let mut scan = scan_with_tls13(None);
         scan.protocols[1].supported = false;
         tls.scan = Some(scan);
         assert_eq!(pq_gauges(&tls), (definite_no(), definite_no()));
+        // Unless the connection itself used TLS 1.3: then the scan's TLS 1.3
+        // probes got no answer, and their "no" proves nothing.
+        tls.cipher.version = "TLSv1.3".to_string();
+        assert_eq!(pq_gauges(&tls), (None, None));
     }
 
     #[test]
@@ -773,6 +781,21 @@ mod tests {
         tls.cipher.key_exchange =
             Some(kex(tlschecker::kex::KexMethod::MlKem, "SecP384r1MLKEM1024"));
         assert_eq!(pq_gauges(&tls), (Some(1.0), definite_no()));
+    }
+
+    #[test]
+    fn test_pq_gauges_absent_when_the_listing_was_cut_short() {
+        // A probe got no answer partway: what was listed has no post-quantum
+        // group, but one may have been missed.
+        let mut tls = make_test_tls();
+        classical(&mut tls);
+        let mut scan =
+            scan_with_tls13(Some(vec![kex(tlschecker::kex::KexMethod::Ecdhe, "x25519")]));
+        scan.protocols[1].key_exchanges_complete = false;
+        tls.scan = Some(scan);
+        assert_eq!(pq_gauges(&tls), (None, None));
+        // The series for what was found are still exported.
+        assert!(family_names(&families(&tls, 0)).contains(&"tlschecker_key_exchange_accepted"));
     }
 
     #[test]

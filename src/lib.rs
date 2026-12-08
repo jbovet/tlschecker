@@ -2277,7 +2277,9 @@ impl TLS {
     }
 
     /// The negotiated key exchange when it is post-quantum and `matches`,
-    /// else what `scanned` reads from the scan.
+    /// else what `scanned` reads from the scan, unless the scan's "no" rests
+    /// on TLS 1.3 being unsupported while the connection used it: then a
+    /// probe got no answer, and it proves nothing.
     fn pq_accepted(
         &self,
         matches: impl Fn(&kex::KeyExchange) -> bool,
@@ -2289,9 +2291,17 @@ impl TLS {
             .as_ref()
             .is_some_and(|k| k.is_post_quantum() && matches(k));
         if negotiated {
-            Some(true)
-        } else {
-            self.scan.as_ref().and_then(scanned)
+            return Some(true);
+        }
+        let scan = self.scan.as_ref()?;
+        let tls13_missed = self.cipher.version == "TLSv1.3"
+            && !scan
+                .protocols
+                .iter()
+                .any(|p| p.version == probe::ProtoVersion::Tls1_3 && p.supported);
+        match scanned(scan) {
+            Some(false) if tls13_missed => None,
+            answer => answer,
         }
     }
 
@@ -5168,6 +5178,7 @@ mod tests {
             supported,
             ciphers: ciphers.iter().map(|s| s.to_string()).collect(),
             key_exchanges: None,
+            key_exchanges_complete: false,
         }
     }
 
@@ -5382,8 +5393,10 @@ mod tests {
     ) -> crate::probe::TlsScan {
         let mut v12 = proto(ProtoVersion::Tls1_2, true, &["ECDHE-RSA-AES256-GCM-SHA384"]);
         v12.key_exchanges = Some(tls12);
+        v12.key_exchanges_complete = true;
         let mut v13 = proto(ProtoVersion::Tls1_3, true, &["TLS_AES_256_GCM_SHA384"]);
         v13.key_exchanges = Some(tls13);
+        v13.key_exchanges_complete = true;
         crate::probe::TlsScan {
             protocols: vec![v12, v13],
         }
@@ -5558,6 +5571,19 @@ mod tests {
         assert_eq!(both(&tls), (Some(true), Some(true)));
         tls.scan = None;
         assert_eq!(both(&tls), (None, None));
+
+        // The scan's TLS 1.3 probes got no answer although the connection
+        // used TLS 1.3 (the test default): its "no" proves nothing.
+        let mut scan = kex_scan(vec![kex(Ecdhe, Some("x25519"), Some(253))], vec![]);
+        scan.protocols[1].supported = false;
+        scan.protocols[1].key_exchanges = None;
+        scan.protocols[1].key_exchanges_complete = false;
+        tls.scan = Some(scan.clone());
+        assert_eq!(both(&tls), (None, None));
+        // Over TLS 1.2 the same scan is a definite no (on a build with ML-KEM).
+        tls.cipher.version = "TLSv1.2".to_string();
+        let no = cfg!(ossl350).then_some(false);
+        assert_eq!(both(&tls), (no, no));
     }
 
     #[test]
