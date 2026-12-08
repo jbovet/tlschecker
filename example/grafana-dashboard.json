@@ -884,7 +884,7 @@
         "defaults": { "unit": "none", "color": { "mode": "fixed", "fixedColor": "text" } },
         "overrides": []
       },
-      "description": "Hosts with no tlschecker_post_quantum_supported series: checked without --scan, or the scan could not establish it (TLS 1.3 groups not enumerated, or a tlschecker built without ML-KEM). Unknown is never counted as unsupported."
+      "description": "Hosts with no tlschecker_post_quantum_supported series: checked without --scan, or the scan could not establish it (TLS 1.3 groups not enumerated, a listing cut short by a probe that got no answer, or a tlschecker built without ML-KEM). Unknown is never counted as unsupported."
     },
     {
       "id": 21,
