@@ -2,5 +2,13 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "config:recommended"
+  ],
+  "packageRules": [
+    {
+      "description": "foreign-types must match the version the `openssl` crate implements its traits for (0.3 as of openssl 0.10.82): `ForeignTypeRef::as_ptr()` in src/kex.rs only resolves on openssl's own copy. Raise this together with openssl once it moves.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["foreign-types"],
+      "allowedVersions": "<0.4"
+    }
   ]
 }
