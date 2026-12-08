@@ -429,6 +429,12 @@ in input order — including hosts that could not be checked:
 - **`scan.protocols[].key_exchanges`** (`--scan`) lists the key exchanges the
   server accepted at that version, as objects of the same shape; `null` when
   they were not enumerated (only TLS 1.2 and 1.3 are, when supported).
+  **`key_exchanges_complete`** says whether that is the whole list: `true`
+  when the server refused the rest of the offer, `false` when a probe got no
+  answer (even after one retry) or the listing ended early, so a key
+  exchange may be missing; `null` with `key_exchanges`. TLS 1.2 behind an
+  ECDSA-only certificate is always `false`: the certificate's curve must stay
+  on offer, so the listing cannot end on a refusal.
 - **Stability:** from `schema_version` 1 on, changes are additive (new keys).
   Renaming, removing or retyping a key bumps the version.
 
@@ -568,7 +574,7 @@ With `--scan`, two more gauges say what the server *accepts*, not just what it n
 - `tlschecker_post_quantum_supported` — `1` if the server accepts any post-quantum key exchange (the scan found one, or the connection negotiated one), `0` if it does not (no TLS 1.3, or TLS 1.3 groups enumerated with none post-quantum).
 - `tlschecker_post_quantum_browser_group_supported` — the same, but only for `X25519MLKEM768`, the post-quantum group browsers offer.
 
-Both are absent when that could not be established — TLS 1.3 groups not enumerated (an OpenSSL older than 3.2, or the enumeration failed), or a build whose OpenSSL has no ML-KEM (older than 3.5; the release binaries have it): what was not tried is never reported as `0`. A `0` reflects the handshakes that succeeded, so a probe that timed out can hide a group. A server that accepts the browser group but negotiates a classical one prefers the classical group:
+Both are absent when that could not be established — TLS 1.3 groups not enumerated (an OpenSSL older than 3.2), a listing cut short because a probe got no answer even after a retry (`key_exchanges_complete: false` in the JSON), a scan that found no TLS 1.3 although the connection used it, or a build whose OpenSSL has no ML-KEM (older than 3.5; the release binaries have it): what was not seen is never reported as `0`. A `0` needs the server to have refused every remaining group with a TLS alert. A server that accepts the browser group but negotiates a classical one prefers the classical group:
 
 ```promql
 tlschecker_post_quantum_browser_group_supported == 1 and on(instance) tlschecker_post_quantum_key_exchange == 0

@@ -771,16 +771,29 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                 let enumerated: Vec<_> = scan
                     .protocols
                     .iter()
-                    .filter_map(|p| Some((p.version, p.key_exchanges.as_ref()?)))
+                    .filter_map(|p| {
+                        Some((
+                            p.version,
+                            p.key_exchanges_complete,
+                            p.key_exchanges.as_ref()?,
+                        ))
+                    })
                     .collect();
                 if !enumerated.is_empty() {
                     lines.push(section("Key Exchange Scan"));
-                    for (version, kexes) in enumerated {
+                    for (version, complete, kexes) in enumerated {
+                        // A probe got no answer: the list may be missing some.
+                        let partial = if complete { "" } else { "may be incomplete" };
                         if kexes.is_empty() {
-                            lines.push(kv(version.label(), "none identified"));
+                            let none = if complete {
+                                "none identified".to_string()
+                            } else {
+                                format!("none identified ({partial})")
+                            };
+                            lines.push(kv(version.label(), none));
                             continue;
                         }
-                        lines.push(kv(version.label(), ""));
+                        lines.push(kv(version.label(), partial));
                         for kex in kexes {
                             lines.push(Line::from(vec![
                                 Span::raw("      · "),
@@ -1351,6 +1364,7 @@ mod tests {
                     group: Some("x25519".to_string()),
                     bits: Some(253),
                 }]),
+                key_exchanges_complete: true,
             }],
         });
         let mut app = app_with(
@@ -1392,7 +1406,18 @@ mod tests {
             "Key Exchange"
         )));
         assert!(content.contains("      · ECDHE x25519")); // scanned key exchange
+        assert!(!content.contains("may be incomplete")); // a complete listing
         assert!(content.contains("esc back")); // explorer footer
+
+        // A listing cut short carries the caveat next to its version.
+        if let HostOutcome::Checked(tls) = app.slots[0].as_mut().unwrap() {
+            tls.scan.as_mut().unwrap().protocols[0].key_exchanges_complete = false;
+        }
+        let content = render_sized(&app, 110, 80);
+        assert!(
+            content.contains(&format!("  {:<22}may be incomplete", "TLSv1.3")),
+            "{content}"
+        );
     }
 
     #[test]

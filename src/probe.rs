@@ -242,17 +242,17 @@ impl TlsScan {
     /// if the scan found one, `Some(false)` if TLS 1.3 is unsupported (every
     /// post-quantum group is TLS 1.3 only) or its key exchanges were
     /// enumerated with none post-quantum, and `None` when that could not be
-    /// established (TLS 1.3 not probed, or its groups not enumerated or
-    /// none identified).
+    /// established (TLS 1.3 not probed, or its groups not enumerated, cut
+    /// short — [`ProtocolSupport::key_exchanges_complete`] — or none
+    /// identified).
     ///
     /// `Some(false)` is only ever answered by a build whose OpenSSL can offer
     /// ML-KEM (3.5 or later, always the case with the vendored one): an
     /// older one skips the post-quantum candidates, so not finding them
     /// proves nothing. The scan must come from this build.
     ///
-    /// A scan reflects the handshakes that succeeded: a group whose probe
-    /// timed out is missing from it. [`crate::TLS::accepts_post_quantum`]
-    /// also counts the key exchange the connection negotiated.
+    /// [`crate::TLS::accepts_post_quantum`] also counts the key exchange the
+    /// connection negotiated.
     ///
     /// # Example
     ///
@@ -271,6 +271,7 @@ impl TlsScan {
     ///             group: Some("SecP256r1MLKEM768".to_string()),
     ///             bits: None,
     ///         }]),
+    ///         key_exchanges_complete: true,
     ///     }],
     /// };
     /// assert_eq!(scan.post_quantum_supported(), Some(true));
@@ -311,12 +312,12 @@ impl TlsScan {
         if !tls13.supported {
             return Some(false);
         }
-        // A TLS 1.3 handshake always agrees on a group, so an empty list means
-        // the enumeration itself failed (a timeout, say), not "no groups".
+        // Only a complete listing proves a group absent. A TLS 1.3 handshake
+        // always agrees on a group, so an empty one is not trusted either.
         tls13
             .key_exchanges
             .as_ref()
-            .filter(|groups| !groups.is_empty())
+            .filter(|groups| tls13.key_exchanges_complete && !groups.is_empty())
             .map(|_| false)
     }
 }
@@ -345,6 +346,15 @@ pub struct ProtocolSupport {
     /// listed, so an absent group is not proof that the server lacks it.
     #[serde(default)]
     pub key_exchanges: Option<Vec<KeyExchange>>,
+    /// Whether [`ProtocolSupport::key_exchanges`] is the whole list: every
+    /// listing ended on the server refusing the rest of the offer with a TLS
+    /// alert (an inconclusive probe is retried once). `false` when a probe
+    /// got no answer (timeout, connection closed without an alert) or the
+    /// server answered in a way that ends the listing early: the groups
+    /// listed are accepted, but one not listed may be too. Always `false`
+    /// when nothing was enumerated, and in scans serialized before it existed.
+    #[serde(default)]
+    pub key_exchanges_complete: bool,
 }
 
 /// JSON written before `tested` existed only ever held probed versions.
@@ -433,6 +443,39 @@ struct Accepted {
     key_exchange: Option<KeyExchange>,
 }
 
+/// Why a probe handshake did not succeed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// The server answered the offer with a TLS alert: it does not take it.
+    Refused,
+    /// Anything else: no connection, a timeout, a connection closed without
+    /// an alert, or an offer this OpenSSL could not make. Says nothing about
+    /// the server.
+    Inconclusive,
+}
+
+/// OpenSSL's library code for the SSL routines (`ERR_LIB_SSL`), which
+/// `openssl-sys` does not export.
+const ERR_LIB_SSL: std::ffi::c_int = 20;
+
+/// Whether the handshake error is a TLS alert the server sent: OpenSSL
+/// reports a received alert as an SSL-library reason of
+/// `SSL_AD_REASON_OFFSET` plus the alert number (`sslv3 alert handshake
+/// failure` is 1040). `close_notify` (alert 0) is a shutdown, not a refusal
+/// of the offer, so it does not count.
+fn received_alert<S>(error: &HandshakeError<S>) -> bool {
+    let HandshakeError::Failure(mid) = error else {
+        return false;
+    };
+    mid.error().ssl_error().is_some_and(|stack| {
+        stack.errors().iter().any(|e| {
+            e.library_code() == ERR_LIB_SSL
+                && (openssl_sys::SSL_AD_REASON_OFFSET + 1..openssl_sys::SSL_AD_REASON_OFFSET + 256)
+                    .contains(&e.reason_code())
+        })
+    })
+}
+
 /// Attempts a single handshake restricted to one protocol version, offering
 /// what `offer` names.
 ///
@@ -445,22 +488,65 @@ fn try_handshake(
     offer: Offer,
     timeout: Duration,
 ) -> Option<Accepted> {
-    let ctx = probe_context(version, offer)?;
-    let mut ssl = Ssl::new(&ctx).ok()?;
-    ssl.set_hostname(host).ok()?;
+    handshake_outcome(host, addr, version, offer, timeout).ok()
+}
 
-    let tcp = TcpStream::connect_timeout(&addr, timeout).ok()?;
-    tcp.set_read_timeout(Some(timeout)).ok()?;
-    tcp.set_write_timeout(Some(timeout)).ok()?;
+/// [`try_handshake`], saying why a handshake failed: only a TLS alert from
+/// the server is a [`Failure::Refused`].
+fn handshake_outcome(
+    host: &str,
+    addr: std::net::SocketAddr,
+    version: SslVersion,
+    offer: Offer,
+    timeout: Duration,
+) -> Result<Accepted, Failure> {
+    use Failure::Inconclusive;
+    let ctx = probe_context(version, offer).ok_or(Inconclusive)?;
+    let mut ssl = Ssl::new(&ctx).map_err(|_| Inconclusive)?;
+    ssl.set_hostname(host).map_err(|_| Inconclusive)?;
 
-    let stream = ssl.connect(tcp).ok()?;
+    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|_| Inconclusive)?;
+    tcp.set_read_timeout(Some(timeout))
+        .map_err(|_| Inconclusive)?;
+    tcp.set_write_timeout(Some(timeout))
+        .map_err(|_| Inconclusive)?;
+
+    let stream = ssl.connect(tcp).map_err(|e| {
+        if received_alert(&e) {
+            Failure::Refused
+        } else {
+            Inconclusive
+        }
+    })?;
     let ssl = stream.ssl();
-    let cipher = ssl.current_cipher()?.name().to_string();
+    let cipher = ssl.current_cipher().ok_or(Inconclusive)?.name().to_string();
     let key_exchange = kex::negotiated(ssl, ssl.version_str(), &cipher);
-    Some(Accepted {
+    Ok(Accepted {
         cipher,
         key_exchange,
     })
+}
+
+/// Runs `probe` once more when it was inconclusive: one dropped packet or
+/// reset must not end a listing early.
+fn with_retry<T>(mut probe: impl FnMut() -> Result<T, Failure>) -> Result<T, Failure> {
+    match probe() {
+        Err(Failure::Inconclusive) => probe(),
+        outcome => outcome,
+    }
+}
+
+/// What [`enumerate_groups`] found.
+#[derive(Debug, PartialEq)]
+struct Enumeration {
+    /// The key exchanges found, in candidate order.
+    found: Vec<KeyExchange>,
+    /// Whether the listing ended on a definite answer: every candidate
+    /// accepted, or the server refusing the rest with a TLS alert. `false`
+    /// when a probe stayed inconclusive after a retry, or the server answered
+    /// with a group that ends the elimination (unnamed, not on offer, or
+    /// already found), so groups may be missing.
+    complete: bool,
 }
 
 /// Finds which of `candidates` a server accepts, by elimination: offer them
@@ -476,37 +562,49 @@ fn try_handshake(
 /// group again, which ends the list early.
 ///
 /// `probe` runs one handshake offering the given groups and returns what was
-/// negotiated. It stops when no key exchange or group is reported, or when the
-/// server picks a group that was already found or never offered, so it always
-/// ends. The result follows the order of `candidates`, not of discovery.
+/// negotiated, or why it failed ([`Failure`]; an inconclusive probe is
+/// retried once). It stops on a failure, when no group is reported, or when
+/// the server picks a group that was already found or never offered, so it
+/// always ends; only a refusal (or running out of candidates) makes the
+/// listing [`Enumeration::complete`]. The result follows the order of
+/// `candidates`, not of discovery.
 fn enumerate_groups(
     candidates: &[&str],
     keep_found: bool,
-    mut probe: impl FnMut(&[&str]) -> Option<KeyExchange>,
-) -> Vec<KeyExchange> {
+    mut probe: impl FnMut(&[&str]) -> Result<KeyExchange, Failure>,
+) -> Enumeration {
     let mut remaining = candidates.to_vec();
     let mut found_names: Vec<&str> = Vec::new();
     let mut found = Vec::new();
-    while !remaining.is_empty() {
+    let complete = loop {
+        if remaining.is_empty() {
+            break true;
+        }
         let mut offer = remaining.clone();
         if keep_found {
             offer.extend(&found_names);
         }
-        let Some(kex) = probe(&offer) else { break };
+        let kex = match with_retry(|| probe(&offer)) {
+            Ok(kex) => kex,
+            Err(failure) => break failure == Failure::Refused,
+        };
         let Some(pos) = kex
             .group
             .as_deref()
             .and_then(|g| remaining.iter().position(|c| c.eq_ignore_ascii_case(g)))
         else {
-            break;
+            break false;
         };
         let name = remaining.remove(pos);
         found_names.push(name);
         let rank = candidates.iter().position(|c| *c == name);
         found.push((rank, kex));
-    }
+    };
     found.sort_by_key(|(rank, _)| *rank);
-    found.into_iter().map(|(_, kex)| kex).collect()
+    Enumeration {
+        found: found.into_iter().map(|(_, kex)| kex).collect(),
+        complete,
+    }
 }
 
 /// A group list for `set_groups_list` in which each group is optional (`?`),
@@ -529,7 +627,7 @@ fn scan_key_exchanges(
     addr: std::net::SocketAddr,
     version: SslVersion,
     timeout: Duration,
-) -> Option<Vec<KeyExchange>> {
+) -> Option<Enumeration> {
     let candidates = if version == SslVersion::TLS1_3 {
         TLS13_GROUPS
     } else if version == SslVersion::TLS1_2 {
@@ -547,7 +645,13 @@ fn scan_key_exchanges(
     if !cfg!(ossl320) || !offerable(&optional_groups(candidates)) {
         return None;
     }
-    let handshake = |offer: Offer| try_handshake(host, addr, version, offer, timeout);
+    // A handshake that succeeds without a nameable key exchange cannot be
+    // used either: inconclusive, like no answer.
+    let handshake = |offer: Offer| {
+        handshake_outcome(host, addr, version, offer, timeout)?
+            .key_exchange
+            .ok_or(Failure::Inconclusive)
+    };
     let groups = |cipher_list: Option<&str>, keep_found: bool| {
         enumerate_groups(candidates, keep_found, |offered| {
             let groups = optional_groups(offered);
@@ -555,22 +659,28 @@ fn scan_key_exchanges(
                 cipher_list,
                 groups: Some(&groups),
                 ..Offer::default()
-            })?
-            .key_exchange
+            })
         })
     };
     // One handshake restricted to the suites of one key exchange method,
     // offering only elliptic curves: no FFDHE group, as a legacy client, so
     // an RFC 7919 server shows the DH group it gives clients that cannot
     // negotiate one, rather than the ffdhe2048 it picks when offered.
+    // `Ok(None)` is a definite "not accepted"; `Err` could not tell.
     let only = |cipher_list: &str, method: KexMethod| {
-        handshake(Offer {
-            cipher_list: Some(cipher_list),
-            groups: Some("?x25519:?secp256r1:?secp384r1"),
-            ..Offer::default()
-        })
-        .and_then(|a| a.key_exchange)
-        .filter(|k| k.method == method)
+        let outcome = with_retry(|| {
+            handshake(Offer {
+                cipher_list: Some(cipher_list),
+                groups: Some("?x25519:?secp256r1:?secp384r1"),
+                ..Offer::default()
+            })
+        });
+        match outcome {
+            Ok(kex) if kex.method == method => Ok(Some(kex)),
+            Ok(_) => Err(Failure::Inconclusive),
+            Err(Failure::Refused) => Ok(None),
+            Err(failure) => Err(failure),
+        }
     };
 
     if version == SslVersion::TLS1_3 {
@@ -579,13 +689,19 @@ fn scan_key_exchanges(
     // TLS 1.2. Through an RSA certificate the curve is free; an ECDSA
     // certificate's curve must stay on offer (see `enumerate_groups`), so
     // that is only the fallback for a server without an RSA certificate.
-    let mut found = groups(Some("kECDHE+aRSA"), false);
-    if found.is_empty() {
-        found = groups(Some("kECDHE"), true);
+    // `kECDHE` covers `kECDHE+aRSA`, so when the first listing found
+    // nothing the second one alone says whether it is complete.
+    let mut listing = groups(Some("kECDHE+aRSA"), false);
+    if listing.found.is_empty() {
+        listing = groups(Some("kECDHE"), true);
     }
-    found.extend(only("kDHE", KexMethod::Dhe));
-    found.extend(only("kRSA", KexMethod::Rsa));
-    Some(found)
+    for method in [("kDHE", KexMethod::Dhe), ("kRSA", KexMethod::Rsa)] {
+        match only(method.0, method.1) {
+            Ok(kex) => listing.found.extend(kex),
+            Err(_) => listing.complete = false,
+        }
+    }
+    Some(listing)
 }
 
 /// Probes a server for supported TLS protocol versions, cipher suites and key
@@ -698,18 +814,20 @@ pub fn scan_tls_with_timeout(
             }
         }
 
-        let key_exchanges = if supported {
+        let listing = if supported {
             scan_key_exchanges(host, addr, ssl_version, timeout)
         } else {
             None
         };
+        let key_exchanges_complete = listing.as_ref().is_some_and(|l| l.complete);
 
         protocols.push(ProtocolSupport {
             version,
             tested,
             supported,
             ciphers,
-            key_exchanges,
+            key_exchanges: listing.map(|l| l.found),
+            key_exchanges_complete,
         });
     }
 
@@ -741,13 +859,22 @@ mod tests {
         let mut offers = Vec::new();
         let found = enumerate_groups(TLS13_GROUPS, false, |offered| {
             offers.push(offered.len());
-            let group = server.iter().find(|g| offered.contains(g))?;
-            Some(kex(KexMethod::Ecdhe, group, None))
+            let group = server
+                .iter()
+                .find(|g| offered.contains(g))
+                .ok_or(Failure::Refused)?;
+            Ok(kex(KexMethod::Ecdhe, group, None))
         });
-        // One handshake per accepted group, plus the one that fails.
+        // One handshake per accepted group, plus the one the server refuses,
+        // which makes the list complete.
         assert_eq!(offers, [19, 18, 17]);
+        assert!(found.complete);
         // Listed in candidate order, not in the server's.
-        let groups: Vec<_> = found.iter().map(|k| k.group.as_deref().unwrap()).collect();
+        let groups: Vec<_> = found
+            .found
+            .iter()
+            .map(|k| k.group.as_deref().unwrap())
+            .collect();
         assert_eq!(groups, ["x25519", "secp256r1"]);
     }
 
@@ -758,21 +885,33 @@ mod tests {
         let mut calls = 0;
         let found = enumerate_groups(TLS12_CURVES, false, |_| {
             calls += 1;
-            Some(kex(KexMethod::Ecdhe, "curve-not-offered", None))
+            Ok(kex(KexMethod::Ecdhe, "curve-not-offered", None))
         });
-        assert!(found.is_empty());
+        assert_eq!(
+            found,
+            Enumeration {
+                found: vec![],
+                complete: false
+            }
+        );
         assert_eq!(calls, 1);
 
         let mut calls = 0;
         let found = enumerate_groups(TLS12_CURVES, false, |_| {
             calls += 1;
-            Some(KeyExchange {
+            Ok(KeyExchange {
                 method: KexMethod::Ecdhe,
                 group: None,
                 bits: Some(256),
             })
         });
-        assert!(found.is_empty());
+        assert_eq!(
+            found,
+            Enumeration {
+                found: vec![],
+                complete: false
+            }
+        );
         assert_eq!(calls, 1);
     }
 
@@ -783,23 +922,77 @@ mod tests {
         let accepted = ["x25519", "secp256r1", "secp192r1"];
         let found = enumerate_groups(TLS12_CURVES, true, |offered| {
             if !offered.contains(&"secp256r1") {
-                return None;
+                return Err(Failure::Refused);
             }
-            let group = offered.iter().find(|g| accepted.contains(g))?;
-            Some(kex(KexMethod::Ecdhe, group, None))
+            let group = offered
+                .iter()
+                .find(|g| accepted.contains(g))
+                .ok_or(Failure::Refused)?;
+            Ok(kex(KexMethod::Ecdhe, group, None))
         });
-        let groups: Vec<_> = found.iter().map(|k| k.group.as_deref().unwrap()).collect();
+        let groups: Vec<_> = found
+            .found
+            .iter()
+            .map(|k| k.group.as_deref().unwrap())
+            .collect();
         assert_eq!(groups, ["x25519", "secp256r1", "secp192r1"]);
+        // It ends on the server picking a found group again, which a server
+        // imposing its own order does early: not a proof that none is left.
+        assert!(!found.complete);
 
         // Without keeping them, the list ends once P-256 is found.
         let found = enumerate_groups(TLS12_CURVES, false, |offered| {
             if !offered.contains(&"secp256r1") {
-                return None;
+                return Err(Failure::Refused);
             }
-            let group = offered.iter().find(|g| accepted.contains(g))?;
-            Some(kex(KexMethod::Ecdhe, group, None))
+            let group = offered
+                .iter()
+                .find(|g| accepted.contains(g))
+                .ok_or(Failure::Refused)?;
+            Ok(kex(KexMethod::Ecdhe, group, None))
         });
-        assert_eq!(found.len(), 2);
+        assert_eq!(found.found.len(), 2);
+    }
+
+    #[test]
+    fn test_enumerate_groups_retries_an_inconclusive_probe_once() {
+        // The server takes secp256r1 and x25519; the second handshake times
+        // out once. The retry recovers it, so nothing is lost.
+        let server = ["secp256r1", "x25519"];
+        let mut calls = 0;
+        let found = enumerate_groups(TLS13_GROUPS, false, |offered| {
+            calls += 1;
+            if calls == 2 {
+                return Err(Failure::Inconclusive);
+            }
+            let group = server
+                .iter()
+                .find(|g| offered.contains(g))
+                .ok_or(Failure::Refused)?;
+            Ok(kex(KexMethod::Ecdhe, group, None))
+        });
+        assert_eq!(calls, 4);
+        assert_eq!(found.found.len(), 2);
+        assert!(found.complete);
+    }
+
+    #[test]
+    fn test_enumerate_groups_cut_short_is_incomplete() {
+        // After x25519, every probe gets no answer: X25519MLKEM768 is never
+        // found, and the listing must not pass for the whole truth.
+        let mut calls = 0;
+        let found = enumerate_groups(TLS13_GROUPS, false, |offered| {
+            calls += 1;
+            if offered.contains(&"x25519") {
+                Ok(kex(KexMethod::Ecdhe, "x25519", Some(253)))
+            } else {
+                Err(Failure::Inconclusive)
+            }
+        });
+        // One success, then the inconclusive probe and its one retry.
+        assert_eq!(calls, 3);
+        assert_eq!(found.found.len(), 1);
+        assert!(!found.complete);
     }
 
     /// A scan with TLS 1.2 (ECDHE x25519) and TLS 1.3 holding `tls13`.
@@ -810,6 +1003,7 @@ mod tests {
             supported: true,
             ciphers: vec![],
             key_exchanges,
+            key_exchanges_complete: true,
         };
         TlsScan {
             protocols: vec![
@@ -886,6 +1080,14 @@ mod tests {
         assert_eq!(both(&scan), (None, None));
         let scan = scan_with_tls13(Some(vec![]));
         assert_eq!(both(&scan), (None, None));
+        // A listing cut short (a probe got no answer) proves nothing absent,
+        // but what it did find still counts.
+        let mut scan = scan_with_tls13(Some(vec![x25519()]));
+        scan.protocols[1].key_exchanges_complete = false;
+        assert_eq!(both(&scan), (None, None));
+        let mut scan = scan_with_tls13(Some(vec![pq("SecP256r1MLKEM768")]));
+        scan.protocols[1].key_exchanges_complete = false;
+        assert_eq!(both(&scan), (Some(true), None));
         let mut scan = scan_with_tls13(None);
         scan.protocols[1].tested = false;
         scan.protocols[1].supported = false;
@@ -940,14 +1142,27 @@ mod tests {
         port
     }
 
+    /// The scan's entry for `version`.
+    #[cfg(ossl350)]
+    fn scanned_protocol(port: u16, version: ProtoVersion) -> ProtocolSupport {
+        let scan = scan_tls_with_timeout("127.0.0.1", Some(port), Duration::from_secs(5)).unwrap();
+        scan.protocols
+            .into_iter()
+            .find(|p| p.version == version)
+            .unwrap()
+    }
+
+    /// The labels of the key exchanges scanned at `version`, from a listing
+    /// that must be complete: the loopback server refuses with an alert, so
+    /// an incomplete one means a refusal was misread as no answer.
     #[cfg(ossl350)]
     fn scanned(port: u16, version: ProtoVersion) -> Option<Vec<String>> {
-        let scan = scan_tls_with_timeout("127.0.0.1", Some(port), Duration::from_secs(5)).unwrap();
-        let proto = scan
-            .protocols
-            .iter()
-            .find(|p| p.version == version)
-            .unwrap();
+        let proto = scanned_protocol(port, version);
+        assert_eq!(
+            proto.key_exchanges_complete,
+            proto.key_exchanges.is_some(),
+            "{version}"
+        );
         proto
             .key_exchanges
             .as_ref()
@@ -1059,8 +1274,15 @@ mod tests {
                 let _ = acceptor.accept(stream);
             }
         });
+        let tls12 = scanned_protocol(port, ProtoVersion::Tls1_2);
+        let labels: Vec<_> = tls12
+            .key_exchanges
+            .unwrap()
+            .iter()
+            .map(KeyExchange::label)
+            .collect();
         assert_eq!(
-            scanned(port, ProtoVersion::Tls1_2).unwrap(),
+            labels,
             [
                 "ECDHE x25519",
                 "ECDHE secp256r1",
@@ -1068,6 +1290,9 @@ mod tests {
                 "ECDHE secp192r1"
             ]
         );
+        // Keeping P-256 on offer, the listing ends on the server choosing a
+        // found curve again, not on a refusal (see `enumerate_groups`).
+        assert!(!tls12.key_exchanges_complete);
     }
 
     #[test]

@@ -538,6 +538,10 @@ struct ScanProtocol {
     /// The key exchanges the server accepted at this version; `null` when
     /// they were not enumerated (only TLS 1.2 and 1.3 are, when supported).
     key_exchanges: Option<Vec<KeyExchange>>,
+    /// Whether `key_exchanges` is the whole list (the server refused the
+    /// rest); `false` when a probe got no answer, so one may be missing;
+    /// `null` with `key_exchanges`.
+    key_exchanges_complete: Option<bool>,
 }
 
 impl From<&tlschecker::probe::TlsScan> for Scan {
@@ -555,6 +559,10 @@ impl From<&tlschecker::probe::TlsScan> for Scan {
                         .key_exchanges
                         .as_ref()
                         .map(|k| k.iter().map(KeyExchange::from).collect()),
+                    key_exchanges_complete: p
+                        .key_exchanges
+                        .as_ref()
+                        .map(|_| p.key_exchanges_complete),
                 })
                 .collect(),
         }
