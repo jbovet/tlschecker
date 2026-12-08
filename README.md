@@ -563,6 +563,19 @@ tlschecker_verdict{job="tlschecker"} == 2
 
 `tlschecker_post_quantum_key_exchange` is `1` when the negotiated key exchange is post-quantum (ML-KEM) and `0` when it is classical; it is absent when the key exchange could not be determined.
 
+With `--scan`, two more gauges say what the server *accepts*, not just what it negotiated:
+
+- `tlschecker_post_quantum_supported` — `1` if the server accepts any post-quantum key exchange, `0` if it does not (no TLS 1.3, or TLS 1.3 groups enumerated with none post-quantum).
+- `tlschecker_post_quantum_browser_group_supported` — the same, but only for `X25519MLKEM768`, the post-quantum group browsers offer.
+
+Both are absent when the scan could not enumerate TLS 1.3 groups (an OpenSSL older than 3.2, or the enumeration failed): not enumerated is never reported as `0`. A server that accepts the browser group but negotiates a classical one prefers the classical group:
+
+```promql
+tlschecker_post_quantum_browser_group_supported == 1 and on(instance) tlschecker_post_quantum_key_exchange == 0
+```
+
+`--scan` also exports `tlschecker_key_exchange_accepted` (`1`) for each key exchange the server accepts, labelled `protocol` (`TLSv1.2`/`TLSv1.3`), `key_exchange` (e.g. `ECDHE x25519`) and `post_quantum` (`true`/`false`). It is bounded by the groups the scan offers — a few series per host in practice, about 50 at most. `--require-pq` needs no metric of its own: it raises a classical key exchange to a warning in `tlschecker_verdict`.
+
 Descriptive, changeable metadata therefore lives on a dedicated info metric, `tlschecker_certificate_info` (constant value `1`), with labels `cipher`, `cipher_protocol_version`, `issuer`, `grade` (`N/A` when grading did not run) and `key_exchange` (e.g. `X25519MLKEM768 (post-quantum)`, `N/A` when unknown). Join it to the numeric metrics on `instance` in your queries, e.g.:
 
 ```promql

@@ -219,6 +219,91 @@ pub struct TlsScan {
     pub protocols: Vec<ProtocolSupport>,
 }
 
+impl TlsScan {
+    /// The key exchanges the scan found the server accepting, across
+    /// versions (TLS 1.2 first, then TLS 1.3; duplicates kept).
+    pub fn accepted_key_exchanges(&self) -> impl Iterator<Item = &KeyExchange> {
+        self.accepted_key_exchanges_by_version().map(|(_, k)| k)
+    }
+
+    /// [`TlsScan::accepted_key_exchanges`], each with the protocol version
+    /// it was accepted at.
+    pub fn accepted_key_exchanges_by_version(
+        &self,
+    ) -> impl Iterator<Item = (ProtoVersion, &KeyExchange)> {
+        self.protocols
+            .iter()
+            .filter(|p| p.supported)
+            .filter_map(|p| Some((p.version, p.key_exchanges.as_deref()?)))
+            .flat_map(|(version, kexes)| kexes.iter().map(move |k| (version, k)))
+    }
+
+    /// Whether the server accepts any post-quantum key exchange: `Some(true)`
+    /// if the scan found one, `Some(false)` if TLS 1.3 is unsupported (every
+    /// post-quantum group is TLS 1.3 only) or its key exchanges were
+    /// enumerated with none post-quantum, and `None` when that could not be
+    /// established (TLS 1.3 not probed, or its groups not enumerated or
+    /// none identified).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use tlschecker::kex::{KeyExchange, KexMethod};
+    /// use tlschecker::probe::{ProtoVersion, ProtocolSupport, TlsScan};
+    ///
+    /// let scan = TlsScan {
+    ///     protocols: vec![ProtocolSupport {
+    ///         version: ProtoVersion::Tls1_3,
+    ///         tested: true,
+    ///         supported: true,
+    ///         ciphers: vec![],
+    ///         key_exchanges: Some(vec![KeyExchange {
+    ///             method: KexMethod::MlKem,
+    ///             group: Some("SecP256r1MLKEM768".to_string()),
+    ///             bits: None,
+    ///         }]),
+    ///     }],
+    /// };
+    /// assert_eq!(scan.post_quantum_supported(), Some(true));
+    /// assert_eq!(scan.browser_pq_group_supported(), Some(false));
+    /// ```
+    pub fn post_quantum_supported(&self) -> Option<bool> {
+        self.pq_support(|_| true)
+    }
+
+    /// Like [`TlsScan::post_quantum_supported`], but only for
+    /// [`kex::BROWSER_PQ_GROUP`], the post-quantum group browsers offer.
+    pub fn browser_pq_group_supported(&self) -> Option<bool> {
+        self.pq_support(|k| k.group.as_deref() == Some(kex::BROWSER_PQ_GROUP))
+    }
+
+    /// The tri-state behind the two `*_supported` methods, for the
+    /// post-quantum key exchanges `matches` selects. Absence is never claimed
+    /// from groups that were not enumerated.
+    fn pq_support(&self, matches: impl Fn(&KeyExchange) -> bool) -> Option<bool> {
+        if self
+            .accepted_key_exchanges()
+            .any(|k| k.is_post_quantum() && matches(k))
+        {
+            return Some(true);
+        }
+        let tls13 = self
+            .protocols
+            .iter()
+            .find(|p| p.version == ProtoVersion::Tls1_3 && p.tested)?;
+        if !tls13.supported {
+            return Some(false);
+        }
+        // A TLS 1.3 handshake always agrees on a group, so an empty list means
+        // the enumeration itself failed (a timeout, say), not "no groups".
+        tls13
+            .key_exchanges
+            .as_ref()
+            .filter(|groups| !groups.is_empty())
+            .map(|_| false)
+    }
+}
+
 /// Support information for a single TLS protocol version.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct ProtocolSupport {

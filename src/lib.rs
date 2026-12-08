@@ -1088,18 +1088,10 @@ fn scan_accepts_weak_cipher(scan: &probe::TlsScan) -> bool {
         .any(|p| p.supported && p.ciphers.iter().any(|c| is_weak_cipher(c)))
 }
 
-/// The key exchanges the scan found the server accepting, across versions.
-fn accepted_key_exchanges(scan: &probe::TlsScan) -> impl Iterator<Item = &kex::KeyExchange> {
-    scan.protocols
-        .iter()
-        .filter(|p| p.supported)
-        .filter_map(|p| p.key_exchanges.as_deref())
-        .flatten()
-}
-
 /// Returns true if the scan shows the server accepting any weak key exchange.
 fn scan_accepts_weak_key_exchange(scan: &probe::TlsScan) -> bool {
-    accepted_key_exchanges(scan).any(|k| k.weakness().is_some())
+    scan.accepted_key_exchanges()
+        .any(|k| k.weakness().is_some())
 }
 
 /// What a scan says about a classical connection's way to post-quantum key
@@ -1108,7 +1100,8 @@ fn scan_accepts_weak_key_exchange(scan: &probe::TlsScan) -> bool {
 /// `None` when the scan found no post-quantum group.
 fn scanned_pq_hint(scan: &probe::TlsScan) -> Option<String> {
     let mut accepted_pq: Vec<&str> = Vec::new();
-    for group in accepted_key_exchanges(scan)
+    for group in scan
+        .accepted_key_exchanges()
         .filter(|k| k.is_post_quantum())
         .filter_map(|k| k.group.as_deref())
     {
@@ -1222,7 +1215,7 @@ pub fn analyze_scan(scan: &probe::TlsScan) -> Vec<SecurityWarning> {
 
     // The same weak group can be accepted at TLS 1.2 and 1.3: report it once.
     let mut weak_kex: Vec<String> = Vec::new();
-    for kex in accepted_key_exchanges(scan) {
+    for kex in scan.accepted_key_exchanges() {
         let Some(reason) = kex.weakness() else {
             continue;
         };

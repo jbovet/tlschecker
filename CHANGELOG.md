@@ -6,6 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Prometheus export of what `--scan` learns about post-quantum key exchange:
+  `tlschecker_post_quantum_supported` and
+  `tlschecker_post_quantum_browser_group_supported` (`X25519MLKEM768`) are `1`
+  or `0`, and absent when TLS 1.3 groups were not enumerated; with the
+  negotiated `tlschecker_post_quantum_key_exchange` they tell "cannot do
+  post-quantum" from "accepts it but prefers a classical group".
+  `tlschecker_key_exchange_accepted{protocol, key_exchange, post_quantum}` is
+  `1` per accepted key exchange.
+- Library: `TlsScan::accepted_key_exchanges`,
+  `TlsScan::accepted_key_exchanges_by_version`, `TlsScan::post_quantum_supported`
+  and `TlsScan::browser_pq_group_supported`.
+
 ## [3.1.0] - 2026-12-07
 
 Weak and pre-post-quantum cryptography: weak keys and weak key exchanges are
