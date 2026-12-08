@@ -582,6 +582,8 @@ Descriptive, changeable metadata therefore lives on a dedicated info metric, `tl
 tlschecker_days_before_expired * on(instance) group_left(grade, issuer) tlschecker_certificate_info
 ```
 
+To try the export locally, [`example/monitoring/`](example/monitoring/) starts a Pushgateway, Prometheus and Grafana with the [example dashboard](example/grafana-dashboard.json) provisioned (`docker compose up -d`, then push to `http://localhost:9091`).
+
 ### Connection Timeout
 
 Each host gets 30 seconds to connect by default. Use `--connect-timeout` to change that budget (1–3600 seconds):

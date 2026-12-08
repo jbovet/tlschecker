@@ -1,10 +1,11 @@
 {
   "annotations": { "list": [] },
+  "description": "Certificates, status and post-quantum key exchange from tlschecker --prometheus (pushed to a Pushgateway).",
   "editable": true,
   "graphTooltip": 1,
   "title": "TLSChecker — Certificate Overview",
   "uid": "tlschecker-overview",
-  "tags": ["tlschecker", "tls", "certificates"],
+  "tags": [ "tlschecker", "tls", "certificates" ],
   "timezone": "utc",
   "schemaVersion": 39,
   "time": { "from": "now-90d", "to": "now" },
@@ -29,7 +30,21 @@
         "allValue": ".*",
         "multi": true,
         "current": { "text": "All", "value": "$__all" },
-        "refresh": 2
+        "refresh": 2,
+        "sort": 1
+      },
+      {
+        "name": "host",
+        "label": "Host",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "query": "label_values(tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\"}, instance)",
+        "includeAll": true,
+        "allValue": ".*",
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" },
+        "refresh": 2,
+        "sort": 1
       }
     ]
   },
@@ -37,120 +52,497 @@
     {
       "id": 1,
       "type": "stat",
-      "title": "Certificates monitored",
-      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 0 },
+      "title": "Hosts",
+      "gridPos": { "h": 4, "w": 3, "x": 0, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "refId": "A", "expr": "count(tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\"}) or vector(0)", "instant": true }
+        {
+          "refId": "A",
+          "expr": "count(tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
       ],
-      "options": { "colorMode": "value", "graphMode": "none", "textMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
-      "fieldConfig": { "defaults": { "color": { "mode": "fixed", "fixedColor": "text" }, "unit": "none" } }
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "none", "color": { "mode": "fixed", "fixedColor": "text" } },
+        "overrides": []
+      },
+      "description": "Hosts tlschecker pushed results for (one tlschecker_certificate_info series each), within the Issuer and Host selection."
     },
     {
       "id": 2,
       "type": "stat",
-      "title": "Below min-validity SLO",
-      "description": "Certificates under the operator-configured --min-validity threshold (tlschecker_below_min_validity == 1). Reflects your own SLO, not a fixed day count. Always 0 if --min-validity is disabled.",
-      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 0 },
+      "title": "Critical",
+      "gridPos": { "h": 4, "w": 3, "x": 3, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "refId": "A", "expr": "count((tlschecker_below_min_validity{job=\"tlschecker\"} == 1) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\"}) or vector(0)", "instant": true }
+        {
+          "refId": "A",
+          "expr": "count((tlschecker_verdict{job=\"tlschecker\"} == 2) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
       ],
-      "options": { "colorMode": "background", "graphMode": "none", "textMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
-      "fieldConfig": { "defaults": { "unit": "none", "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "yellow", "value": 1 } ] } } }
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      },
+      "description": "Hosts whose status is Critical (tlschecker_verdict == 2): the certificate is expired, revoked, not valid for the checked name, or inside the critical expiry window. The same rules as the CLI status and exit code, including the run's --min-validity and --allow."
     },
     {
       "id": 3,
       "type": "stat",
-      "title": "Critical ≤ 15 days",
-      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 0 },
+      "title": "Warning",
+      "gridPos": { "h": 4, "w": 3, "x": 6, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "refId": "A", "expr": "count((tlschecker_days_before_expired{job=\"tlschecker\"} <= 15 and tlschecker_days_before_expired{job=\"tlschecker\"} > 0) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\"}) or vector(0)", "instant": true }
+        {
+          "refId": "A",
+          "expr": "count((tlschecker_verdict{job=\"tlschecker\"} == 1) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
       ],
-      "options": { "colorMode": "background", "graphMode": "none", "textMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
-      "fieldConfig": { "defaults": { "unit": "none", "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 1 } ] } } }
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "green", "value": null }, { "color": "yellow", "value": 1 } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      },
+      "description": "Hosts whose status is Warning (tlschecker_verdict == 1): self-signed or untrusted certificate, chain defects, weak algorithms, keys or key exchanges, or inside the warning expiry window; with --require-pq also a classical key exchange."
     },
     {
       "id": 4,
       "type": "stat",
       "title": "Expired",
-      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 0 },
+      "gridPos": { "h": 4, "w": 3, "x": 9, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "refId": "A", "expr": "count((tlschecker_days_before_expired{job=\"tlschecker\"} <= 0) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\"}) or vector(0)", "instant": true }
+        {
+          "refId": "A",
+          "expr": "count((tlschecker_hours_before_expired{job=\"tlschecker\"} <= 0) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
       ],
-      "options": { "colorMode": "background", "graphMode": "none", "textMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
-      "fieldConfig": { "defaults": { "unit": "none", "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] } } }
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      },
+      "description": "Certificates past their expiry (tlschecker_hours_before_expired <= 0). The gauge rounds toward zero, so a certificate in its last hour already counts as expired."
     },
     {
       "id": 5,
       "type": "stat",
       "title": "Revoked",
-      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 0 },
+      "gridPos": { "h": 4, "w": 3, "x": 12, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "refId": "A", "expr": "count((tlschecker_revocation_status{job=\"tlschecker\"} == 3) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\"}) or vector(0)", "instant": true }
+        {
+          "refId": "A",
+          "expr": "count((tlschecker_revocation_status{job=\"tlschecker\"} == 3) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
       ],
-      "options": { "colorMode": "background", "graphMode": "none", "textMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
-      "fieldConfig": { "defaults": { "unit": "none", "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] } } }
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      },
+      "description": "Certificates reported revoked by OCSP or CRL (tlschecker_revocation_status == 3). Needs --check-revocation; without it every host reports 0, not checked."
     },
     {
       "id": 6,
       "type": "stat",
-      "title": "Stale checks",
-      "description": "Hosts whose last successful push to the Pushgateway is older than 36h (tune to ~2x your CronJob interval). A non-zero value means the checker itself may be broken — the other tiles could be showing stale data. Uses the Pushgateway's push_time_seconds, which only advances on a real push. Intentionally NOT filtered by the Issuer variable: a stale or never-reporting host may have no tlschecker_certificate_info series to match, so scoping it by issuer could hide the very failure this tile exists to catch.",
-      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 0 },
+      "title": "Below SLO",
+      "gridPos": { "h": 4, "w": 3, "x": 15, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "refId": "A", "expr": "count((time() - max by (instance) (push_time_seconds{job=\"tlschecker\"})) > 129600) or vector(0)", "instant": true }
+        {
+          "refId": "A",
+          "expr": "count((tlschecker_below_min_validity{job=\"tlschecker\"} == 1) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
       ],
-      "options": { "colorMode": "background", "graphMode": "none", "textMode": "value", "reduceOptions": { "calcs": ["lastNotNull"] } },
-      "fieldConfig": { "defaults": { "unit": "none", "thresholds": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ] } } }
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "green", "value": null }, { "color": "yellow", "value": 1 } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      },
+      "description": "Certificates with fewer days left than your --min-validity SLO (tlschecker_below_min_validity == 1), not a fixed day count. Always 0 when --min-validity is not set."
     },
     {
       "id": 7,
-      "type": "table",
-      "title": "Certificate inventory",
-      "gridPos": { "h": 9, "w": 24, "x": 0, "y": 4 },
+      "type": "stat",
+      "title": "Next expiry",
+      "gridPos": { "h": 4, "w": 3, "x": 18, "y": 0 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "refId": "A", "instant": true, "format": "table", "expr": "tlschecker_grade_score{job=\"tlschecker\"} * on(instance) group_left(issuer, grade, cipher, cipher_protocol_version) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\"}" },
-        { "refId": "B", "instant": true, "format": "table", "expr": "tlschecker_days_before_expired{job=\"tlschecker\"}" },
-        { "refId": "C", "instant": true, "format": "table", "expr": "tlschecker_revocation_status{job=\"tlschecker\"}" }
+        {
+          "refId": "A",
+          "expr": "min((tlschecker_days_before_expired{job=\"tlschecker\"} and on(instance) tlschecker_hours_before_expired{job=\"tlschecker\"} > 0) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "days",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 15 },
+              { "color": "yellow", "value": 30 },
+              { "color": "green", "value": 60 }
+            ]
+          },
+          "color": { "mode": "thresholds" },
+          "noValue": "-"
+        },
+        "overrides": []
+      },
+      "description": "Fewest days left among the selected certificates that have not expired yet (tlschecker_days_before_expired); expired ones, and those in their last hour, are counted in Expired."
+    },
+    {
+      "id": 8,
+      "type": "stat",
+      "title": "Stale checks",
+      "gridPos": { "h": 4, "w": 3, "x": 21, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count((time() - max by (instance) (push_time_seconds{job=\"tlschecker\"})) > 129600) or vector(0)",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      },
+      "description": "Hosts whose last successful push to the Pushgateway is older than 36h (tune to ~2x your CronJob interval). A non-zero value means the checker itself may be broken — the other tiles could be showing stale data. Uses the Pushgateway's push_time_seconds, which only advances on a real push. Intentionally NOT filtered by the Issuer or Host variables: a stale or never-reporting host may have no tlschecker_certificate_info series to match, so scoping it could hide the very failure this tile exists to catch."
+    },
+    {
+      "id": 9,
+      "type": "table",
+      "title": "Certificate inventory",
+      "description": "One row per host from its last push. Grade and Score need --grade (or --scan); Revocation needs --check-revocation. Key exchanges that include ML-KEM are shown in green.",
+      "gridPos": { "h": 10, "w": 24, "x": 0, "y": 4 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "format": "table",
+          "expr": "max by (instance, issuer, grade, cipher, cipher_protocol_version, key_exchange) (tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})"
+        },
+        {
+          "refId": "B",
+          "instant": true,
+          "format": "table",
+          "expr": "max by (instance) (tlschecker_verdict{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})"
+        },
+        {
+          "refId": "C",
+          "instant": true,
+          "format": "table",
+          "expr": "max by (instance) (tlschecker_days_before_expired{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})"
+        },
+        {
+          "refId": "D",
+          "instant": true,
+          "format": "table",
+          "expr": "max by (instance) (tlschecker_hours_before_expired{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})"
+        },
+        {
+          "refId": "E",
+          "instant": true,
+          "format": "table",
+          "expr": "max by (instance) (tlschecker_grade_score{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})"
+        },
+        {
+          "refId": "F",
+          "instant": true,
+          "format": "table",
+          "expr": "max by (instance) (tlschecker_revocation_status{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})"
+        }
       ],
       "transformations": [
         { "id": "joinByField", "options": { "byField": "instance", "mode": "outer" } },
         {
+          "id": "filterFieldsByName",
+          "options": {
+            "include": {
+              "names": [
+                "instance",
+                "Value #B",
+                "Value #C",
+                "Value #D",
+                "grade",
+                "Value #E",
+                "Value #F",
+                "cipher_protocol_version",
+                "cipher",
+                "key_exchange",
+                "issuer"
+              ]
+            }
+          }
+        },
+        {
           "id": "organize",
           "options": {
-            "excludeByName": { "Time 1": true, "Time 2": true, "Time 3": true, "job 1": true, "job 2": true, "job 3": true, "__name__ 1": true, "__name__ 2": true, "__name__ 3": true },
-            "indexByName": { "instance": 0, "issuer": 1, "grade": 2, "Value #A": 3, "Value #B": 4, "Value #C": 5, "cipher": 6, "cipher_protocol_version": 7 },
-            "renameByName": { "instance": "Host", "issuer": "Issuer", "grade": "Grade", "Value #A": "Grade score", "Value #B": "Days left", "Value #C": "Revocation", "cipher": "Cipher", "cipher_protocol_version": "Protocol" }
+            "excludeByName": {},
+            "indexByName": {
+              "instance": 0,
+              "Value #B": 1,
+              "Value #C": 2,
+              "Value #D": 3,
+              "grade": 4,
+              "Value #E": 5,
+              "Value #F": 6,
+              "cipher_protocol_version": 7,
+              "cipher": 8,
+              "key_exchange": 9,
+              "issuer": 10
+            },
+            "renameByName": {
+              "instance": "Host",
+              "Value #B": "Status",
+              "Value #C": "Days left",
+              "Value #D": "Hours left",
+              "grade": "Grade",
+              "Value #E": "Score",
+              "Value #F": "Revocation",
+              "cipher_protocol_version": "Protocol",
+              "cipher": "Cipher",
+              "key_exchange": "Key exchange",
+              "issuer": "Issuer"
+            }
           }
         }
       ],
+      "options": { "showHeader": true, "cellHeight": "sm", "sortBy": [ { "displayName": "Status", "desc": true } ] },
       "fieldConfig": {
-        "defaults": { "custom": { "align": "left" } },
+        "defaults": { "custom": { "align": "left", "filterable": true } },
         "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Status" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": { "text": "Healthy", "color": "green", "index": 0 },
+                      "1": { "text": "Warning", "color": "yellow", "index": 1 },
+                      "2": { "text": "Critical", "color": "red", "index": 2 }
+                    }
+                  }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "basic" } },
+              { "id": "custom.width", "value": 90 }
+            ]
+          },
           {
             "matcher": { "id": "byName", "options": "Days left" },
             "properties": [
               { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } },
-              { "id": "thresholds", "value": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "orange", "value": 15 }, { "color": "yellow", "value": 30 }, { "color": "green", "value": 60 } ] } }
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    { "color": "red", "value": null },
+                    { "color": "orange", "value": 15 },
+                    { "color": "yellow", "value": 30 },
+                    { "color": "green", "value": 60 }
+                  ]
+                }
+              },
+              { "id": "decimals", "value": 0 },
+              { "id": "custom.width", "value": 90 }
             ]
           },
           {
-            "matcher": { "id": "byName", "options": "Grade score" },
+            "matcher": { "id": "byName", "options": "Hours left" },
+            "properties": [ { "id": "decimals", "value": 0 }, { "id": "custom.width", "value": 90 } ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Grade" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "A+": { "text": "A+", "color": "green", "index": 0 },
+                      "A": { "text": "A", "color": "green", "index": 1 },
+                      "B": { "text": "B", "color": "light-green", "index": 2 },
+                      "C": { "text": "C", "color": "yellow", "index": 3 },
+                      "D": { "text": "D", "color": "orange", "index": 4 },
+                      "F": { "text": "F", "color": "red", "index": 5 },
+                      "N/A": { "text": "not graded", "color": "text", "index": 6 }
+                    }
+                  }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+              { "id": "custom.width", "value": 90 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Score" },
             "properties": [
               { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } },
-              { "id": "thresholds", "value": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "orange", "value": 50 }, { "color": "yellow", "value": 70 }, { "color": "green", "value": 80 } ] } }
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    { "color": "red", "value": null },
+                    { "color": "orange", "value": 40 },
+                    { "color": "yellow", "value": 55 },
+                    { "color": "light-green", "value": 70 },
+                    { "color": "green", "value": 85 }
+                  ]
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "special",
+                    "options": { "match": "null", "result": { "text": "-", "color": "transparent" } }
+                  }
+                ]
+              },
+              { "id": "custom.width", "value": 70 }
             ]
           },
           {
             "matcher": { "id": "byName", "options": "Revocation" },
             "properties": [
-              { "id": "mappings", "value": [ { "type": "value", "options": { "0": { "text": "Not checked", "color": "text" }, "1": { "text": "Good", "color": "green" }, "2": { "text": "Unknown", "color": "yellow" }, "3": { "text": "Revoked", "color": "red" } } } ] },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "0": { "text": "Not checked", "color": "text", "index": 0 },
+                      "1": { "text": "Good", "color": "green", "index": 1 },
+                      "2": { "text": "Unknown", "color": "yellow", "index": 2 },
+                      "3": { "text": "Revoked", "color": "red", "index": 3 }
+                    }
+                  }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+              { "id": "custom.width", "value": 100 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Protocol" },
+            "properties": [ { "id": "custom.width", "value": 90 } ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Key exchange" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "regex",
+                    "options": { "pattern": ".*\\(post-quantum\\)$", "result": { "color": "green", "index": 0 } }
+                  }
+                ]
+              },
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "text" } },
               { "id": "custom.cellOptions", "value": { "type": "color-text" } }
             ]
           }
@@ -158,68 +550,677 @@
       }
     },
     {
-      "id": 8,
+      "id": 10,
       "type": "timeseries",
       "title": "Days until expiration",
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 13 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "refId": "A", "expr": "tlschecker_days_before_expired{job=\"tlschecker\"} * on(instance) group_left() tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\"}", "legendFormat": "{{instance}}" }
+        {
+          "refId": "A",
+          "expr": "max by (instance) (tlschecker_days_before_expired{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})",
+          "legendFormat": "{{instance}}"
+        }
       ],
       "fieldConfig": {
         "defaults": {
           "unit": "days",
           "decimals": 0,
-          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 5, "showPoints": "auto", "thresholdsStyle": { "mode": "dashed" } },
-          "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "orange", "value": 15 }, { "color": "green", "value": 30 } ] }
-        }
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 5,
+            "showPoints": "auto",
+            "thresholdsStyle": { "mode": "dashed" }
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 15 },
+              { "color": "green", "value": 30 }
+            ]
+          }
+        },
+        "overrides": []
       },
-      "options": { "legend": { "displayMode": "table", "placement": "right", "calcs": ["lastNotNull", "min"] }, "tooltip": { "mode": "multi", "sort": "asc" } }
-    },
-    {
-      "id": 9,
-      "type": "bargauge",
-      "title": "TLS grade score by host",
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 13 },
-      "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "targets": [
-        { "refId": "A", "instant": true, "expr": "tlschecker_grade_score{job=\"tlschecker\"} * on(instance) group_left() tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\"}", "legendFormat": "{{instance}}" }
-      ],
-      "options": { "orientation": "horizontal", "displayMode": "gradient", "showUnfilled": true, "reduceOptions": { "calcs": ["lastNotNull"] } },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "none", "min": 0, "max": 100,
-          "thresholds": { "mode": "absolute", "steps": [ { "color": "red", "value": null }, { "color": "orange", "value": 50 }, { "color": "yellow", "value": 70 }, { "color": "green", "value": 80 } ] }
-        }
-      }
-    },
-    {
-      "id": 10,
-      "type": "state-timeline",
-      "title": "Revocation status over time",
-      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 21 },
-      "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "targets": [
-        { "refId": "A", "expr": "tlschecker_revocation_status{job=\"tlschecker\"} * on(instance) group_left() tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\"}", "legendFormat": "{{instance}}" }
-      ],
-      "options": { "showValue": "auto", "mergeValues": true, "legend": { "displayMode": "list", "placement": "bottom" } },
-      "fieldConfig": {
-        "defaults": {
-          "custom": { "fillOpacity": 80, "lineWidth": 0 },
-          "mappings": [ { "type": "value", "options": { "0": { "text": "Not checked", "color": "super-light-blue" }, "1": { "text": "Good", "color": "green" }, "2": { "text": "Unknown", "color": "yellow" }, "3": { "text": "Revoked", "color": "red" } } } ],
-          "thresholds": { "mode": "absolute", "steps": [ { "color": "text", "value": null } ] }
-        }
+      "options": {
+        "legend": { "displayMode": "table", "placement": "right", "calcs": [ "lastNotNull", "min" ] },
+        "tooltip": { "mode": "multi", "sort": "asc" }
       }
     },
     {
       "id": 11,
-      "type": "table",
-      "title": "Freshness — time since last successful check",
-      "description": "Per-host age of the last push to the Pushgateway (time() - push_time_seconds). Red past 36h means the checker has likely stopped running and every other panel may be showing stale data.",
-      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 28 },
+      "type": "bargauge",
+      "title": "TLS grade score by host",
+      "description": "tlschecker_grade_score, only for hosts checked with --grade (or --scan). Colours follow the letter bands: F < 40 ≤ D < 55 ≤ C < 70 ≤ B < 85 ≤ A.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
-        { "refId": "A", "instant": true, "format": "table", "expr": "time() - max by (instance) (push_time_seconds{job=\"tlschecker\"})" }
+        {
+          "refId": "A",
+          "instant": true,
+          "expr": "max by (instance) (tlschecker_grade_score{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "gradient",
+        "showUnfilled": true,
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "orange", "value": 40 },
+              { "color": "yellow", "value": 55 },
+              { "color": "light-green", "value": 70 },
+              { "color": "green", "value": 85 }
+            ]
+          },
+          "noValue": "No grades: run tlschecker with --grade"
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 12,
+      "type": "state-timeline",
+      "title": "Status over time",
+      "description": "tlschecker_verdict per host: the status the CLI and exit code would report.",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 22 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (instance) (tlschecker_verdict{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "options": {
+        "showValue": "auto",
+        "mergeValues": true,
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 80, "lineWidth": 0 },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "Healthy", "color": "green", "index": 0 },
+                "1": { "text": "Warning", "color": "yellow", "index": 1 },
+                "2": { "text": "Critical", "color": "red", "index": 2 }
+              }
+            }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "text", "value": null } ] },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 13,
+      "type": "state-timeline",
+      "title": "Revocation status over time",
+      "description": "tlschecker_revocation_status per host; 0 (not checked) unless --check-revocation.",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 22 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "max by (instance) (tlschecker_revocation_status{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})",
+          "legendFormat": "{{instance}}"
+        }
+      ],
+      "options": {
+        "showValue": "auto",
+        "mergeValues": true,
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 80, "lineWidth": 0 },
+          "mappings": [
+            {
+              "type": "value",
+              "options": {
+                "0": { "text": "Not checked", "color": "super-light-blue", "index": 0 },
+                "1": { "text": "Good", "color": "green", "index": 1 },
+                "2": { "text": "Unknown", "color": "yellow", "index": 2 },
+                "3": { "text": "Revoked", "color": "red", "index": 3 }
+              }
+            }
+          ],
+          "thresholds": { "mode": "absolute", "steps": [ { "color": "text", "value": null } ] },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 14,
+      "type": "row",
+      "title": "Post-quantum key exchange",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 30 },
+      "panels": []
+    },
+    {
+      "id": 15,
+      "type": "stat",
+      "title": "PQ negotiated",
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count((tlschecker_post_quantum_key_exchange{job=\"tlschecker\"} == 1) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "none", "color": { "mode": "fixed", "fixedColor": "green" } },
+        "overrides": []
+      },
+      "description": "Hosts whose connection negotiated a post-quantum (PQ) key exchange, one that includes ML-KEM (tlschecker_post_quantum_key_exchange == 1). Hosts whose key exchange could not be identified are in neither this tile nor the next."
+    },
+    {
+      "id": 16,
+      "type": "stat",
+      "title": "Classical negotiated",
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count((tlschecker_post_quantum_key_exchange{job=\"tlschecker\"} == 0) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "none", "color": { "mode": "fixed", "fixedColor": "text" } },
+        "overrides": []
+      },
+      "description": "Hosts whose connection negotiated a classical key exchange (tlschecker_post_quantum_key_exchange == 0). tlschecker offers X25519MLKEM768 first, as browsers do, so this is what browsers get."
+    },
+    {
+      "id": 17,
+      "type": "stat",
+      "title": "Prefers classical",
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count((tlschecker_post_quantum_browser_group_supported{job=\"tlschecker\"} == 1 and on(instance) tlschecker_post_quantum_key_exchange{job=\"tlschecker\"} == 0) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 1 } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      },
+      "description": "Hosts that accept X25519MLKEM768, the post-quantum group browsers offer, but negotiated a classical group: the server's group preference is the fix. Needs --scan."
+    },
+    {
+      "id": 18,
+      "type": "stat",
+      "title": "Non-browser PQ only",
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count((tlschecker_post_quantum_supported{job=\"tlschecker\"} == 1 and on(instance) tlschecker_post_quantum_browser_group_supported{job=\"tlschecker\"} == 0) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 1 } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      },
+      "description": "Hosts that accept a post-quantum key exchange, but not X25519MLKEM768 (e.g. only SecP256r1MLKEM768 or MLKEM1024), so browsers get a classical key exchange, or cannot connect if the server accepts nothing they offer. Needs --scan."
+    },
+    {
+      "id": 19,
+      "type": "stat",
+      "title": "No PQ support",
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count((tlschecker_post_quantum_supported{job=\"tlschecker\"} == 0) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 1 } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      },
+      "description": "Hosts the scan found accepting no post-quantum key exchange (tlschecker_post_quantum_supported == 0): no TLS 1.3, or TLS 1.3 groups enumerated with none post-quantum. Needs --scan."
+    },
+    {
+      "id": 20,
+      "type": "stat",
+      "title": "PQ support unknown",
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 31 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count(tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"} unless on(instance) tlschecker_post_quantum_supported{job=\"tlschecker\"}) or vector(0)",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": { "unit": "none", "color": { "mode": "fixed", "fixedColor": "text" } },
+        "overrides": []
+      },
+      "description": "Hosts with no tlschecker_post_quantum_supported series: checked without --scan, or the scan could not establish it (TLS 1.3 groups not enumerated, or a tlschecker built without ML-KEM). Unknown is never counted as unsupported."
+    },
+    {
+      "id": 21,
+      "type": "table",
+      "title": "Post-quantum readiness by host",
+      "description": "Key exchange and Post-quantum: what the connection negotiated, offering groups as browsers do (always reported). Accepts PQ and Accepts X25519MLKEM768: what the server would agree to, from --scan. \"unknown\" means the gauge is absent: not scanned, or the scan could not establish it. Accepts X25519MLKEM768 = yes with Post-quantum = no means the server prefers a classical group.",
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 35 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "format": "table",
+          "expr": "max by (instance, key_exchange) (tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})"
+        },
+        {
+          "refId": "B",
+          "instant": true,
+          "format": "table",
+          "expr": "max by (instance) (tlschecker_post_quantum_key_exchange{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})"
+        },
+        {
+          "refId": "C",
+          "instant": true,
+          "format": "table",
+          "expr": "max by (instance) (tlschecker_post_quantum_supported{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})"
+        },
+        {
+          "refId": "D",
+          "instant": true,
+          "format": "table",
+          "expr": "max by (instance) (tlschecker_post_quantum_browser_group_supported{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})"
+        }
+      ],
+      "transformations": [
+        { "id": "joinByField", "options": { "byField": "instance", "mode": "outer" } },
+        {
+          "id": "filterFieldsByName",
+          "options": { "include": { "names": [ "instance", "key_exchange", "Value #B", "Value #C", "Value #D" ] } }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "indexByName": { "instance": 0, "key_exchange": 1, "Value #B": 2, "Value #C": 3, "Value #D": 4 },
+            "renameByName": {
+              "instance": "Host",
+              "key_exchange": "Key exchange",
+              "Value #B": "Post-quantum",
+              "Value #C": "Accepts PQ",
+              "Value #D": "Accepts X25519MLKEM768"
+            }
+          }
+        }
+      ],
+      "options": { "showHeader": true, "cellHeight": "sm", "sortBy": [ { "displayName": "Host", "desc": false } ] },
+      "fieldConfig": {
+        "defaults": { "custom": { "align": "left", "filterable": true } },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Key exchange" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "regex",
+                    "options": { "pattern": ".*\\(post-quantum\\)$", "result": { "color": "green", "index": 0 } }
+                  }
+                ]
+              },
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "text" } },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Post-quantum" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "1": { "text": "yes", "color": "green", "index": 0 },
+                      "0": { "text": "no", "color": "text", "index": 1 }
+                    }
+                  },
+                  {
+                    "type": "special",
+                    "options": { "match": "null", "result": { "text": "unknown", "color": "text" } }
+                  }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+              { "id": "custom.width", "value": 115 },
+              { "id": "custom.filterable", "value": false }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Accepts PQ" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "1": { "text": "yes", "color": "green", "index": 0 },
+                      "0": { "text": "no", "color": "orange", "index": 1 }
+                    }
+                  },
+                  {
+                    "type": "special",
+                    "options": { "match": "null", "result": { "text": "unknown", "color": "text" } }
+                  }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+              { "id": "custom.width", "value": 115 },
+              { "id": "custom.filterable", "value": false }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Accepts X25519MLKEM768" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "1": { "text": "yes", "color": "green", "index": 0 },
+                      "0": { "text": "no", "color": "orange", "index": 1 }
+                    }
+                  },
+                  {
+                    "type": "special",
+                    "options": { "match": "null", "result": { "text": "unknown", "color": "text" } }
+                  }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+              { "id": "custom.width", "value": 205 },
+              { "id": "custom.filterable", "value": false }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 22,
+      "type": "table",
+      "title": "Accepted key exchanges (--scan)",
+      "description": "tlschecker_key_exchange_accepted: every key exchange the scan found each server accepting, per protocol version. Hosts checked without --scan have no rows.",
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 35 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "format": "table",
+          "expr": "max by (instance, protocol_version, key_exchange, post_quantum) (tlschecker_key_exchange_accepted{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})"
+        }
+      ],
+      "transformations": [
+        {
+          "id": "filterFieldsByName",
+          "options": { "include": { "names": [ "instance", "protocol_version", "key_exchange", "post_quantum" ] } }
+        },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "indexByName": { "instance": 0, "protocol_version": 1, "key_exchange": 2, "post_quantum": 3 },
+            "renameByName": {
+              "instance": "Host",
+              "protocol_version": "Protocol",
+              "key_exchange": "Key exchange",
+              "post_quantum": "Post-quantum"
+            }
+          }
+        }
+      ],
+      "options": { "showHeader": true, "cellHeight": "sm", "sortBy": [ { "displayName": "Host", "desc": false } ] },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "align": "left", "filterable": true },
+          "noValue": "No scan data: run tlschecker with --scan"
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Post-quantum" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "true": { "text": "yes", "color": "green", "index": 0 },
+                      "false": { "text": "no", "color": "text", "index": 1 }
+                    }
+                  }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+              { "id": "custom.width", "value": 110 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Protocol" },
+            "properties": [ { "id": "custom.width", "value": 90 } ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Key exchange" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "regex",
+                    "options": { "pattern": ".*\\(post-quantum\\)$", "result": { "color": "green", "index": 0 } }
+                  }
+                ]
+              },
+              { "id": "color", "value": { "mode": "fixed", "fixedColor": "text" } },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 23,
+      "type": "bargauge",
+      "title": "Hosts accepting each key exchange (--scan)",
+      "description": "How many of the selected hosts accept each key exchange, per protocol version (count of tlschecker_key_exchange_accepted).",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 44 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "expr": "count by (protocol_version, key_exchange) (tlschecker_key_exchange_accepted{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})",
+          "legendFormat": "{{protocol_version}} {{key_exchange}}"
+        }
+      ],
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "valueMode": "text",
+        "namePlacement": "left",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "color": { "mode": "fixed", "fixedColor": "blue" },
+          "noValue": "No scan data: run tlschecker with --scan"
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byRegexp", "options": ".*\\(post-quantum\\)$" },
+            "properties": [ { "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } } ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 24,
+      "type": "timeseries",
+      "title": "Negotiated key exchange over time",
+      "description": "How many of the selected hosts negotiated a post-quantum or a classical key exchange (tlschecker_post_quantum_key_exchange).",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 44 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "count((tlschecker_post_quantum_key_exchange{job=\"tlschecker\"} == 1) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "legendFormat": "post-quantum"
+        },
+        {
+          "refId": "B",
+          "expr": "count((tlschecker_post_quantum_key_exchange{job=\"tlschecker\"} == 0) and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "legendFormat": "classical"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "decimals": 0,
+          "min": 0,
+          "custom": { "drawStyle": "line", "lineWidth": 2, "fillOpacity": 10 }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "post-quantum" },
+            "properties": [ { "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } } ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "classical" },
+            "properties": [ { "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } } ]
+          }
+        ]
+      },
+      "options": {
+        "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true },
+        "tooltip": { "mode": "multi", "sort": "none" }
+      }
+    },
+    {
+      "id": 25,
+      "type": "row",
+      "title": "Checker health",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 52 },
+      "panels": []
+    },
+    {
+      "id": 26,
+      "type": "table",
+      "title": "Freshness — time since last successful check",
+      "description": "Per-host age of the last push to the Pushgateway (time() - push_time_seconds). Red past 36h means the checker has likely stopped running and every other panel may be showing stale data. Not filtered by the Issuer or Host variables, like the Stale checks tile.",
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 53 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "format": "table",
+          "expr": "time() - max by (instance) (push_time_seconds{job=\"tlschecker\"})"
+        }
       ],
       "transformations": [
         {
@@ -231,6 +1232,11 @@
           }
         }
       ],
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "sortBy": [ { "displayName": "Last check age", "desc": true } ]
+      },
       "fieldConfig": {
         "defaults": { "custom": { "align": "left" } },
         "overrides": [
@@ -239,7 +1245,17 @@
             "properties": [
               { "id": "unit", "value": "s" },
               { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } },
-              { "id": "thresholds", "value": { "mode": "absolute", "steps": [ { "color": "green", "value": null }, { "color": "orange", "value": 90000 }, { "color": "red", "value": 129600 } ] } }
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    { "color": "green", "value": null },
+                    { "color": "orange", "value": 90000 },
+                    { "color": "red", "value": 129600 }
+                  ]
+                }
+              }
             ]
           }
         ]

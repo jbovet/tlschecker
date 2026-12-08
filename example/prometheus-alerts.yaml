@@ -32,7 +32,7 @@ spec:
             severity: critical
           annotations:
             summary: "TLS certificate for {{ $labels.instance }} has EXPIRED"
-            description: "{{ $labels.instance }} (issuer {{ $labels.issuer }}) presented an expired certificate ({{ $value }} days past expiry)."
+            description: "{{ $labels.instance }} presented a certificate that expired {{ printf `%.0f` $value | reReplaceAll `^-` `` }} days ago."
 
         - alert: TLSCertExpiringSoon
           expr: tlschecker_days_before_expired{job="tlschecker"} > 0 and tlschecker_days_before_expired{job="tlschecker"} <= 15
@@ -59,7 +59,7 @@ spec:
             severity: critical
           annotations:
             summary: "TLS certificate for {{ $labels.instance }} is REVOKED"
-            description: "{{ $labels.instance }} (issuer {{ $labels.issuer }}) reported revoked via OCSP/CRL."
+            description: "{{ $labels.instance }} reported revoked via OCSP/CRL."
 
         # Same rules as the CLI status and exit code (expired, revoked, not valid
         # for the checked name, or inside the critical expiry window), including

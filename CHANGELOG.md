@@ -21,6 +21,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `TlsScan::accepted_key_exchanges_by_version`, `TlsScan::post_quantum_supported`,
   `TlsScan::browser_pq_group_supported`, `TLS::accepts_post_quantum` and
   `TLS::accepts_browser_pq_group`.
+- `example/monitoring/`: a Docker Compose environment (Pushgateway, Prometheus,
+  Grafana) for trying `--prometheus` locally, with the datasource and the
+  example Grafana dashboard provisioned.
+
+### Changed
+
+- The example Grafana dashboard covers every exported metric. Critical and
+  Warning tiles read `tlschecker_verdict`, replacing the fixed "Critical ≤ 15
+  days" tile, which counted short-lived certificates the status calls healthy.
+  A post-quantum section shows the negotiated and the accepted key exchanges,
+  hosts that accept `X25519MLKEM768` but prefer a classical group, and the
+  `--scan` gauges as "unknown" when absent. The inventory table is built from
+  `tlschecker_certificate_info`, so hosts checked without `--grade` keep their
+  issuer, cipher and key exchange. Adds a Host variable; Expired counts by
+  hour, not by day; grade-score colours follow the letter bands.
 
 ### Fixed
 
@@ -29,6 +44,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   offer (`SecP384r1MLKEM1024`, a pure ML-KEM group, a brainpool curve). The
   TLS 1.3 probe now retries with every candidate group, as the connection
   itself already did.
+- Example alert rules: the `TLSCertExpired` and `TLSCertRevoked` descriptions
+  used an `issuer` label that only `tlschecker_certificate_info` carries, so
+  they rendered "(issuer )", and `TLSCertExpired` printed a negative day count
+  ("-5 days past expiry").
 
 ## [3.1.0] - 2026-12-07
 
