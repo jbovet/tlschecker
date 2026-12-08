@@ -17,19 +17,21 @@
 //!   post-quantum (ML-KEM), 0 if classical; absent when it could not be
 //!   determined (gauge)
 //! - `tlschecker_post_quantum_supported` - with `--scan` only: 1 if the server
-//!   accepts any post-quantum key exchange, 0 if not (no TLS 1.3, or TLS 1.3
-//!   groups enumerated with none post-quantum); absent when the scan could not
-//!   enumerate them (gauge)
+//!   accepts any post-quantum key exchange (found by the scan, or negotiated),
+//!   0 if not (no TLS 1.3, or TLS 1.3 groups enumerated with none
+//!   post-quantum); absent when that could not be established: TLS 1.3 groups
+//!   not enumerated or none identified, or an OpenSSL without ML-KEM (gauge)
 //! - `tlschecker_post_quantum_browser_group_supported` - with `--scan` only: the
 //!   same for `X25519MLKEM768`, the post-quantum group browsers offer. `1` here
 //!   with `tlschecker_post_quantum_key_exchange` `0` means the server prefers a
 //!   classical group (gauge)
 //! - `tlschecker_key_exchange_accepted` - with `--scan` only: `1` per key exchange
-//!   the server accepts, labelled `protocol`, `key_exchange` and `post_quantum`;
+//!   the server accepts, labelled `protocol_version`, `key_exchange` and `post_quantum`;
 //!   bounded by the scan's candidate groups (at most about 50 series per host,
 //!   typically under 10) (gauge)
 //! - `tlschecker_certificate_info` - Descriptive info metric (constant `1`), carrying
-//!   the cipher/cipher_protocol_version/issuer/grade/key_exchange labels (the standard Prometheus "info metric" pattern)
+//!   the cipher/cipher_protocol_version/issuer/grade/key_exchange labels (the
+//!   standard Prometheus "info metric" pattern)
 //!
 //! # Metric Labels
 //!
@@ -171,9 +173,9 @@ pub(crate) fn host_metric_families(
         );
     }
 
-    // Scan-derived post-quantum support, only with --scan. Each gauge is absent
-    // when the scan could not establish it (TLS 1.3 groups not enumerated):
-    // absence is never claimed. With the negotiated gauge above,
+    // Post-quantum support, only with --scan. Each gauge is absent when it
+    // could not be established (TLS 1.3 groups not enumerated, or an OpenSSL
+    // without ML-KEM): absence is never claimed. With the negotiated gauge above,
     // `supported == 1 and negotiated == 0` means the server prefers a
     // classical group.
     if let Some(scan) = &tls.scan {
@@ -182,13 +184,15 @@ pub(crate) fn host_metric_families(
                 register_gauge(name, help, if supported { 1.0 } else { 0.0 });
             }
         };
+        // Read through `TLS`, not the scan alone: a negotiated post-quantum key
+        // exchange proves support even where a probe timed out.
         gauge(
-            scan.post_quantum_supported(),
+            tls.accepts_post_quantum(),
             "tlschecker_post_quantum_supported",
             "1 if the scan found the server accepting a post-quantum (ML-KEM) key exchange, 0 if not",
         );
         gauge(
-            scan.browser_pq_group_supported(),
+            tls.accepts_browser_pq_group(),
             "tlschecker_post_quantum_browser_group_supported",
             &format!(
                 "1 if the scan found the server accepting {}, the post-quantum group browsers offer, 0 if not",
@@ -225,7 +229,7 @@ pub(crate) fn host_metric_families(
 }
 
 /// Registers `tlschecker_key_exchange_accepted` = 1 for every key exchange
-/// the scan found accepted, labelled `protocol` (`TLSv1.2`/`TLSv1.3`),
+/// the scan found accepted, labelled `protocol_version` (`TLSv1.2`/`TLSv1.3`),
 /// `key_exchange` (`KeyExchange::label()`) and `post_quantum`
 /// (`true`/`false`). Cardinality is bounded by the scan's candidate lists
 /// (at most about 50 series per host, typically under 10). Nothing is
@@ -241,7 +245,7 @@ fn register_accepted_key_exchanges(registry: &Registry, scan: &tlschecker::probe
             NAME,
             "1 for each key exchange the scan found the server accepting",
         ),
-        &["protocol", "key_exchange", "post_quantum"],
+        &["protocol_version", "key_exchange", "post_quantum"],
     ) {
         Ok(vec) => vec,
         Err(e) => {
@@ -670,6 +674,12 @@ mod tests {
         )
     }
 
+    /// A definite "no" for a scan gauge: `0` on a build that can offer
+    /// ML-KEM, absent on one that cannot.
+    fn definite_no() -> Option<f64> {
+        cfg!(ossl350).then_some(0.0)
+    }
+
     fn classical(tls: &mut TLS) {
         tls.cipher.key_exchange = Some(kex(tlschecker::kex::KexMethod::Ecdhe, "x25519"));
     }
@@ -699,7 +709,7 @@ mod tests {
             tlschecker::kex::KexMethod::MlKem,
             "SecP256r1MLKEM768",
         )])));
-        assert_eq!(pq_gauges(&tls), (Some(1.0), Some(0.0)));
+        assert_eq!(pq_gauges(&tls), (Some(1.0), definite_no()));
     }
 
     #[test]
@@ -710,23 +720,25 @@ mod tests {
             tlschecker::kex::KexMethod::Ecdhe,
             "x25519",
         )])));
-        assert_eq!(pq_gauges(&tls), (Some(0.0), Some(0.0)));
+        assert_eq!(pq_gauges(&tls), (definite_no(), definite_no()));
     }
 
     #[test]
     fn test_pq_unsupported_without_tls13() {
         // Every post-quantum group is TLS 1.3 only, so no TLS 1.3 is a definitive 0.
         let mut tls = make_test_tls();
+        classical(&mut tls);
         let mut scan = scan_with_tls13(None);
         scan.protocols[1].supported = false;
         tls.scan = Some(scan);
-        assert_eq!(pq_gauges(&tls), (Some(0.0), Some(0.0)));
+        assert_eq!(pq_gauges(&tls), (definite_no(), definite_no()));
     }
 
     #[test]
     fn test_pq_gauges_absent_when_not_enumerated() {
         // "Not enumerated" must never read as "not supported".
         let mut tls = make_test_tls();
+        classical(&mut tls);
         tls.scan = Some(scan_with_tls13(None));
         assert_eq!(pq_gauges(&tls), (None, None));
         // TLS 1.3 could not be probed at all: unknown too.
@@ -742,8 +754,25 @@ mod tests {
         // A TLS 1.3 handshake always agrees on a group: an empty list is a
         // failed enumeration, not proof the server lacks post-quantum groups.
         let mut tls = make_test_tls();
+        classical(&mut tls);
         tls.scan = Some(scan_with_tls13(Some(vec![])));
         assert_eq!(pq_gauges(&tls), (None, None));
+    }
+
+    #[test]
+    fn test_negotiated_pq_counts_as_supported() {
+        // The connection negotiated X25519MLKEM768 but the scan missed it (a
+        // probe timed out): the gauges must not contradict the negotiated one.
+        let mut tls = make_test_tls(); // negotiated X25519MLKEM768
+        tls.scan = Some(scan_with_tls13(Some(vec![kex(
+            tlschecker::kex::KexMethod::Ecdhe,
+            "x25519",
+        )])));
+        assert_eq!(pq_gauges(&tls), (Some(1.0), Some(1.0)));
+        // A non-browser post-quantum group proves only the first gauge.
+        tls.cipher.key_exchange =
+            Some(kex(tlschecker::kex::KexMethod::MlKem, "SecP384r1MLKEM1024"));
+        assert_eq!(pq_gauges(&tls), (Some(1.0), definite_no()));
     }
 
     #[test]
@@ -779,7 +808,7 @@ mod tests {
                         .unwrap()
                 };
                 (
-                    label("protocol"),
+                    label("protocol_version"),
                     label("key_exchange"),
                     label("post_quantum"),
                 )

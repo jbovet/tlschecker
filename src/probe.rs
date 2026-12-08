@@ -245,6 +245,15 @@ impl TlsScan {
     /// established (TLS 1.3 not probed, or its groups not enumerated or
     /// none identified).
     ///
+    /// `Some(false)` is only ever answered by a build whose OpenSSL can offer
+    /// ML-KEM (3.5 or later, always the case with the vendored one): an
+    /// older one skips the post-quantum candidates, so not finding them
+    /// proves nothing. The scan must come from this build.
+    ///
+    /// A scan reflects the handshakes that succeeded: a group whose probe
+    /// timed out is missing from it. [`crate::TLS::accepts_post_quantum`]
+    /// also counts the key exchange the connection negotiated.
+    ///
     /// # Example
     ///
     /// ```
@@ -265,7 +274,9 @@ impl TlsScan {
     ///     }],
     /// };
     /// assert_eq!(scan.post_quantum_supported(), Some(true));
-    /// assert_eq!(scan.browser_pq_group_supported(), Some(false));
+    /// // Not X25519MLKEM768: `Some(false)`, or `None` on a build whose
+    /// // OpenSSL has no ML-KEM.
+    /// assert_ne!(scan.browser_pq_group_supported(), Some(true));
     /// ```
     pub fn post_quantum_supported(&self) -> Option<bool> {
         self.pq_support(|_| true)
@@ -279,13 +290,19 @@ impl TlsScan {
 
     /// The tri-state behind the two `*_supported` methods, for the
     /// post-quantum key exchanges `matches` selects. Absence is never claimed
-    /// from groups that were not enumerated.
+    /// from groups that were not enumerated, or that this OpenSSL could not
+    /// offer.
     fn pq_support(&self, matches: impl Fn(&KeyExchange) -> bool) -> Option<bool> {
         if self
             .accepted_key_exchanges()
             .any(|k| k.is_post_quantum() && matches(k))
         {
             return Some(true);
+        }
+        // Without ML-KEM (OpenSSL < 3.5) neither the TLS 1.3 probes nor the
+        // group enumeration offered a post-quantum group.
+        if !cfg!(ossl350) {
+            return None;
         }
         let tls13 = self
             .protocols
@@ -631,8 +648,25 @@ pub fn scan_tls_with_timeout(
         // costs no connection.
         let tested = can_offer(ssl_version);
         // Is this version accepted at all (with a default cipher selection)?
-        let supported =
+        let mut supported =
             tested && try_handshake(host, addr, ssl_version, Offer::default(), timeout).is_some();
+        // At TLS 1.3, a server can take only groups outside OpenSSL's default
+        // offer (SecP384r1MLKEM1024, a pure ML-KEM group, a brainpool curve):
+        // retry with every candidate group, as the inspecting handshake does,
+        // so it is not reported as lacking TLS 1.3. The cipher probes then
+        // offer the groups that worked.
+        let all_groups = (ssl_version == SslVersion::TLS1_3).then(|| optional_groups(TLS13_GROUPS));
+        let mut groups = None;
+        if tested && !supported {
+            if let Some(all) = all_groups.as_deref() {
+                let offer = Offer {
+                    groups: Some(all),
+                    ..Offer::default()
+                };
+                supported = try_handshake(host, addr, ssl_version, offer, timeout).is_some();
+                groups = supported.then_some(all);
+            }
+        }
 
         let mut ciphers = Vec::new();
         if supported {
@@ -640,6 +674,7 @@ pub fn scan_tls_with_timeout(
                 for suite in TLS13_CIPHERS {
                     let offer = Offer {
                         ciphersuites: Some(suite),
+                        groups,
                         ..Offer::default()
                     };
                     if let Some(a) = try_handshake(host, addr, ssl_version, offer, timeout) {
@@ -767,6 +802,99 @@ mod tests {
         assert_eq!(found.len(), 2);
     }
 
+    /// A scan with TLS 1.2 (ECDHE x25519) and TLS 1.3 holding `tls13`.
+    fn scan_with_tls13(tls13: Option<Vec<KeyExchange>>) -> TlsScan {
+        let entry = |version, key_exchanges| ProtocolSupport {
+            version,
+            tested: true,
+            supported: true,
+            ciphers: vec![],
+            key_exchanges,
+        };
+        TlsScan {
+            protocols: vec![
+                entry(
+                    ProtoVersion::Tls1_2,
+                    Some(vec![kex(KexMethod::Ecdhe, "x25519", Some(253))]),
+                ),
+                entry(ProtoVersion::Tls1_3, tls13),
+            ],
+        }
+    }
+
+    /// `Some(false)` on a build that can offer ML-KEM, `None` on one that
+    /// cannot (its scan never offered a post-quantum group).
+    fn definite_no() -> Option<bool> {
+        cfg!(ossl350).then_some(false)
+    }
+
+    #[test]
+    fn test_accepted_key_exchanges_by_version() {
+        let mut scan = scan_with_tls13(Some(vec![
+            kex(KexMethod::MlKem, "X25519MLKEM768", None),
+            kex(KexMethod::Ecdhe, "x25519", Some(253)),
+        ]));
+        let labels = |scan: &TlsScan| -> Vec<(ProtoVersion, String)> {
+            scan.accepted_key_exchanges_by_version()
+                .map(|(v, k)| (v, k.label()))
+                .collect()
+        };
+        assert_eq!(
+            labels(&scan),
+            [
+                (ProtoVersion::Tls1_2, "ECDHE x25519".to_string()),
+                (
+                    ProtoVersion::Tls1_3,
+                    "X25519MLKEM768 (post-quantum)".to_string()
+                ),
+                (ProtoVersion::Tls1_3, "ECDHE x25519".to_string()),
+            ]
+        );
+        assert_eq!(scan.accepted_key_exchanges().count(), 3);
+        // An unsupported version contributes nothing, whatever it holds.
+        scan.protocols[1].supported = false;
+        assert_eq!(labels(&scan).len(), 1);
+    }
+
+    #[test]
+    fn test_post_quantum_support_tri_state() {
+        let pq = |group| kex(KexMethod::MlKem, group, None);
+        let x25519 = || kex(KexMethod::Ecdhe, "x25519", Some(253));
+        let both = |scan: &TlsScan| {
+            (
+                scan.post_quantum_supported(),
+                scan.browser_pq_group_supported(),
+            )
+        };
+
+        let scan = scan_with_tls13(Some(vec![x25519(), pq("X25519MLKEM768")]));
+        assert_eq!(both(&scan), (Some(true), Some(true)));
+        let scan = scan_with_tls13(Some(vec![pq("SecP256r1MLKEM768")]));
+        assert_eq!(both(&scan), (Some(true), definite_no()));
+        let scan = scan_with_tls13(Some(vec![x25519()]));
+        assert_eq!(both(&scan), (definite_no(), definite_no()));
+
+        // TLS 1.3 refused even with every candidate group: no post-quantum.
+        let mut scan = scan_with_tls13(None);
+        scan.protocols[1].supported = false;
+        assert_eq!(both(&scan), (definite_no(), definite_no()));
+
+        // Never claimed from what was not enumerated: groups not listed, an
+        // empty list (a TLS 1.3 handshake always agrees on one, so the
+        // enumeration failed), TLS 1.3 untested or absent.
+        let scan = scan_with_tls13(None);
+        assert_eq!(both(&scan), (None, None));
+        let scan = scan_with_tls13(Some(vec![]));
+        assert_eq!(both(&scan), (None, None));
+        let mut scan = scan_with_tls13(None);
+        scan.protocols[1].tested = false;
+        scan.protocols[1].supported = false;
+        assert_eq!(both(&scan), (None, None));
+        let mut scan = scan_with_tls13(None);
+        scan.protocols.pop();
+        assert_eq!(both(&scan), (None, None));
+    }
+
     #[test]
     fn test_optional_groups() {
         assert_eq!(
@@ -852,6 +980,29 @@ mod tests {
         );
         // Not supported, so not enumerated.
         assert_eq!(scanned(port, ProtoVersion::Tls1_1), None);
+    }
+
+    #[test]
+    #[cfg(ossl350)]
+    fn test_scan_finds_tls13_behind_groups_outside_the_defaults() {
+        // OpenSSL's default offer has no SecP384r1MLKEM1024: a server that
+        // takes TLS 1.3 only with it must not read as lacking TLS 1.3, or as
+        // lacking post-quantum key exchange.
+        let port = spawn(|a| a.set_groups_list("SecP384r1MLKEM1024").unwrap());
+        let scan = scan_tls_with_timeout("127.0.0.1", Some(port), Duration::from_secs(5)).unwrap();
+        let tls13 = scan
+            .protocols
+            .iter()
+            .find(|p| p.version == ProtoVersion::Tls1_3)
+            .unwrap();
+        assert!(tls13.supported);
+        assert!(!tls13.ciphers.is_empty());
+        assert_eq!(
+            scanned(port, ProtoVersion::Tls1_3).unwrap(),
+            ["SecP384r1MLKEM1024 (post-quantum)"]
+        );
+        assert_eq!(scan.post_quantum_supported(), Some(true));
+        assert_eq!(scan.browser_pq_group_supported(), Some(false));
     }
 
     /// A self-signed certificate on a P-256 key, for an ECDSA-only server.

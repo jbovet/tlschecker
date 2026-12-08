@@ -1099,6 +1099,12 @@ fn scan_accepts_weak_key_exchange(scan: &probe::TlsScan) -> bool {
 /// to change), or only groups browsers do not offer (a group to enable).
 /// `None` when the scan found no post-quantum group.
 fn scanned_pq_hint(scan: &probe::TlsScan) -> Option<String> {
+    if scan.browser_pq_group_supported() == Some(true) {
+        return Some(format!(
+            "the server also accepts {} but prefers the classical group",
+            kex::BROWSER_PQ_GROUP
+        ));
+    }
     let mut accepted_pq: Vec<&str> = Vec::new();
     for group in scan
         .accepted_key_exchanges()
@@ -1109,19 +1115,13 @@ fn scanned_pq_hint(scan: &probe::TlsScan) -> Option<String> {
             accepted_pq.push(group);
         }
     }
-    if accepted_pq.contains(&kex::BROWSER_PQ_GROUP) {
-        Some(format!(
-            "the server also accepts {} but prefers the classical group",
-            kex::BROWSER_PQ_GROUP
-        ))
-    } else if !accepted_pq.is_empty() {
-        Some(format!(
+    // An unnamed post-quantum group cannot be named in the hint.
+    (!accepted_pq.is_empty()).then(|| {
+        format!(
             "the server also accepts {}, which browsers do not offer",
             accepted_pq.join(", ")
-        ))
-    } else {
-        None
-    }
+        )
+    })
 }
 
 /// Derives security warnings from the connection that was actually
@@ -2256,6 +2256,43 @@ impl TLS {
             message.push_str(&hint);
         }
         warnings.push(SecurityWarning::ClassicalKeyExchange(message));
+    }
+
+    /// Whether the server accepts a post-quantum key exchange, from both the
+    /// negotiated connection and the scan: `Some(true)` when the connection
+    /// negotiated one (which proves it, whatever the scan missed), otherwise
+    /// [`probe::TlsScan::post_quantum_supported`]. `None` without a scan,
+    /// unless the connection was post-quantum.
+    pub fn accepts_post_quantum(&self) -> Option<bool> {
+        self.pq_accepted(|_| true, probe::TlsScan::post_quantum_supported)
+    }
+
+    /// Like [`TLS::accepts_post_quantum`], for [`kex::BROWSER_PQ_GROUP`] only
+    /// ([`probe::TlsScan::browser_pq_group_supported`]).
+    pub fn accepts_browser_pq_group(&self) -> Option<bool> {
+        self.pq_accepted(
+            |k| k.group.as_deref() == Some(kex::BROWSER_PQ_GROUP),
+            probe::TlsScan::browser_pq_group_supported,
+        )
+    }
+
+    /// The negotiated key exchange when it is post-quantum and `matches`,
+    /// else what `scanned` reads from the scan.
+    fn pq_accepted(
+        &self,
+        matches: impl Fn(&kex::KeyExchange) -> bool,
+        scanned: impl Fn(&probe::TlsScan) -> Option<bool>,
+    ) -> Option<bool> {
+        let negotiated = self
+            .cipher
+            .key_exchange
+            .as_ref()
+            .is_some_and(|k| k.is_post_quantum() && matches(k));
+        if negotiated {
+            Some(true)
+        } else {
+            self.scan.as_ref().and_then(scanned)
+        }
     }
 
     /// Incorporates the outcome of [`ct::check_ct_status`].
@@ -5480,6 +5517,47 @@ mod tests {
             vec![kex(Ecdhe, Some("x25519"), Some(253))],
         ));
         assert!(message.ends_with("future quantum computer"), "{message}");
+
+        // A post-quantum group without a name cannot be named: no hint
+        // rather than an empty list.
+        let message = classical(kex_scan(vec![], vec![kex(MlKem, None, None)]));
+        assert!(message.ends_with("future quantum computer"), "{message}");
+    }
+
+    #[test]
+    fn test_accepts_post_quantum_counts_the_negotiated_key_exchange() {
+        use crate::kex::KexMethod::{Ecdhe, MlKem};
+        let both = |tls: &TLS| (tls.accepts_post_quantum(), tls.accepts_browser_pq_group());
+
+        // Negotiated X25519MLKEM768 (the test default) proves both, scan or not,
+        // even where the scan missed it.
+        let mut tls = make_test_tls();
+        assert_eq!(both(&tls), (Some(true), Some(true)));
+        tls.scan = Some(kex_scan(
+            vec![],
+            vec![kex(Ecdhe, Some("x25519"), Some(253))],
+        ));
+        assert_eq!(both(&tls), (Some(true), Some(true)));
+
+        // A non-browser group proves only the first; the scan answers the other.
+        tls.cipher.key_exchange = Some(kex(MlKem, Some("SecP384r1MLKEM1024"), None));
+        assert_eq!(
+            both(&tls),
+            (
+                Some(true),
+                tls.scan.as_ref().unwrap().browser_pq_group_supported()
+            )
+        );
+
+        // Classical: the scan alone, and nothing without one.
+        tls.cipher.key_exchange = Some(kex(Ecdhe, Some("x25519"), Some(253)));
+        tls.scan = Some(kex_scan(
+            vec![],
+            vec![kex(MlKem, Some("X25519MLKEM768"), None)],
+        ));
+        assert_eq!(both(&tls), (Some(true), Some(true)));
+        tls.scan = None;
+        assert_eq!(both(&tls), (None, None));
     }
 
     #[test]
