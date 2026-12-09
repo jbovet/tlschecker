@@ -1,0 +1,58 @@
+# Local Pushgateway + Prometheus + Grafana for trying tlschecker's
+# --prometheus export end to end. See README.md in this folder.
+#
+# LOCAL USE ONLY: nothing here is authenticated (Grafana keeps its default
+# admin/admin login and lets anonymous visitors view), so every port is bound
+# to 127.0.0.1.
+name: tlschecker-monitoring
+
+services:
+  pushgateway:
+    image: prom/pushgateway:v1.11.5
+    ports:
+      - "127.0.0.1:9091:9091"
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    depends_on:
+      - pushgateway
+
+  grafana:
+    image: grafana/grafana:13.3.3
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/tlschecker.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      # The same dashboard file users import into their own Grafana.
+      - ../grafana-dashboard.json:/etc/grafana/dashboards/tlschecker.json:ro
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - prometheus
+
+  # Optional: tlschecker built from this checkout, for running it without a
+  # Rust toolchain. Not started by `up`; use `docker compose run --rm
+  # tlschecker …` (see README.md). Pushes to the gateway by service name.
+  tlschecker:
+    profiles: ["checker"]
+    build:
+      context: ../..
+    depends_on:
+      - pushgateway
+
+volumes:
+  prometheus-data:

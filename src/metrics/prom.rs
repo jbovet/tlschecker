@@ -45,7 +45,8 @@
 //! `tlschecker_certificate_info` instead:
 //! - `cipher` - TLS cipher suite name
 //! - `cipher_protocol_version` - TLS protocol version
-//! - `issuer` - Certificate issuer organization
+//! - `issuer` - Certificate issuer organization, else its common name, else `-`
+//!   (the summary table's Issuer column, via `issuer_name`)
 //! - `grade` - TLS configuration grade letter (`N/A` when grading did not run)
 //! - `key_exchange` - Negotiated key exchange, e.g. `X25519MLKEM768 (post-quantum)`
 //!   or `ECDHE x25519` (`N/A` when it could not be determined)
@@ -66,7 +67,7 @@ use tlschecker::verdict::Verdict;
 use tlschecker::RevocationStatus;
 use tlschecker::TLS;
 
-use crate::HostReport;
+use crate::{issuer_name, HostReport};
 
 /// Returns whether a host's certificate is below the configured minimum validity.
 ///
@@ -212,7 +213,9 @@ pub(crate) fn host_metric_families(
     )
     .const_label("cipher", &tls.cipher.name)
     .const_label("cipher_protocol_version", &tls.cipher.version)
-    .const_label("issuer", &tls.certificate.issued.organization)
+    // Not `issued.organization` alone: it is the placeholder "None" for the
+    // many private and test CAs that set only a CN.
+    .const_label("issuer", issuer_name(&tls.certificate.issued))
     .const_label(
         "grade",
         tls.grade.as_ref().map_or("N/A", |g| g.grade.as_str()),
@@ -535,6 +538,35 @@ mod tests {
             .get_label()
             .iter()
             .any(|l| l.name() == "key_exchange" && l.value() == "N/A"));
+    }
+
+    #[test]
+    fn test_certificate_info_issuer_falls_back_like_the_summary() {
+        // A CA with only a CN (common for private and test CAs) has the
+        // organization placeholder "None", which the label must not carry.
+        let issuer_label = |organization: &str, common_name: &str| {
+            let mut tls = make_test_tls();
+            tls.certificate.issued.organization = organization.to_string();
+            tls.certificate.issued.common_name = common_name.to_string();
+            families(&tls, 0)
+                .iter()
+                .find(|f| f.name() == "tlschecker_certificate_info")
+                .expect("info metric present")
+                .get_metric()[0]
+                .get_label()
+                .iter()
+                .find(|l| l.name() == "issuer")
+                .map(|l| l.value().to_string())
+        };
+        assert_eq!(
+            issuer_label("Test CA", "Test CA Root"),
+            Some("Test CA".into())
+        );
+        assert_eq!(
+            issuer_label("None", "Private Root CA"),
+            Some("Private Root CA".into())
+        );
+        assert_eq!(issuer_label("None", "None"), Some("-".into()));
     }
 
     #[test]

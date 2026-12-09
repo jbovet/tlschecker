@@ -32,17 +32,13 @@ spec:
             severity: critical
           annotations:
             summary: "TLS certificate for {{ $labels.instance }} has EXPIRED"
-            description: "{{ $labels.instance }} (issuer {{ $labels.issuer }}) presented an expired certificate ({{ $value }} days past expiry)."
+            description: "{{ $labels.instance }} presented a certificate that expired {{ printf `%.0f` $value | reReplaceAll `^-` `` }} days ago."
 
-        - alert: TLSCertExpiringSoon
-          expr: tlschecker_days_before_expired{job="tlschecker"} > 0 and tlschecker_days_before_expired{job="tlschecker"} <= 15
-          for: 1h
-          labels:
-            severity: warning
-          annotations:
-            summary: "TLS certificate for {{ $labels.instance }} expires in {{ $value }} days"
-            description: "{{ $labels.instance }} certificate expires within 15 days. Renew before it lapses."
-
+        # There is no fixed "expires within N days" rule: a fixed window fires
+        # for most of a short-lived certificate's life (a 6-day certificate is
+        # always within 15 days). The expiry windows of TLSHostCritical and
+        # TLSHostWarning follow the certificate's lifetime instead. For a
+        # days-based SLO, run with --min-validity <days> and use this rule.
         - alert: TLSCertBelowMinValidity
           expr: tlschecker_below_min_validity{job="tlschecker"} == 1
           for: 1h
@@ -59,7 +55,7 @@ spec:
             severity: critical
           annotations:
             summary: "TLS certificate for {{ $labels.instance }} is REVOKED"
-            description: "{{ $labels.instance }} (issuer {{ $labels.issuer }}) reported revoked via OCSP/CRL."
+            description: "{{ $labels.instance }} reported revoked via OCSP/CRL."
 
         # Same rules as the CLI status and exit code (expired, revoked, not valid
         # for the checked name, or inside the critical expiry window), including
@@ -72,6 +68,22 @@ spec:
           annotations:
             summary: "TLS host {{ $labels.instance }} is Critical"
             description: "tlschecker rates {{ $labels.instance }} Critical: the certificate is expired, revoked, not valid for this name, or about to expire. Run tlschecker against it for the findings."
+
+        # Warning findings: the certificate is in the warning expiry window
+        # (fewer than 30 days left for a lifetime of 90 days or more, the last
+        # third of a shorter one), or the host has a weaker defect, such as an
+        # untrusted or incomplete chain, a self-signed certificate, or a weak
+        # protocol, cipher, key or key exchange. A finding you accept with
+        # --allow <finding> (e.g. --allow weak-protocol) no longer counts, so
+        # this rule fires only for findings you have not accepted.
+        - alert: TLSHostWarning
+          expr: tlschecker_verdict{job="tlschecker"} == 1
+          for: 6h
+          labels:
+            severity: warning
+          annotations:
+            summary: "TLS host {{ $labels.instance }} has warnings"
+            description: "tlschecker rates {{ $labels.instance }} Warning: its certificate expires soon for its lifetime, or the host has a weaker defect. Run tlschecker against it for the findings."
 
         - alert: TLSGradeLow
           expr: tlschecker_grade_score{job="tlschecker"} < 50
