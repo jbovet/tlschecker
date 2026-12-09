@@ -1337,6 +1337,40 @@ fn revocation_status_with_detail(
     }
 }
 
+/// The certificate in `chain` that issued `cert`, for revocation checking:
+/// [`find_issuer_cert`]'s match when its key verifies `cert`'s signature,
+/// else another certificate with the issuer's name whose key does.
+///
+/// The issuer is the only trust anchor for an OCSP response or a CRL, and it
+/// comes from the presented chain, so a match by name or key identifier
+/// alone (both are just fields) would let a chain carrying a forged issuer
+/// vouch for a revoked certificate through a response or CRL signed with the
+/// forger's key.
+fn revocation_issuer<'a>(cert: &X509, chain: &'a [X509]) -> Result<&'a X509, String> {
+    let signed_cert = |candidate: &&X509| {
+        candidate
+            .public_key()
+            .is_ok_and(|key| matches!(cert.verify(&key), Ok(true)))
+    };
+    let matched = find_issuer_cert(cert, chain)
+        .ok_or_else(|| "issuer certificate is not in the presented chain".to_string())?;
+    if signed_cert(&matched) {
+        return Ok(matched);
+    }
+    // Cross-signed CAs share a name: another candidate may be the signer.
+    chain
+        .iter()
+        .filter(|candidate| {
+            cert.issuer_name()
+                .try_cmp(candidate.subject_name())
+                .is_ok_and(|ordering| ordering == std::cmp::Ordering::Equal)
+        })
+        .find(signed_cert)
+        .ok_or_else(|| {
+            "the issuer in the presented chain did not sign this certificate".to_string()
+        })
+}
+
 /// Queries the certificate's OCSP responders in turn.
 ///
 /// `Ok` is a definitive `Good` or `Revoked`. `Err` is why no responder gave
@@ -1346,8 +1380,7 @@ fn ocsp_revocation(cert: &X509, chain: &[X509]) -> Result<RevocationStatus, Stri
     use openssl::hash::MessageDigest;
     use openssl::ocsp::{OcspCertId, OcspRequest};
 
-    let issuer = find_issuer_cert(cert, chain)
-        .ok_or_else(|| "issuer certificate is not in the presented chain".to_string())?;
+    let issuer = revocation_issuer(cert, chain)?;
     let responders = match cert.ocsp_responders() {
         Ok(responders) if !responders.is_empty() => responders,
         _ => return Err("certificate lists no OCSP responder".to_string()),
@@ -1383,9 +1416,6 @@ fn query_ocsp_responder(
     issuer: &X509,
     chain: &[X509],
 ) -> Result<RevocationStatus, String> {
-    use openssl::hash::MessageDigest;
-    use openssl::ocsp::{OcspCertId, OcspFlag, OcspResponse, OcspResponseStatus};
-
     let response = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -1401,8 +1431,24 @@ fn query_ocsp_responder(
         return Err(format!("HTTP {}", response.status()));
     }
     let body = read_body_limited(response, MAX_OCSP_RESPONSE_BYTES)?;
+    ocsp_status_from_der(&body, url, cert, issuer, chain)
+}
 
-    let ocsp_response = OcspResponse::from_der(&body)
+/// Turns a DER-encoded OCSP response from `url` into the status of `cert`,
+/// once its signature checks out against `issuer`. Split from
+/// [`query_ocsp_responder`] so tests can feed it synthetic responses.
+fn ocsp_status_from_der(
+    body: &[u8],
+    url: &str,
+    cert: &X509,
+    issuer: &X509,
+    chain: &[X509],
+) -> Result<RevocationStatus, String> {
+    use openssl::hash::MessageDigest;
+    use openssl::ocsp::{OcspCertId, OcspFlag, OcspResponse, OcspResponseStatus};
+    use openssl::x509::verify::X509VerifyFlags;
+
+    let ocsp_response = OcspResponse::from_der(body)
         .map_err(|_| "response is not a valid OCSP response".to_string())?;
     if ocsp_response.status() != OcspResponseStatus::SUCCESSFUL {
         return Err(format!(
@@ -1428,16 +1474,33 @@ fn query_ocsp_responder(
     // path can't be built and a perfectly valid response would fail to
     // verify (degrading to `Unknown`). Trust is still anchored solely by
     // `store` (the issuer), so providing these does not weaken the check.
+    //
+    // PARTIAL_CHAIN is what makes the issuer an anchor at all: the issuer is
+    // almost always an intermediate, and without the flag OpenSSL accepts
+    // only a self-signed certificate as a trust anchor, so it kept looking
+    // for a root that is not in `store` and rejected every valid response
+    // ("unable to get local issuer certificate"). It does not widen what is
+    // accepted: OCSP_basic_verify still requires the signer to be the issuer
+    // itself or a certificate it issued with the OCSPSigning extended key
+    // usage (RFC 6960 §4.2.2.2), so a root or the leaf in `certs` cannot
+    // sign for this certificate.
     let internal = |e: ErrorStack| format!("could not verify the response: {e}");
     let mut store = openssl::x509::store::X509StoreBuilder::new().map_err(internal)?;
     store.add_cert(issuer.to_owned()).map_err(internal)?;
+    store
+        .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
+        .map_err(internal)?;
     let store = store.build();
     let mut certs = openssl::stack::Stack::<X509>::new().map_err(internal)?;
     for c in chain {
         let _ = certs.push(c.to_owned());
     }
-    if basic.verify(&certs, &store, OcspFlag::empty()).is_err() {
+    if let Err(e) = basic.verify(&certs, &store, OcspFlag::empty()) {
         warn!("OCSP response signature verification failed; ignoring response from {url}");
+        // OpenSSL's reason (e.g. "unable to get local issuer certificate"),
+        // shown with -v: without it, a verification bug looks like a
+        // misbehaving responder.
+        info!("OCSP verification error for {url}: {e}");
         return Err("response signature verification failed".to_string());
     }
 
@@ -1475,8 +1538,7 @@ fn ocsp_response_status_name(status: openssl::ocsp::OcspResponseStatus) -> Strin
 /// `Ok` is a definitive `Good` or `Revoked`. `Err` is why no CRL gave one,
 /// with each distribution point's failure prefixed by its URL.
 fn crl_revocation(cert: &X509, chain: &[X509]) -> Result<RevocationStatus, String> {
-    let issuer = find_issuer_cert(cert, chain)
-        .ok_or_else(|| "issuer certificate is not in the presented chain".to_string())?;
+    let issuer = revocation_issuer(cert, chain)?;
     // Same helper the reported `crl_urls` come from, so what we display is
     // what we fetch.
     let urls = crl_urls(cert);
@@ -4110,6 +4172,475 @@ mod tests {
             builder.add_cert((*root).clone()).unwrap();
         }
         builder.build()
+    }
+
+    /// OCSP response verification, offline: a synthetic root → intermediate
+    /// → leaf PKI and responses signed in-process, so the trust decisions of
+    /// `ocsp_status_from_der` are pinned without a live responder (the
+    /// network test accepts `Unknown`, which hid every response being
+    /// rejected when the issuer was an intermediate).
+    mod ocsp {
+        use crate::{ocsp_status_from_der, revocation_issuer, RevocationStatus};
+        use foreign_types::ForeignType;
+        use openssl::asn1::Asn1Time;
+        use openssl::bn::{BigNum, MsbOption};
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::hash::MessageDigest;
+        use openssl::nid::Nid;
+        use openssl::ocsp::{OcspBasicResponse, OcspCertId, OcspResponse, OcspResponseStatus};
+        use openssl::pkey::{PKey, Private};
+        use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
+        use openssl::x509::{X509Builder, X509NameBuilder, X509};
+        use std::ffi::c_void;
+        use std::os::raw::{c_int, c_ulong};
+
+        // The response-building half of libcrypto's OCSP API, which
+        // `openssl-sys` does not bind; the vendored libcrypto exports it.
+        extern "C" {
+            fn OCSP_basic_add1_status(
+                rsp: *mut openssl_sys::OCSP_BASICRESP,
+                cid: *mut openssl_sys::OCSP_CERTID,
+                status: c_int,
+                reason: c_int,
+                revtime: *mut openssl_sys::ASN1_TIME,
+                thisupd: *mut openssl_sys::ASN1_TIME,
+                nextupd: *mut openssl_sys::ASN1_TIME,
+            ) -> *mut c_void;
+            fn OCSP_basic_sign(
+                brsp: *mut openssl_sys::OCSP_BASICRESP,
+                signer: *mut openssl_sys::X509,
+                key: *mut openssl_sys::EVP_PKEY,
+                dgst: *const openssl_sys::EVP_MD,
+                certs: *mut openssl_sys::stack_st_X509,
+                flags: c_ulong,
+            ) -> c_int;
+        }
+
+        type Identity = (X509, PKey<Private>);
+
+        #[derive(Clone, Copy)]
+        enum Role {
+            Ca,
+            Leaf,
+            /// Issued by the CA with the OCSPSigning extended key usage:
+            /// RFC 6960's delegated responder.
+            OcspResponder,
+        }
+
+        /// Issues a P-256 certificate (the key type of the CAs that exposed
+        /// the bug), self-signed when `issuer` is `None`.
+        fn issue(cn: &str, role: Role, issuer: Option<&Identity>) -> Identity {
+            let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+            let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
+            let name = name.build();
+            let mut serial = BigNum::new().unwrap();
+            serial.rand(64, MsbOption::MAYBE_ZERO, false).unwrap();
+
+            let mut builder = X509Builder::new().unwrap();
+            builder.set_version(2).unwrap();
+            builder
+                .set_serial_number(&serial.to_asn1_integer().unwrap())
+                .unwrap();
+            builder.set_subject_name(&name).unwrap();
+            match issuer {
+                Some((issuer_cert, _)) => builder.set_issuer_name(issuer_cert.subject_name()),
+                None => builder.set_issuer_name(&name),
+            }
+            .unwrap();
+            builder.set_pubkey(&key).unwrap();
+            builder
+                .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            builder
+                .set_not_after(&Asn1Time::days_from_now(365).unwrap())
+                .unwrap();
+            match role {
+                Role::Ca => {
+                    let constraints = BasicConstraints::new().critical().ca().build().unwrap();
+                    builder.append_extension(constraints).unwrap();
+                    let usage = KeyUsage::new()
+                        .critical()
+                        .digital_signature()
+                        .key_cert_sign()
+                        .crl_sign()
+                        .build()
+                        .unwrap();
+                    builder.append_extension(usage).unwrap();
+                }
+                Role::Leaf => {
+                    let usage = ExtendedKeyUsage::new().server_auth().build().unwrap();
+                    builder.append_extension(usage).unwrap();
+                }
+                Role::OcspResponder => {
+                    let usage = ExtendedKeyUsage::new()
+                        .other("OCSPSigning")
+                        .build()
+                        .unwrap();
+                    builder.append_extension(usage).unwrap();
+                }
+            }
+            let signing_key = issuer.map_or(&key, |(_, issuer_key)| issuer_key);
+            builder.sign(signing_key, MessageDigest::sha256()).unwrap();
+            (builder.build(), key)
+        }
+
+        const DAY: i64 = 24 * 3600;
+
+        /// What a synthetic response says and how it is signed.
+        #[derive(Clone, Copy)]
+        struct Answer {
+            status: c_int,
+            /// thisUpdate and nextUpdate, in seconds from now.
+            window: (i64, i64),
+            /// Attach the signer's certificate, as delegated responders do.
+            include_signer: bool,
+            /// Name the signer by its subject (byName) rather than by the
+            /// hash of its key (byKey).
+            signer_by_name: bool,
+        }
+
+        impl Answer {
+            /// The shape of the CA responses that exposed the bug (Sectigo,
+            /// SSL.com): valid for a week, signer named byKey, no
+            /// certificates attached.
+            fn good() -> Self {
+                Answer {
+                    status: openssl_sys::V_OCSP_CERTSTATUS_GOOD,
+                    window: (0, 7 * DAY),
+                    include_signer: false,
+                    signer_by_name: false,
+                }
+            }
+
+            fn revoked() -> Self {
+                Answer {
+                    status: openssl_sys::V_OCSP_CERTSTATUS_REVOKED,
+                    ..Self::good()
+                }
+            }
+
+            fn signed_by_delegate(self) -> Self {
+                Answer {
+                    include_signer: true,
+                    ..self
+                }
+            }
+        }
+
+        /// A DER OCSP response about `subject` (issued by `issuer`), signed
+        /// by `signer`.
+        fn signed_response(
+            subject: &X509,
+            issuer: &X509,
+            signer: &Identity,
+            answer: Answer,
+        ) -> Vec<u8> {
+            let id = OcspCertId::from_cert(MessageDigest::sha1(), subject, issuer).unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let this_update = Asn1Time::from_unix(now + answer.window.0).unwrap();
+            let next_update = Asn1Time::from_unix(now + answer.window.1).unwrap();
+            let revocation_time = if answer.status == openssl_sys::V_OCSP_CERTSTATUS_REVOKED {
+                this_update.as_ptr()
+            } else {
+                std::ptr::null_mut()
+            };
+            let mut flags: c_ulong = 0;
+            if !answer.include_signer {
+                flags |= openssl_sys::OCSP_NOCERTS;
+            }
+            if !answer.signer_by_name {
+                flags |= openssl_sys::OCSP_RESPID_KEY;
+            }
+            // SAFETY: every pointer comes from a live owned value above;
+            // add1_status copies the id and times, sign only borrows signer
+            // and key, and `basic` takes ownership of the fresh BASICRESP.
+            let basic = unsafe {
+                let raw = openssl_sys::OCSP_BASICRESP_new();
+                assert!(!raw.is_null());
+                let basic = OcspBasicResponse::from_ptr(raw);
+                let single = OCSP_basic_add1_status(
+                    basic.as_ptr(),
+                    id.as_ptr(),
+                    answer.status,
+                    openssl_sys::OCSP_REVOKED_STATUS_NOSTATUS,
+                    revocation_time,
+                    this_update.as_ptr(),
+                    next_update.as_ptr(),
+                );
+                assert!(!single.is_null());
+                let signed = OCSP_basic_sign(
+                    basic.as_ptr(),
+                    signer.0.as_ptr(),
+                    signer.1.as_ptr(),
+                    MessageDigest::sha256().as_ptr(),
+                    std::ptr::null_mut(),
+                    flags,
+                );
+                assert_eq!(signed, 1, "OCSP_basic_sign failed");
+                basic
+            };
+            OcspResponse::create(OcspResponseStatus::SUCCESSFUL, Some(&*basic))
+                .unwrap()
+                .to_der()
+                .unwrap()
+        }
+
+        struct Pki {
+            root: Identity,
+            intermediate: Identity,
+            leaf: Identity,
+        }
+
+        fn pki() -> Pki {
+            let root = issue("Test OCSP Root", Role::Ca, None);
+            let intermediate = issue("Test OCSP Intermediate", Role::Ca, Some(&root));
+            let leaf = issue("leaf.example.com", Role::Leaf, Some(&intermediate));
+            Pki {
+                root,
+                intermediate,
+                leaf,
+            }
+        }
+
+        /// Evaluates `der` as `query_ocsp_responder` does, for the leaf of
+        /// `pki` presented with its full chain (leaf, intermediate, root).
+        fn evaluate(pki: &Pki, der: &[u8]) -> Result<RevocationStatus, String> {
+            let chain = [
+                pki.leaf.0.clone(),
+                pki.intermediate.0.clone(),
+                pki.root.0.clone(),
+            ];
+            ocsp_status_from_der(
+                der,
+                "http://ocsp.test",
+                &pki.leaf.0,
+                &pki.intermediate.0,
+                &chain,
+            )
+        }
+
+        /// A response about `pki`'s leaf, signed by `signer`.
+        fn about_leaf(pki: &Pki, signer: &Identity, answer: Answer) -> Vec<u8> {
+            signed_response(&pki.leaf.0, &pki.intermediate.0, signer, answer)
+        }
+
+        fn assert_rejected(result: Result<RevocationStatus, String>) {
+            match result {
+                Err(reason) => assert_eq!(reason, "response signature verification failed"),
+                Ok(status) => panic!("expected the response to be rejected, got {status:?}"),
+            }
+        }
+
+        /// The bug: an intermediate issuer signing for its own certificate
+        /// (Sectigo, SSL.com, DigiCert…) was rejected with "unable to get
+        /// local issuer certificate", because the store held a non-self-signed
+        /// anchor without PARTIAL_CHAIN.
+        #[test]
+        fn test_ocsp_response_signed_by_intermediate_issuer_is_trusted() {
+            let pki = pki();
+            let der = about_leaf(&pki, &pki.intermediate, Answer::good());
+            assert_eq!(evaluate(&pki, &der), Ok(RevocationStatus::Good));
+        }
+
+        /// OpenSSL looks the signer up by a different route for each
+        /// responder-ID form; real CAs use byKey, which the others cover.
+        #[test]
+        fn test_ocsp_response_naming_its_signer_by_name_is_trusted() {
+            let pki = pki();
+            let answer = Answer {
+                signer_by_name: true,
+                ..Answer::good()
+            };
+            let der = about_leaf(&pki, &pki.intermediate, answer);
+            assert_eq!(evaluate(&pki, &der), Ok(RevocationStatus::Good));
+        }
+
+        #[test]
+        fn test_ocsp_revoked_response_from_intermediate_issuer_reports_revoked() {
+            let pki = pki();
+            let der = about_leaf(&pki, &pki.intermediate, Answer::revoked());
+            assert!(
+                matches!(evaluate(&pki, &der), Ok(RevocationStatus::Revoked(_))),
+                "expected Revoked"
+            );
+        }
+
+        #[test]
+        fn test_ocsp_response_signed_by_delegated_responder_is_trusted() {
+            let pki = pki();
+            let responder = issue(
+                "Test OCSP Responder",
+                Role::OcspResponder,
+                Some(&pki.intermediate),
+            );
+            let der = about_leaf(&pki, &responder, Answer::good().signed_by_delegate());
+            assert_eq!(evaluate(&pki, &der), Ok(RevocationStatus::Good));
+        }
+
+        /// A leaf issued straight by a self-signed root: the case that worked
+        /// before the fix, kept working.
+        #[test]
+        fn test_ocsp_response_signed_by_root_issuer_is_trusted() {
+            let root = issue("Test OCSP Root", Role::Ca, None);
+            let leaf = issue("leaf.example.com", Role::Leaf, Some(&root));
+            let der = signed_response(&leaf.0, &root.0, &root, Answer::good());
+            let chain = [leaf.0.clone(), root.0.clone()];
+            let result = ocsp_status_from_der(&der, "http://ocsp.test", &leaf.0, &root.0, &chain);
+            assert_eq!(result, Ok(RevocationStatus::Good));
+        }
+
+        // PARTIAL_CHAIN must not widen who may sign: only the issuer or a
+        // certificate it issued for OCSP signing.
+
+        #[test]
+        fn test_ocsp_response_signed_by_unrelated_ca_is_rejected() {
+            let pki = pki();
+            let other = issue("Unrelated CA", Role::Ca, None);
+            let der = about_leaf(&pki, &other, Answer::good().signed_by_delegate());
+            assert_rejected(evaluate(&pki, &der));
+        }
+
+        /// The root is in the presented chain, but it did not issue the leaf.
+        #[test]
+        fn test_ocsp_response_signed_by_the_root_of_the_chain_is_rejected() {
+            let pki = pki();
+            let der = about_leaf(&pki, &pki.root, Answer::good());
+            assert_rejected(evaluate(&pki, &der));
+        }
+
+        /// A genuine responder, but for another CA (the root, which is in
+        /// the presented chain): RFC 6960 §4.2.2.2 accepts only a delegate
+        /// of the CA that issued the certificate.
+        #[test]
+        fn test_ocsp_response_from_a_delegate_of_another_ca_is_rejected() {
+            let pki = pki();
+            let roots_responder =
+                issue("Root OCSP Responder", Role::OcspResponder, Some(&pki.root));
+            let der = about_leaf(&pki, &roots_responder, Answer::good().signed_by_delegate());
+            assert_rejected(evaluate(&pki, &der));
+        }
+
+        /// Issued by the right CA, but not for OCSP signing.
+        #[test]
+        fn test_ocsp_response_from_responder_without_ocsp_signing_is_rejected() {
+            let pki = pki();
+            let impostor = issue("Not A Responder", Role::Leaf, Some(&pki.intermediate));
+            let der = about_leaf(&pki, &impostor, Answer::good().signed_by_delegate());
+            assert_rejected(evaluate(&pki, &der));
+        }
+
+        /// The leaf chains to the trusted issuer, so it is the closest a
+        /// presented certificate comes to vouching for itself.
+        #[test]
+        fn test_ocsp_response_signed_by_the_leaf_itself_is_rejected() {
+            let pki = pki();
+            let der = about_leaf(&pki, &pki.leaf, Answer::good());
+            assert_rejected(evaluate(&pki, &der));
+        }
+
+        // A correctly signed response is still not a result unless it is
+        // current, about this certificate, and definitive; each falls back
+        // to the CRL.
+
+        /// A replayed response whose nextUpdate has passed.
+        #[test]
+        fn test_ocsp_response_outside_its_validity_window_is_not_a_result() {
+            let pki = pki();
+            let stale = Answer {
+                window: (-10 * DAY, -3 * DAY),
+                ..Answer::good()
+            };
+            let der = about_leaf(&pki, &pki.intermediate, stale);
+            assert_eq!(
+                evaluate(&pki, &der),
+                Err("response is outside its validity window".to_string())
+            );
+        }
+
+        #[test]
+        fn test_ocsp_response_about_another_certificate_is_not_a_result() {
+            let pki = pki();
+            let sibling = issue("other.example.com", Role::Leaf, Some(&pki.intermediate));
+            let der = signed_response(
+                &sibling.0,
+                &pki.intermediate.0,
+                &pki.intermediate,
+                Answer::good(),
+            );
+            assert_eq!(
+                evaluate(&pki, &der),
+                Err("response has no status for this certificate".to_string())
+            );
+        }
+
+        #[test]
+        fn test_ocsp_unknown_status_is_not_a_result() {
+            let pki = pki();
+            let unknown = Answer {
+                status: openssl_sys::V_OCSP_CERTSTATUS_UNKNOWN,
+                ..Answer::good()
+            };
+            let der = about_leaf(&pki, &pki.intermediate, unknown);
+            assert_eq!(
+                evaluate(&pki, &der),
+                Err("responder does not know this certificate".to_string())
+            );
+        }
+
+        // `revocation_issuer` picks the anchor `ocsp_status_from_der` and the
+        // CRL check trust, so it must be the certificate that signed the leaf.
+
+        #[test]
+        fn test_revocation_issuer_is_the_certificate_that_signed_the_leaf() {
+            let pki = pki();
+            let chain = [
+                pki.leaf.0.clone(),
+                pki.intermediate.0.clone(),
+                pki.root.0.clone(),
+            ];
+            let issuer = revocation_issuer(&pki.leaf.0, &chain).unwrap();
+            assert_eq!(
+                issuer.to_der().unwrap(),
+                pki.intermediate.0.to_der().unwrap()
+            );
+        }
+
+        /// A chain carrying a forged issuer (same name, the forger's key):
+        /// were it the anchor, a response or CRL signed with that key would
+        /// report a revoked leaf as good.
+        #[test]
+        fn test_revocation_issuer_rejects_a_forged_issuer() {
+            let pki = pki();
+            let forged = issue("Test OCSP Intermediate", Role::Ca, None);
+            let chain = [pki.leaf.0.clone(), forged.0.clone()];
+            assert_eq!(
+                revocation_issuer(&pki.leaf.0, &chain),
+                Err("the issuer in the presented chain did not sign this certificate".to_string())
+            );
+        }
+
+        /// The forged certificate comes first, so the name match picks it;
+        /// the real issuer behind it is still found.
+        #[test]
+        fn test_revocation_issuer_finds_the_real_issuer_behind_a_forged_one() {
+            let pki = pki();
+            let forged = issue("Test OCSP Intermediate", Role::Ca, None);
+            let chain = [
+                pki.leaf.0.clone(),
+                forged.0.clone(),
+                pki.intermediate.0.clone(),
+            ];
+            let issuer = revocation_issuer(&pki.leaf.0, &chain).unwrap();
+            assert_eq!(
+                issuer.to_der().unwrap(),
+                pki.intermediate.0.to_der().unwrap()
+            );
+        }
     }
 
     #[test]

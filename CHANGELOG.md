@@ -22,6 +22,29 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   causes: an unreachable host under `--allow-unreachable`, and a host removed
   from the list.
 
+### Fixed
+
+- OCSP never gave a result for a certificate issued by an intermediate CA,
+  which is nearly every public certificate: each response was rejected with
+  "response signature verification failed", because its signature was checked
+  against the issuer as a trust anchor without allowing a non-self-signed
+  anchor. A certificate with a CRL still got a status from the CRL; one with
+  OCSP only (github.com's, for one) read `Unknown`, so a revoked certificate
+  of that kind was never reported. Broken since 2.0.2 (#194). Who may sign a
+  response is unchanged: the issuer, or a certificate it issued for OCSP
+  signing.
+
+### Security
+
+- OCSP and CRL checks accepted any certificate in the presented chain whose
+  name (or key identifier) matched the leaf's issuer as the issuer, without
+  checking that it had signed the leaf. A chain carrying a forged issuer could
+  then have a revoked certificate reported as good, through an OCSP response
+  or CRL signed with the forger's key and served over the plain-HTTP fetch.
+  The issuer must now verify the leaf's signature; otherwise the check reports
+  "the issuer in the presented chain did not sign this certificate" and the
+  status is `Unknown`.
+
 ## [3.2.0] - 2026-12-08
 
 Post-quantum monitoring: the Prometheus export now carries what `--scan`
