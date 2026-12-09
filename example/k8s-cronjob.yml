@@ -11,7 +11,7 @@
 # waiting for the schedule:
 #   kubectl create job tlschecker-now --from=cronjob/tlschecker
 #
-# Image tags follow the published scheme (semver, no `v` prefix): 3.2.0, 3.2, 3, latest.
+# Image tags follow the published scheme (semver, no `v` prefix): 3.2.1, 3.2, 3, latest.
 # Pin a specific version in production rather than tracking `latest`.
 #
 # Exit codes (see the README's "Status & exit codes"):
@@ -121,7 +121,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: tlschecker
-            image: josebovet/tlschecker:3.2.0
+            image: josebovet/tlschecker:3.2.1
             imagePullPolicy: IfNotPresent
             args:
             - "--hosts-file"
@@ -216,7 +216,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: tlschecker
-            image: josebovet/tlschecker:3.2.0
+            image: josebovet/tlschecker:3.2.1
             imagePullPolicy: IfNotPresent
             args:
             - "--hosts-file"
