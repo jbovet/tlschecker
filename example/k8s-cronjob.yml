@@ -6,7 +6,7 @@
 #   3. CronJob + Prometheus (comment) — push metrics to a Pushgateway instead of
 #                                       relying on the exit code.
 #
-# Image tags follow the published scheme (semver, no `v` prefix): 2.0.0, 2.0, 2, latest.
+# Image tags follow the published scheme (semver, no `v` prefix): 3.1.0, 3.1, 3, latest.
 # Pin a specific version in production rather than tracking `latest`.
 #
 # Exit codes (tlschecker 3 fails by default; see the README's "Status & exit codes"):
@@ -62,7 +62,7 @@ spec:
               type: RuntimeDefault
           containers:
           - name: tlschecker
-            image: josebovet/tlschecker:2.0.0
+            image: josebovet/tlschecker:3.1.0
             imagePullPolicy: IfNotPresent
             args: ["expired.badssl.com", "-o", "json"]
             securityContext:
@@ -100,7 +100,7 @@ spec:
 #           type: RuntimeDefault
 #       containers:
 #         - name: tlschecker
-#           image: josebovet/tlschecker:2.0.0
+#           image: josebovet/tlschecker:3.1.0
 #           imagePullPolicy: IfNotPresent
 #           args: ["expired.badssl.com", "-o", "json"]
 #           securityContext:
@@ -115,15 +115,19 @@ spec:
 # (e.g. tlschecker_verdict == 2). Each host is pushed under
 # instance="<host>" (or "<host>:<port>" off 443) and joined to labels via tlschecker_certificate_info.
 # --fail-on never: the metrics carry the certificate signal; the Job still fails
-# (exit 3) when hosts cannot be checked, e.g. broken egress. Replace the gateway
-# address with your own.
+# (exit 3) when hosts cannot be checked, e.g. broken egress. --scan (which
+# implies --grade) and --pq-check fill the example dashboard's grade and
+# post-quantum panels; --scan makes ~100 short handshakes per host, so keep
+# activeDeadlineSeconds above a run's duration. Replace the gateway address
+# with your own.
 # ---------------------------------------------------------------------------
 #           args:
 #             - "example.com"
 #             - "expired.badssl.com"
 #             - "--fail-on"
 #             - "never"
-#             - "--grade"
+#             - "--scan"
+#             - "--pq-check"
 #             - "--check-revocation"
 #             - "--prometheus"
 #             - "--prometheus-address"

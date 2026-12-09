@@ -45,6 +45,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hour, not by day; grade-score colours follow the letter bands. The default
   time range is 24 hours (was 90 days, whose 2-hour query step left the
   over-time panels empty until Prometheus had hours of history).
+- Example alert rules: `TLSCertExpiringSoon` (a fixed 15 days, which fired
+  for most of a short-lived certificate's life) is replaced by
+  `TLSHostWarning` on `tlschecker_verdict == 1`, whose expiry window follows
+  the certificate's lifetime like `TLSHostCritical`'s. A days-based SLO stays
+  available through `--min-validity` and `TLSCertBelowMinValidity`.
+- `example/k8s-cronjob.yml` pins the 3.1.0 image (was 2.0.0), and its
+  Prometheus pattern runs `--scan --pq-check` to fill the dashboard's grade
+  and post-quantum panels.
 
 ### Fixed
 
