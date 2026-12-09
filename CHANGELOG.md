@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-08
+
+Post-quantum monitoring: the Prometheus export now carries what `--scan`
+learns about post-quantum key exchange, so a dashboard can tell a host that
+cannot do post-quantum from one that accepts it but prefers a classical group.
+`--scan` says when a key exchange list may be incomplete, and finds TLS 1.3
+behind groups outside OpenSSL's default offer. The example dashboard, alert
+rules and Kubernetes CronJob are up to date, and `example/monitoring/` starts
+a local Prometheus and Grafana to try them. The command line changes only
+additively; JSON stays at `schema_version` 1.
+
 ### Added
 
 - Prometheus export of what `--scan` learns about post-quantum key exchange:
@@ -50,7 +61,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `TLSHostWarning` on `tlschecker_verdict == 1`, whose expiry window follows
   the certificate's lifetime like `TLSHostCritical`'s. A days-based SLO stays
   available through `--min-validity` and `TLSCertBelowMinValidity`.
-- `example/k8s-cronjob.yml` pins the 3.1.0 image (was 2.0.0), and its
+- `example/k8s-cronjob.yml` pins the 3.2.0 image (was 2.0.0), and its
   Prometheus pattern runs `--scan --pq-check` to fill the dashboard's grade
   and post-quantum panels.
 
@@ -69,6 +80,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   used an `issuer` label that only `tlschecker_certificate_info` carries, so
   they rendered "(issuer )", and `TLSCertExpired` printed a negative day count
   ("-5 days past expiry").
+
+### Breaking
+
+- Library only (the command line is not affected): `probe::ProtocolSupport`
+  has a new `key_exchanges_complete` field.
 
 ## [3.1.0] - 2026-12-07
 
@@ -442,7 +458,8 @@ scanning, and Certificate Transparency support.
 
 See the Git history for changes in 1.1.1 and earlier.
 
-[Unreleased]: https://github.com/jbovet/tlschecker/compare/v3.1.0...HEAD
+[Unreleased]: https://github.com/jbovet/tlschecker/compare/v3.2.0...HEAD
+[3.2.0]: https://github.com/jbovet/tlschecker/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/jbovet/tlschecker/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/jbovet/tlschecker/compare/v2.0.2...v3.0.0
 [2.0.1]: https://github.com/jbovet/tlschecker/compare/v2.0.0...v2.0.1
