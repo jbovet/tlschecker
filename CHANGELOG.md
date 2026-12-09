@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `example/k8s-cronjob.yml` reads its hosts from a `tlschecker-hosts`
+  ConfigMap (`--hosts-file`), so the list changes without touching the
+  CronJob. **The `tlschecker` CronJob now pushes to a Pushgateway with
+  `--fail-on never --allow-unreachable`**: a Critical certificate or one
+  unreachable host no longer fails the Job, which fails only when the check
+  itself is broken; alert in Prometheus instead. If you apply the old example
+  and alert on failed Jobs, switch to the new `tlschecker-exit-code` CronJob,
+  created suspended, which keeps the old behaviour. Both set `timeZone`,
+  `--connect-timeout`, a job-wide deadline sized for `--scan` and a single
+  retry (for exit 3 only); the metrics CronJob has no CPU limit.
+- `TLSCheckerStale` in `example/prometheus-alerts.yaml` names its other
+  causes: an unreachable host under `--allow-unreachable`, and a host removed
+  from the list.
+
 ## [3.2.0] - 2026-12-08
 
 Post-quantum monitoring: the Prometheus export now carries what `--scan`

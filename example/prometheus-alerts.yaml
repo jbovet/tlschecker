@@ -101,6 +101,11 @@ spec:
         # CronJob that stopped running while the Pushgateway keeps serving the
         # last (now stale) values. timestamp() of the metric would NOT work —
         # it advances on every scrape of the unchanged value.
+        # It is also the only signal for a single host that could not be
+        # checked when the CronJob runs with --allow-unreachable (as in
+        # k8s-cronjob.yml): such a host pushes nothing, so its old verdict
+        # stays in the gateway while the Job succeeds. It also fires for a host
+        # removed from the list, until its group is deleted from the gateway.
         - alert: TLSCheckerStale
           expr: time() - max by (instance) (push_time_seconds{job="tlschecker"}) > 129600
           for: 10m
@@ -108,7 +113,7 @@ spec:
             severity: warning
           annotations:
             summary: "tlschecker has not reported {{ $labels.instance }} in over 36h"
-            description: "No fresh push for {{ $labels.instance }}. The certificate dashboards may be showing stale data; check the CronJob."
+            description: "No fresh push for {{ $labels.instance }}: the CronJob stopped running, it could not check this host (with --allow-unreachable the Job still succeeds; see its logs), or the host was removed from the list (delete its group: DELETE /metrics/job/tlschecker/instance/{{ $labels.instance }} on the Pushgateway). The dashboards show its last pushed values."
 
         # push_failure_time_seconds > push_time_seconds means the most recent
         # Pushgateway interaction for this group was a failure.
