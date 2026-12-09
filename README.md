@@ -582,11 +582,13 @@ tlschecker_post_quantum_browser_group_supported == 1 and on(instance) tlschecker
 
 `--scan` also exports `tlschecker_key_exchange_accepted` (`1`) for each key exchange the server accepts, labelled `protocol_version` (`TLSv1.2`/`TLSv1.3`), `key_exchange` (e.g. `ECDHE x25519`) and `post_quantum` (`true`/`false`). It is bounded by the groups the scan offers — a few series per host in practice, about 50 at most. `--require-pq` needs no metric of its own: it raises a classical key exchange to a warning in `tlschecker_verdict`.
 
-Descriptive, changeable metadata therefore lives on a dedicated info metric, `tlschecker_certificate_info` (constant value `1`), with labels `cipher`, `cipher_protocol_version`, `issuer`, `grade` (`N/A` when grading did not run) and `key_exchange` (e.g. `X25519MLKEM768 (post-quantum)`, `N/A` when unknown). Join it to the numeric metrics on `instance` in your queries, e.g.:
+Descriptive, changeable metadata therefore lives on a dedicated info metric, `tlschecker_certificate_info` (constant value `1`), with labels `cipher`, `cipher_protocol_version`, `issuer` (the issuer's organization, else its common name, as in the summary table), `grade` (`N/A` when grading did not run) and `key_exchange` (e.g. `X25519MLKEM768 (post-quantum)`, `N/A` when unknown). Join it to the numeric metrics on `instance` in your queries, e.g.:
 
 ```promql
 tlschecker_days_before_expired * on(instance) group_left(grade, issuer) tlschecker_certificate_info
 ```
+
+To try the export locally, [`example/monitoring/`](example/monitoring/) starts a Pushgateway, Prometheus and Grafana with the [example dashboard](example/grafana-dashboard.json) provisioned (`docker compose up -d`, then push to `http://localhost:9091`).
 
 ### Connection Timeout
 

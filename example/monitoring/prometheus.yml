@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: pushgateway
+    # Keep the job/instance labels tlschecker pushed (job="tlschecker",
+    # instance="<host>[:port]") instead of overwriting them with the
+    # gateway's own scrape target. Every dashboard query relies on them.
+    honor_labels: true
+    static_configs:
+      - targets: ["pushgateway:9091"]

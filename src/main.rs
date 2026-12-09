@@ -547,8 +547,9 @@ fn key_exchange_text(cipher: &tlschecker::Cipher) -> String {
 }
 
 /// The issuer to show in one cell: its organization, else its common name
-/// (many private and test CAs set only a CN), else `-`.
-fn issuer_name(issuer: &tlschecker::Issuer) -> &str {
+/// (many private and test CAs set only a CN), else `-`. Also the `issuer`
+/// label of the Prometheus info metric, so the two never disagree.
+pub(crate) fn issuer_name(issuer: &tlschecker::Issuer) -> &str {
     [&issuer.organization, &issuer.common_name]
         .into_iter()
         .find(|v| !v.is_empty() && v.as_str() != "None")
