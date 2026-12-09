@@ -6,6 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.2.1] - 2026-12-09
+
+Revocation checking works again over OCSP. From 2.0.2 to 3.2.0 every OCSP
+response about a certificate issued by an intermediate CA was rejected, so a
+certificate with no CRL read `unknown` and a revoked one was never reported.
+After upgrading, such a certificate's revocation status can change from
+`unknown` to `good`, or, if it is revoked, to a Critical `revoked` finding
+that makes the run exit 1. This release also stops a forged issuer in the
+presented chain from vouching for a revoked certificate (see Security). The
+Kubernetes example reads its hosts from a ConfigMap and alerts through
+Prometheus. The command line, the JSON (still `schema_version` 1) and the
+Prometheus metrics are unchanged.
+
 ### Changed
 
 - `example/k8s-cronjob.yml` reads its hosts from a `tlschecker-hosts`
@@ -21,6 +34,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `TLSCheckerStale` in `example/prometheus-alerts.yaml` names its other
   causes: an unreachable host under `--allow-unreachable`, and a host removed
   from the list.
+- `example/k8s-cronjob.yml` pins the 3.2.1 image, the first whose
+  `--check-revocation` gets results from OCSP.
+- `serde` 1.0.230 replaces 1.0.229, which was yanked from crates.io (#245).
+- The example monitoring environment runs Grafana 13.4.0 (#247).
+- The Docker image is built with the `docker/dockerfile:1.29` frontend (#170).
 
 ### Fixed
 
@@ -497,7 +515,8 @@ scanning, and Certificate Transparency support.
 
 See the Git history for changes in 1.1.1 and earlier.
 
-[Unreleased]: https://github.com/jbovet/tlschecker/compare/v3.2.0...HEAD
+[Unreleased]: https://github.com/jbovet/tlschecker/compare/v3.2.1...HEAD
+[3.2.1]: https://github.com/jbovet/tlschecker/compare/v3.2.0...v3.2.1
 [3.2.0]: https://github.com/jbovet/tlschecker/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/jbovet/tlschecker/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/jbovet/tlschecker/compare/v2.0.2...v3.0.0
