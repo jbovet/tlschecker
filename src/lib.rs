@@ -1088,18 +1088,10 @@ fn scan_accepts_weak_cipher(scan: &probe::TlsScan) -> bool {
         .any(|p| p.supported && p.ciphers.iter().any(|c| is_weak_cipher(c)))
 }
 
-/// The key exchanges the scan found the server accepting, across versions.
-fn accepted_key_exchanges(scan: &probe::TlsScan) -> impl Iterator<Item = &kex::KeyExchange> {
-    scan.protocols
-        .iter()
-        .filter(|p| p.supported)
-        .filter_map(|p| p.key_exchanges.as_deref())
-        .flatten()
-}
-
 /// Returns true if the scan shows the server accepting any weak key exchange.
 fn scan_accepts_weak_key_exchange(scan: &probe::TlsScan) -> bool {
-    accepted_key_exchanges(scan).any(|k| k.weakness().is_some())
+    scan.accepted_key_exchanges()
+        .any(|k| k.weakness().is_some())
 }
 
 /// What a scan says about a classical connection's way to post-quantum key
@@ -1107,8 +1099,15 @@ fn scan_accepts_weak_key_exchange(scan: &probe::TlsScan) -> bool {
 /// to change), or only groups browsers do not offer (a group to enable).
 /// `None` when the scan found no post-quantum group.
 fn scanned_pq_hint(scan: &probe::TlsScan) -> Option<String> {
+    if scan.browser_pq_group_supported() == Some(true) {
+        return Some(format!(
+            "the server also accepts {} but prefers the classical group",
+            kex::BROWSER_PQ_GROUP
+        ));
+    }
     let mut accepted_pq: Vec<&str> = Vec::new();
-    for group in accepted_key_exchanges(scan)
+    for group in scan
+        .accepted_key_exchanges()
         .filter(|k| k.is_post_quantum())
         .filter_map(|k| k.group.as_deref())
     {
@@ -1116,19 +1115,13 @@ fn scanned_pq_hint(scan: &probe::TlsScan) -> Option<String> {
             accepted_pq.push(group);
         }
     }
-    if accepted_pq.contains(&kex::BROWSER_PQ_GROUP) {
-        Some(format!(
-            "the server also accepts {} but prefers the classical group",
-            kex::BROWSER_PQ_GROUP
-        ))
-    } else if !accepted_pq.is_empty() {
-        Some(format!(
+    // An unnamed post-quantum group cannot be named in the hint.
+    (!accepted_pq.is_empty()).then(|| {
+        format!(
             "the server also accepts {}, which browsers do not offer",
             accepted_pq.join(", ")
-        ))
-    } else {
-        None
-    }
+        )
+    })
 }
 
 /// Derives security warnings from the connection that was actually
@@ -1222,7 +1215,7 @@ pub fn analyze_scan(scan: &probe::TlsScan) -> Vec<SecurityWarning> {
 
     // The same weak group can be accepted at TLS 1.2 and 1.3: report it once.
     let mut weak_kex: Vec<String> = Vec::new();
-    for kex in accepted_key_exchanges(scan) {
+    for kex in scan.accepted_key_exchanges() {
         let Some(reason) = kex.weakness() else {
             continue;
         };
@@ -2263,6 +2256,53 @@ impl TLS {
             message.push_str(&hint);
         }
         warnings.push(SecurityWarning::ClassicalKeyExchange(message));
+    }
+
+    /// Whether the server accepts a post-quantum key exchange, from both the
+    /// negotiated connection and the scan: `Some(true)` when the connection
+    /// negotiated one (which proves it, whatever the scan missed), otherwise
+    /// [`probe::TlsScan::post_quantum_supported`]. `None` without a scan,
+    /// unless the connection was post-quantum.
+    pub fn accepts_post_quantum(&self) -> Option<bool> {
+        self.pq_accepted(|_| true, probe::TlsScan::post_quantum_supported)
+    }
+
+    /// Like [`TLS::accepts_post_quantum`], for [`kex::BROWSER_PQ_GROUP`] only
+    /// ([`probe::TlsScan::browser_pq_group_supported`]).
+    pub fn accepts_browser_pq_group(&self) -> Option<bool> {
+        self.pq_accepted(
+            |k| k.group.as_deref() == Some(kex::BROWSER_PQ_GROUP),
+            probe::TlsScan::browser_pq_group_supported,
+        )
+    }
+
+    /// The negotiated key exchange when it is post-quantum and `matches`,
+    /// else what `scanned` reads from the scan, unless the scan's "no" rests
+    /// on TLS 1.3 being unsupported while the connection used it: then a
+    /// probe got no answer, and it proves nothing.
+    fn pq_accepted(
+        &self,
+        matches: impl Fn(&kex::KeyExchange) -> bool,
+        scanned: impl Fn(&probe::TlsScan) -> Option<bool>,
+    ) -> Option<bool> {
+        let negotiated = self
+            .cipher
+            .key_exchange
+            .as_ref()
+            .is_some_and(|k| k.is_post_quantum() && matches(k));
+        if negotiated {
+            return Some(true);
+        }
+        let scan = self.scan.as_ref()?;
+        let tls13_missed = self.cipher.version == "TLSv1.3"
+            && !scan
+                .protocols
+                .iter()
+                .any(|p| p.version == probe::ProtoVersion::Tls1_3 && p.supported);
+        match scanned(scan) {
+            Some(false) if tls13_missed => None,
+            answer => answer,
+        }
     }
 
     /// Incorporates the outcome of [`ct::check_ct_status`].
@@ -5138,6 +5178,7 @@ mod tests {
             supported,
             ciphers: ciphers.iter().map(|s| s.to_string()).collect(),
             key_exchanges: None,
+            key_exchanges_complete: false,
         }
     }
 
@@ -5352,8 +5393,10 @@ mod tests {
     ) -> crate::probe::TlsScan {
         let mut v12 = proto(ProtoVersion::Tls1_2, true, &["ECDHE-RSA-AES256-GCM-SHA384"]);
         v12.key_exchanges = Some(tls12);
+        v12.key_exchanges_complete = true;
         let mut v13 = proto(ProtoVersion::Tls1_3, true, &["TLS_AES_256_GCM_SHA384"]);
         v13.key_exchanges = Some(tls13);
+        v13.key_exchanges_complete = true;
         crate::probe::TlsScan {
             protocols: vec![v12, v13],
         }
@@ -5487,6 +5530,60 @@ mod tests {
             vec![kex(Ecdhe, Some("x25519"), Some(253))],
         ));
         assert!(message.ends_with("future quantum computer"), "{message}");
+
+        // A post-quantum group without a name cannot be named: no hint
+        // rather than an empty list.
+        let message = classical(kex_scan(vec![], vec![kex(MlKem, None, None)]));
+        assert!(message.ends_with("future quantum computer"), "{message}");
+    }
+
+    #[test]
+    fn test_accepts_post_quantum_counts_the_negotiated_key_exchange() {
+        use crate::kex::KexMethod::{Ecdhe, MlKem};
+        let both = |tls: &TLS| (tls.accepts_post_quantum(), tls.accepts_browser_pq_group());
+
+        // Negotiated X25519MLKEM768 (the test default) proves both, scan or not,
+        // even where the scan missed it.
+        let mut tls = make_test_tls();
+        assert_eq!(both(&tls), (Some(true), Some(true)));
+        tls.scan = Some(kex_scan(
+            vec![],
+            vec![kex(Ecdhe, Some("x25519"), Some(253))],
+        ));
+        assert_eq!(both(&tls), (Some(true), Some(true)));
+
+        // A non-browser group proves only the first; the scan answers the other.
+        tls.cipher.key_exchange = Some(kex(MlKem, Some("SecP384r1MLKEM1024"), None));
+        assert_eq!(
+            both(&tls),
+            (
+                Some(true),
+                tls.scan.as_ref().unwrap().browser_pq_group_supported()
+            )
+        );
+
+        // Classical: the scan alone, and nothing without one.
+        tls.cipher.key_exchange = Some(kex(Ecdhe, Some("x25519"), Some(253)));
+        tls.scan = Some(kex_scan(
+            vec![],
+            vec![kex(MlKem, Some("X25519MLKEM768"), None)],
+        ));
+        assert_eq!(both(&tls), (Some(true), Some(true)));
+        tls.scan = None;
+        assert_eq!(both(&tls), (None, None));
+
+        // The scan's TLS 1.3 probes got no answer although the connection
+        // used TLS 1.3 (the test default): its "no" proves nothing.
+        let mut scan = kex_scan(vec![kex(Ecdhe, Some("x25519"), Some(253))], vec![]);
+        scan.protocols[1].supported = false;
+        scan.protocols[1].key_exchanges = None;
+        scan.protocols[1].key_exchanges_complete = false;
+        tls.scan = Some(scan.clone());
+        assert_eq!(both(&tls), (None, None));
+        // Over TLS 1.2 the same scan is a definite no (on a build with ML-KEM).
+        tls.cipher.version = "TLSv1.2".to_string();
+        let no = cfg!(ossl350).then_some(false);
+        assert_eq!(both(&tls), (no, no));
     }
 
     #[test]

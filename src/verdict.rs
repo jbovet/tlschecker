@@ -1099,6 +1099,7 @@ mod tests {
                     supported: true,
                     ciphers: ciphers.iter().map(|c| c.to_string()).collect(),
                     key_exchanges: None,
+                    key_exchanges_complete: false,
                 }],
             }
         }

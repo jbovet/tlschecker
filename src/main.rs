@@ -768,16 +768,25 @@ impl Formatter for TextFormat {
                 let enumerated: Vec<_> = scan
                     .protocols
                     .iter()
-                    .filter_map(|p| Some((p.version, p.key_exchanges.as_ref()?)))
+                    .filter_map(|p| {
+                        Some((
+                            p.version,
+                            p.key_exchanges_complete,
+                            p.key_exchanges.as_ref()?,
+                        ))
+                    })
                     .collect();
                 if !enumerated.is_empty() {
                     writeln!(output, "\nSupported Key Exchanges:").unwrap();
-                    for (version, kexes) in enumerated {
+                    for (version, complete, kexes) in enumerated {
+                        // A probe got no answer: what is listed is accepted,
+                        // but the list may be missing some.
+                        let partial = if complete { "" } else { " (may be incomplete)" };
                         if kexes.is_empty() {
-                            writeln!(output, "  {version}: none identified").unwrap();
+                            writeln!(output, "  {version}: none identified{partial}").unwrap();
                             continue;
                         }
-                        writeln!(output, "  {version}:").unwrap();
+                        writeln!(output, "  {version}:{partial}").unwrap();
                         for kex in kexes {
                             let weak = if kex.weakness().is_some() {
                                 " (weak)"
@@ -3168,6 +3177,7 @@ pub(crate) mod tests {
                     supported: true,
                     ciphers: vec!["TLS_AES_256_GCM_SHA384".to_string()],
                     key_exchanges: None,
+                    key_exchanges_complete: false,
                 },
                 tlschecker::probe::ProtocolSupport {
                     version: tlschecker::probe::ProtoVersion::Tls1_0,
@@ -3175,6 +3185,7 @@ pub(crate) mod tests {
                     supported: false,
                     ciphers: vec![],
                     key_exchanges: None,
+                    key_exchanges_complete: false,
                 },
                 tlschecker::probe::ProtocolSupport {
                     version: tlschecker::probe::ProtoVersion::Ssl3,
@@ -3182,6 +3193,7 @@ pub(crate) mod tests {
                     supported: false,
                     ciphers: vec![],
                     key_exchanges: None,
+                    key_exchanges_complete: false,
                 },
             ],
         });
@@ -3205,6 +3217,7 @@ pub(crate) mod tests {
             supported: true,
             ciphers: vec![],
             key_exchanges,
+            key_exchanges_complete: true,
         };
         let mut tls_entry = make_test_tls();
         tls_entry.scan = Some(TlsScan {
@@ -3239,6 +3252,8 @@ pub(crate) mod tests {
         );
         // A version that was not enumerated is left out, not listed as empty.
         assert!(!text.contains("TLSv1.1:\n"), "{text}");
+        // Every listing here is complete: no caveat.
+        assert!(!text.contains("may be incomplete"), "{text}");
 
         let v: serde_json::Value = serde_json::from_str(&JsonFormat.format(&reports)).unwrap();
         let protocols = &v["results"][0]["scan"]["protocols"];
@@ -3254,6 +3269,35 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(protocols[2]["key_exchanges"][0]["post_quantum"], true);
+        assert!(protocols[0]["key_exchanges_complete"].is_null());
+        assert_eq!(protocols[2]["key_exchanges_complete"], true);
+
+        // A listing cut short says so, in text and JSON.
+        let mut tls_entry = make_test_tls();
+        let mut cut = proto(
+            ProtoVersion::Tls1_3,
+            Some(vec![KeyExchange {
+                method: KexMethod::Ecdhe,
+                group: Some("x25519".to_string()),
+                bits: Some(253),
+            }]),
+        );
+        cut.key_exchanges_complete = false;
+        tls_entry.scan = Some(TlsScan {
+            protocols: vec![cut],
+        });
+        // `reports` is shadowed above; this is the module's helper.
+        let cut_short = self::reports(vec![tls_entry]);
+        let text = TextFormat.format(&cut_short);
+        assert!(
+            text.contains("  TLSv1.3: (may be incomplete)\n    - ECDHE x25519\n"),
+            "{text}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&JsonFormat.format(&cut_short)).unwrap();
+        assert_eq!(
+            v["results"][0]["scan"]["protocols"][0]["key_exchanges_complete"],
+            false
+        );
     }
 
     #[test]
@@ -3266,6 +3310,7 @@ pub(crate) mod tests {
                 supported: true,
                 ciphers: vec!["ECDHE-RSA-AES256-GCM-SHA384".to_string()],
                 key_exchanges: None,
+                key_exchanges_complete: false,
             }],
         });
         let output = JsonFormat.format(&reports(vec![tls_entry]));

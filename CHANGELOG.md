@@ -6,6 +6,37 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Prometheus export of what `--scan` learns about post-quantum key exchange:
+  `tlschecker_post_quantum_supported` and
+  `tlschecker_post_quantum_browser_group_supported` (`X25519MLKEM768`) are `1`
+  or `0`, and absent when TLS 1.3 groups were not enumerated, cut short or
+  none were identified, or when the linked OpenSSL has no ML-KEM; with the negotiated
+  `tlschecker_post_quantum_key_exchange` they tell "cannot do post-quantum"
+  from "accepts it but prefers a classical group".
+  `tlschecker_key_exchange_accepted{protocol_version, key_exchange, post_quantum}`
+  is `1` per accepted key exchange.
+- `--scan` says whether each key exchange list is complete: JSON
+  `scan.protocols[].key_exchanges_complete` (`null` when not enumerated), and
+  "(may be incomplete)" in the text output and the dashboard. A list is
+  complete when the server refused the rest of the offer with a TLS alert; a
+  probe that gets no answer is retried once, and if it still gets none the
+  list keeps what was found but no longer passes for the whole truth.
+- Library: `ProtocolSupport::key_exchanges_complete`,
+  `TlsScan::accepted_key_exchanges`,
+  `TlsScan::accepted_key_exchanges_by_version`, `TlsScan::post_quantum_supported`,
+  `TlsScan::browser_pq_group_supported`, `TLS::accepts_post_quantum` and
+  `TLS::accepts_browser_pq_group`.
+
+### Fixed
+
+- `--scan` reported TLS 1.3 as unsupported, with no ciphers or key exchanges,
+  for a server that accepts TLS 1.3 only with groups outside OpenSSL's default
+  offer (`SecP384r1MLKEM1024`, a pure ML-KEM group, a brainpool curve). The
+  TLS 1.3 probe now retries with every candidate group, as the connection
+  itself already did.
+
 ## [3.1.0] - 2026-12-07
 
 Weak and pre-post-quantum cryptography: weak keys and weak key exchanges are
