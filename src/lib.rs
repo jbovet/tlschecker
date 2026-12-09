@@ -7,6 +7,7 @@
 //! - Checking certificate revocation status via OCSP and CRL
 //! - Detecting self-signed certificates
 //! - Extracting certificate chain information
+//! - Assessing one overall status per host ([`verdict::assess`])
 //!
 //! # Example
 //!
@@ -29,8 +30,24 @@ pub mod certext;
 pub mod ct;
 mod der;
 pub mod grading;
+pub mod kex;
 pub mod probe;
 pub mod sct;
+pub mod verdict;
+
+/// Formats a Unix timestamp (seconds) as an RFC 3339 UTC string, e.g.
+/// `2026-10-25T19:19:58Z`, without a date/time dependency. Pairs with the
+/// `*_unix` fields of [`CertificateInfo`] and [`Chain`].
+///
+/// # Example
+///
+/// ```
+/// assert_eq!(tlschecker::rfc3339_from_unix(0), "1970-01-01T00:00:00Z");
+/// assert_eq!(tlschecker::rfc3339_from_unix(1_700_000_000), "2023-11-14T22:13:20Z");
+/// ```
+pub fn rfc3339_from_unix(secs: i64) -> String {
+    sct::format_unix_secs(secs)
+}
 
 use std::collections::HashMap;
 use std::fmt::Debug;
@@ -113,10 +130,11 @@ pub enum SecurityWarning {
     HostnameMismatch(String),
     /// An intermediate certificate in the chain has expired or is expiring soon
     ExpiringIntermediate(String),
-    /// The server supports an obsolete or deprecated TLS protocol version
-    /// (discovered via `--scan`)
+    /// An obsolete or deprecated TLS protocol version: negotiated on the
+    /// connection, or (with `--scan`) supported by the server
     WeakProtocol(String),
-    /// The server accepts a weak cipher suite (discovered via `--scan`)
+    /// A weak cipher suite: negotiated on the connection, or (with `--scan`)
+    /// accepted by the server
     WeakCipher(String),
     /// The presented certificate was not found in any public Certificate
     /// Transparency log (discovered via `--ct-check`)
@@ -124,12 +142,49 @@ pub enum SecurityWarning {
     /// The certificate chain did not build to a trusted system root
     Untrusted(String),
     /// The certificate deviates from issuance best practice (e.g. CA:TRUE on a
-    /// leaf, missing serverAuth EKU, over-long validity). Informational — it
-    /// does not affect the grade.
+    /// leaf, missing serverAuth EKU, over-long validity). Does not affect the
+    /// grade.
     CertificateMisissuance(String),
     /// A link in the presented chain is not cryptographically signed by the
-    /// certificate that follows it. Informational — it does not affect the grade.
+    /// certificate that follows it. Caps the grade at C.
     InvalidChainSignature(String),
+    /// The leaf or an intermediate certificate has a public key too small to
+    /// be safe (RSA/DSA below [`MIN_RSA_KEY_BITS`], EC below
+    /// [`MIN_EC_KEY_BITS`]). Caps the grade at C.
+    WeakKey(String),
+    /// The negotiated key exchange is too small to be safe: a DHE group below
+    /// [`kex::MIN_DHE_BITS`] or an ECDHE curve below [`MIN_EC_KEY_BITS`]
+    /// ([`kex::KeyExchange::weakness`]). Caps the grade at C.
+    WeakKeyExchange(String),
+    /// The negotiated key exchange is classical, not post-quantum (only with
+    /// `--pq-check`, via [`TLS::apply_pq_check`]). Informational: does not
+    /// affect the grade.
+    ClassicalKeyExchange(String),
+}
+
+impl SecurityWarning {
+    /// The human-readable detail every variant carries.
+    ///
+    /// The variant's display label and severity come from
+    /// [`verdict::classify`] / [`verdict::FindingCode::label`].
+    pub fn message(&self) -> &str {
+        match self {
+            SecurityWarning::WeakSignatureAlgorithm(msg)
+            | SecurityWarning::IncompleteChain(msg)
+            | SecurityWarning::InvalidChainOrder(msg)
+            | SecurityWarning::HostnameMismatch(msg)
+            | SecurityWarning::ExpiringIntermediate(msg)
+            | SecurityWarning::WeakProtocol(msg)
+            | SecurityWarning::WeakCipher(msg)
+            | SecurityWarning::NotInCertificateTransparency(msg)
+            | SecurityWarning::Untrusted(msg)
+            | SecurityWarning::CertificateMisissuance(msg)
+            | SecurityWarning::InvalidChainSignature(msg)
+            | SecurityWarning::WeakKey(msg)
+            | SecurityWarning::WeakKeyExchange(msg)
+            | SecurityWarning::ClassicalKeyExchange(msg) => msg,
+        }
+    }
 }
 
 /// Represents a certificate in the certificate chain.
@@ -146,8 +201,35 @@ pub struct Chain {
     pub valid_from: String,
     /// Certificate expiration date
     pub valid_to: String,
+    /// Validity start as a Unix timestamp (seconds; 0 if it could not be
+    /// computed)
+    #[serde(default)]
+    pub valid_from_unix: i64,
+    /// Expiration as a Unix timestamp (seconds; 0 if it could not be computed)
+    #[serde(default)]
+    pub valid_to_unix: i64,
     /// Signature algorithm used by the certificate
     pub signature_algorithm: String,
+    /// Public key algorithm, named as [`CertificateInfo::cert_key_algorithm`]
+    /// names the leaf's (e.g. `"RSA"`, `"EC"`); `"Unknown"` when the key
+    /// could not be read.
+    #[serde(default)]
+    pub key_algorithm: String,
+    /// Public key size in bits; 0 when the key could not be read.
+    #[serde(default)]
+    pub key_bits: u32,
+}
+
+impl Chain {
+    /// The public key for display, e.g. `"RSA 1024-bit"`; `"unknown"` when
+    /// the key could not be read.
+    pub fn key_label(&self) -> String {
+        if self.key_bits == 0 {
+            "unknown".to_string()
+        } else {
+            format!("{} {}-bit", self.key_algorithm, self.key_bits)
+        }
+    }
 }
 
 /// Complete TLS connection information including cipher and certificate details.
@@ -196,6 +278,10 @@ pub struct Cipher {
     /// or `None` if the server did not select one.
     #[serde(default)]
     pub alpn: Option<String>,
+    /// The negotiated key exchange (group, method, size), or `None` when it
+    /// could not be determined. See [`kex`].
+    #[serde(default)]
+    pub key_exchange: Option<kex::KeyExchange>,
 }
 
 /// Comprehensive X.509 certificate information.
@@ -397,6 +483,8 @@ pub fn find_issuer_cert<'a>(cert: &X509Ref, chain: &'a [X509]) -> Option<&'a X50
 ///
 /// Checks for:
 /// - Weak signature algorithms (SHA1, MD5)
+/// - Weak public keys in the leaf and intermediates (see [`MIN_RSA_KEY_BITS`]
+///   and [`MIN_EC_KEY_BITS`])
 /// - Chain completeness
 /// - Chain ordering
 ///
@@ -420,19 +508,34 @@ pub fn analyze_certificate_chain(cert: &X509, chain: &[X509]) -> Vec<SecurityWar
         )));
     }
 
+    // The leaf has checks of its own; the per-certificate checks below look
+    // at the intermediates only (no leaf, no self-signed root, each once).
+    let intermediates = presented_intermediates(cert, chain);
+
     // Check for weak algorithms in the chain
-    for chain_cert in chain.iter() {
+    for chain_cert in &intermediates {
         let chain_sig_alg = chain_cert.signature_algorithm().object().to_string();
         if is_weak_algorithm(&chain_sig_alg) {
-            let subject = chain_cert
-                .subject_name()
-                .entries_by_nid(Nid::COMMONNAME)
-                .next()
-                .and_then(|e| e.data().to_string().ok())
-                .unwrap_or_else(|| "Unknown".to_string());
             warnings.push(SecurityWarning::WeakSignatureAlgorithm(format!(
                 "Chain certificate '{}' uses weak signature algorithm: {}",
-                subject, chain_sig_alg
+                subject_display_name(chain_cert),
+                chain_sig_alg
+            )));
+        }
+    }
+
+    // Check for public keys too small to be safe: the leaf (self-signed or
+    // not), then every presented intermediate.
+    if let Some(reason) = weak_key_reason(cert) {
+        warnings.push(SecurityWarning::WeakKey(format!(
+            "Certificate uses a weak {reason}"
+        )));
+    }
+    for chain_cert in &intermediates {
+        if let Some(reason) = weak_key_reason(chain_cert) {
+            warnings.push(SecurityWarning::WeakKey(format!(
+                "Intermediate certificate '{}' uses a weak {reason}",
+                subject_display_name(chain_cert)
             )));
         }
     }
@@ -458,28 +561,9 @@ pub fn analyze_certificate_chain(cert: &X509, chain: &[X509]) -> Vec<SecurityWar
     }
 
     // Check for intermediate certificates that have expired or are expiring soon.
-    // The leaf is reported separately via `is_expired`, and self-signed roots are
-    // skipped (clients ship their own trusted roots, so a presented root's expiry
-    // is not actionable).
-    let leaf_der = cert.to_der().ok();
-    for chain_cert in chain.iter() {
-        // Skip the leaf itself (its expiry is reported separately via
-        // `is_expired`). Compare as `Option`s so that if serialization fails the
-        // matching `None == None` still skips the leaf rather than analysing it
-        // a second time.
-        let chain_der = chain_cert.to_der().ok();
-        if chain_der == leaf_der {
-            continue;
-        }
-        if is_self_signed_certificate(chain_cert) {
-            continue; // skip roots
-        }
-        let subject = chain_cert
-            .subject_name()
-            .entries_by_nid(Nid::COMMONNAME)
-            .next()
-            .and_then(|e| e.data().to_string().ok())
-            .unwrap_or_else(|| "Unknown".to_string());
+    // The leaf's expiry is reported separately via `is_expired`.
+    for chain_cert in &intermediates {
+        let subject = subject_display_name(chain_cert);
 
         if has_expired(chain_cert.not_after()) {
             warnings.push(SecurityWarning::ExpiringIntermediate(format!(
@@ -821,6 +905,140 @@ fn matches_dns_name(pattern: &str, hostname: &str) -> bool {
     }
 }
 
+/// Smallest RSA or DSA key, in bits, that is not reported as
+/// [`SecurityWarning::WeakKey`].
+///
+/// 2048 bits is the CA/Browser Forum Baseline Requirements minimum and NIST's
+/// floor for keys in use (SP 800-131A); 1024-bit keys were disallowed in 2013.
+pub const MIN_RSA_KEY_BITS: u32 = 2048;
+
+/// Smallest elliptic-curve key, in bits, that is not reported as
+/// [`SecurityWarning::WeakKey`].
+///
+/// 224 bits matches the 112-bit security floor of [`MIN_RSA_KEY_BITS`]; it
+/// rules out the 160/192-bit curves, which no browser accepts.
+pub const MIN_EC_KEY_BITS: u32 = 224;
+
+/// Describes a certificate's public key when it is too small to be safe, e.g.
+/// `"RSA 1024-bit key (minimum 2048)"`; `None` when it is large enough.
+///
+/// Only RSA, RSA-PSS, DSA and EC keys have a size to judge. Ed25519/Ed448 are
+/// fixed-strength curves and anything else (including post-quantum
+/// signature keys) is not assessed, so neither is ever reported as weak.
+fn weak_key_reason(cert: &X509Ref) -> Option<String> {
+    use openssl::pkey::Id;
+
+    let key = cert.public_key().ok()?;
+    let (name, min) = match key.id() {
+        Id::RSA | Id::RSA_PSS => ("RSA", MIN_RSA_KEY_BITS),
+        Id::DSA => ("DSA", MIN_RSA_KEY_BITS),
+        Id::EC => ("EC", MIN_EC_KEY_BITS),
+        _ => return None,
+    };
+    let bits = key.bits();
+    (bits < min).then(|| format!("{name} {bits}-bit key (minimum {min})"))
+}
+
+/// Names a public key algorithm for display, as
+/// [`CertificateInfo::cert_key_algorithm`] and [`Chain::key_algorithm`]
+/// report it: `"RSA"`, `"RSA-PSS"`, `"EC"`, `"DSA"`, `"DH"`, `"ED25519"`,
+/// `"ED448"`, or `"Unknown"` for anything else.
+fn key_algorithm_name(id: openssl::pkey::Id) -> String {
+    use openssl::pkey::Id;
+
+    match id {
+        Id::RSA => "RSA",
+        Id::RSA_PSS => "RSA-PSS",
+        Id::EC => "EC",
+        Id::DSA => "DSA",
+        Id::DH => "DH",
+        Id::ED25519 => "ED25519",
+        Id::ED448 => "ED448",
+        _ => "Unknown",
+    }
+    .to_string()
+}
+
+/// Describes one presented certificate for [`CertificateInfo::chain`],
+/// including its public key, so a weak link can be found in the listing.
+fn chain_entry(cert: &X509Ref) -> Chain {
+    let (key_algorithm, key_bits) = match cert.public_key() {
+        Ok(key) => (key_algorithm_name(key.id()), key.bits()),
+        Err(_) => ("Unknown".to_string(), 0),
+    };
+    Chain {
+        subject: from_entries(cert.subject_name().entries_by_nid(Nid::COMMONNAME)),
+        valid_to: cert.not_after().to_string(),
+        valid_from: cert.not_before().to_string(),
+        valid_from_unix: asn1_time_to_unix(cert.not_before()),
+        valid_to_unix: asn1_time_to_unix(cert.not_after()),
+        issuer: from_entries(cert.issuer_name().entries_by_nid(Nid::COMMONNAME)),
+        signature_algorithm: cert.signature_algorithm().object().to_string(),
+        key_algorithm,
+        key_bits,
+    }
+}
+
+/// Names a certificate in warning messages: its subject Common Name or, for
+/// one without a CN (common among older CAs, named by O/OU only), its whole
+/// subject DN in DER order, e.g. `C=US, O=VeriSign, Inc., OU=Class 3 Public
+/// Primary Certification Authority`. `"Unknown"` when the subject is empty.
+fn subject_display_name(cert: &X509Ref) -> String {
+    let name = cert.subject_name();
+    if let Some(cn) = name
+        .entries_by_nid(Nid::COMMONNAME)
+        .next()
+        .and_then(|e| e.data().to_string().ok())
+    {
+        return cn;
+    }
+    let dn: Vec<String> = name
+        .entries()
+        .filter_map(|e| {
+            let key = e.object().nid().short_name().ok()?;
+            let value = e.data().to_string().ok()?;
+            Some(format!("{key}={value}"))
+        })
+        .collect();
+    if dn.is_empty() {
+        "Unknown".to_string()
+    } else {
+        dn.join(", ")
+    }
+}
+
+/// The presented intermediates: every certificate in `chain` except the leaf
+/// `cert` and self-signed roots, each once, in the order presented.
+///
+/// These are what a client validates through. The leaf has checks of its
+/// own, and a self-signed root the server sends is not what clients rely on:
+/// they use their own copy of the trust anchor, so its signature, key and
+/// expiry are not actionable. A certificate sent twice, a common
+/// misconfiguration, is returned once so it is not reported twice.
+fn presented_intermediates<'a>(cert: &X509Ref, chain: &'a [X509]) -> Vec<&'a X509> {
+    // Compare DER as `Option`s so that if serialization fails, the matching
+    // `None == None` still skips the leaf rather than analysing it again.
+    let leaf_der = cert.to_der().ok();
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    chain
+        .iter()
+        .filter(|chain_cert| {
+            let der = chain_cert.to_der().ok();
+            if der == leaf_der || is_self_signed_certificate(chain_cert) {
+                return false;
+            }
+            match der {
+                Some(der) if seen.contains(&der) => false,
+                Some(der) => {
+                    seen.push(der);
+                    true
+                }
+                None => true,
+            }
+        })
+        .collect()
+}
+
 /// Checks if a signature algorithm is considered weak.
 ///
 /// # Arguments
@@ -870,11 +1088,87 @@ fn scan_accepts_weak_cipher(scan: &probe::TlsScan) -> bool {
         .any(|p| p.supported && p.ciphers.iter().any(|c| is_weak_cipher(c)))
 }
 
+/// Returns true if the scan shows the server accepting any weak key exchange.
+fn scan_accepts_weak_key_exchange(scan: &probe::TlsScan) -> bool {
+    scan.accepted_key_exchanges()
+        .any(|k| k.weakness().is_some())
+}
+
+/// What a scan says about a classical connection's way to post-quantum key
+/// exchange: [`kex::BROWSER_PQ_GROUP`] accepted but not chosen (a preference
+/// to change), or only groups browsers do not offer (a group to enable).
+/// `None` when the scan found no post-quantum group.
+fn scanned_pq_hint(scan: &probe::TlsScan) -> Option<String> {
+    if scan.browser_pq_group_supported() == Some(true) {
+        return Some(format!(
+            "the server also accepts {} but prefers the classical group",
+            kex::BROWSER_PQ_GROUP
+        ));
+    }
+    let mut accepted_pq: Vec<&str> = Vec::new();
+    for group in scan
+        .accepted_key_exchanges()
+        .filter(|k| k.is_post_quantum())
+        .filter_map(|k| k.group.as_deref())
+    {
+        if !accepted_pq.contains(&group) {
+            accepted_pq.push(group);
+        }
+    }
+    // An unnamed post-quantum group cannot be named in the hint.
+    (!accepted_pq.is_empty()).then(|| {
+        format!(
+            "the server also accepts {}, which browsers do not offer",
+            accepted_pq.join(", ")
+        )
+    })
+}
+
+/// Derives security warnings from the connection that was actually
+/// negotiated: an obsolete (SSLv2/SSLv3) or deprecated (TLS 1.0/1.1) protocol
+/// version, a weak cipher suite ([`is_weak_cipher`]), or a weak key exchange
+/// ([`kex::KeyExchange::weakness`]).
+///
+/// Runs on every check, unlike [`analyze_scan`], which reports what the server
+/// *supports* and needs `--scan`. Without it, a host reachable only through
+/// the legacy-protocol retry was graded D but had no finding, so its status
+/// read Healthy (#217). The grade is unaffected: `build_grading_input` already
+/// caps on the negotiated protocol and cipher and does not read these
+/// warnings.
+fn analyze_negotiated(cipher: &Cipher) -> Vec<SecurityWarning> {
+    let mut warnings = Vec::new();
+    match cipher.version.as_str() {
+        "SSLv2" | "SSLv3" => warnings.push(SecurityWarning::WeakProtocol(format!(
+            "Connection negotiated obsolete protocol {} (known to be insecure)",
+            cipher.version
+        ))),
+        "TLSv1" | "TLSv1.1" => warnings.push(SecurityWarning::WeakProtocol(format!(
+            "Connection negotiated deprecated protocol {}",
+            cipher.version
+        ))),
+        _ => {}
+    }
+    if is_weak_cipher(&cipher.name) {
+        warnings.push(SecurityWarning::WeakCipher(format!(
+            "Connection negotiated weak cipher {}",
+            cipher.name
+        )));
+    }
+    if let Some(reason) = cipher.key_exchange.as_ref().and_then(|k| k.weakness()) {
+        warnings.push(SecurityWarning::WeakKeyExchange(format!(
+            "Connection negotiated a weak key exchange: {reason}"
+        )));
+    }
+    warnings
+}
+
 /// Derives security warnings from protocol/cipher enumeration results.
 ///
 /// Produces a [`SecurityWarning::WeakProtocol`] for each supported obsolete
-/// (SSLv3) or deprecated (TLS 1.0 / TLS 1.1) protocol version, and a single
-/// [`SecurityWarning::WeakCipher`] per distinct weak cipher the server accepts.
+/// (SSLv3) or deprecated (TLS 1.0 / TLS 1.1) protocol version, a single
+/// [`SecurityWarning::WeakCipher`] per distinct weak cipher the server accepts,
+/// and a single [`SecurityWarning::WeakKeyExchange`] per distinct weak key
+/// exchange it accepts ([`kex::KeyExchange::weakness`]).
 ///
 /// # Arguments
 ///
@@ -919,6 +1213,22 @@ pub fn analyze_scan(scan: &probe::TlsScan) -> Vec<SecurityWarning> {
         )));
     }
 
+    // The same weak group can be accepted at TLS 1.2 and 1.3: report it once.
+    let mut weak_kex: Vec<String> = Vec::new();
+    for kex in scan.accepted_key_exchanges() {
+        let Some(reason) = kex.weakness() else {
+            continue;
+        };
+        let message = match &kex.group {
+            Some(group) => format!("Server accepts weak key exchange group {group}: {reason}"),
+            None => format!("Server accepts a weak key exchange: {reason}"),
+        };
+        if !weak_kex.contains(&message) {
+            weak_kex.push(message);
+        }
+    }
+    warnings.extend(weak_kex.into_iter().map(SecurityWarning::WeakKeyExchange));
+
     warnings
 }
 
@@ -939,12 +1249,14 @@ fn build_grading_input(
         protocol_version: cipher.version.clone(),
         cipher_name: cipher.name.clone(),
         cipher_bits: cipher.bits,
+        key_exchange: cipher.key_exchange.clone(),
         cert_key_bits: certificate.cert_key_bits,
         cert_key_algorithm: certificate.cert_key_algorithm.clone(),
         is_expired: certificate.is_expired,
         is_self_signed: certificate.is_self_signed,
         has_incomplete_chain: has(|w| matches!(w, SecurityWarning::IncompleteChain(_))),
         has_weak_signature: has(|w| matches!(w, SecurityWarning::WeakSignatureAlgorithm(_))),
+        has_weak_key: has(|w| matches!(w, SecurityWarning::WeakKey(_))),
         has_hostname_mismatch: has(|w| matches!(w, SecurityWarning::HostnameMismatch(_))),
         has_invalid_chain_signature: has(|w| {
             matches!(w, SecurityWarning::InvalidChainSignature(_))
@@ -956,6 +1268,9 @@ fn build_grading_input(
         // *accepts* beyond the one negotiated here.
         accepts_weak_cipher: is_weak_cipher(&cipher.name)
             || scan.map(scan_accepts_weak_cipher).unwrap_or(false),
+        // A weak *negotiated* key exchange caps the grade through
+        // `key_exchange`; this adds the ones the server merely accepts.
+        accepts_weak_key_exchange: scan.map(scan_accepts_weak_key_exchange).unwrap_or(false),
         is_revoked: matches!(certificate.revocation_status, RevocationStatus::Revoked(_)),
         is_untrusted: matches!(certificate.trust, TrustStatus::Untrusted { .. }),
     }
@@ -1022,6 +1337,40 @@ fn revocation_status_with_detail(
     }
 }
 
+/// The certificate in `chain` that issued `cert`, for revocation checking:
+/// [`find_issuer_cert`]'s match when its key verifies `cert`'s signature,
+/// else another certificate with the issuer's name whose key does.
+///
+/// The issuer is the only trust anchor for an OCSP response or a CRL, and it
+/// comes from the presented chain, so a match by name or key identifier
+/// alone (both are just fields) would let a chain carrying a forged issuer
+/// vouch for a revoked certificate through a response or CRL signed with the
+/// forger's key.
+fn revocation_issuer<'a>(cert: &X509, chain: &'a [X509]) -> Result<&'a X509, String> {
+    let signed_cert = |candidate: &&X509| {
+        candidate
+            .public_key()
+            .is_ok_and(|key| matches!(cert.verify(&key), Ok(true)))
+    };
+    let matched = find_issuer_cert(cert, chain)
+        .ok_or_else(|| "issuer certificate is not in the presented chain".to_string())?;
+    if signed_cert(&matched) {
+        return Ok(matched);
+    }
+    // Cross-signed CAs share a name: another candidate may be the signer.
+    chain
+        .iter()
+        .filter(|candidate| {
+            cert.issuer_name()
+                .try_cmp(candidate.subject_name())
+                .is_ok_and(|ordering| ordering == std::cmp::Ordering::Equal)
+        })
+        .find(signed_cert)
+        .ok_or_else(|| {
+            "the issuer in the presented chain did not sign this certificate".to_string()
+        })
+}
+
 /// Queries the certificate's OCSP responders in turn.
 ///
 /// `Ok` is a definitive `Good` or `Revoked`. `Err` is why no responder gave
@@ -1031,8 +1380,7 @@ fn ocsp_revocation(cert: &X509, chain: &[X509]) -> Result<RevocationStatus, Stri
     use openssl::hash::MessageDigest;
     use openssl::ocsp::{OcspCertId, OcspRequest};
 
-    let issuer = find_issuer_cert(cert, chain)
-        .ok_or_else(|| "issuer certificate is not in the presented chain".to_string())?;
+    let issuer = revocation_issuer(cert, chain)?;
     let responders = match cert.ocsp_responders() {
         Ok(responders) if !responders.is_empty() => responders,
         _ => return Err("certificate lists no OCSP responder".to_string()),
@@ -1068,9 +1416,6 @@ fn query_ocsp_responder(
     issuer: &X509,
     chain: &[X509],
 ) -> Result<RevocationStatus, String> {
-    use openssl::hash::MessageDigest;
-    use openssl::ocsp::{OcspCertId, OcspFlag, OcspResponse, OcspResponseStatus};
-
     let response = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
@@ -1086,8 +1431,24 @@ fn query_ocsp_responder(
         return Err(format!("HTTP {}", response.status()));
     }
     let body = read_body_limited(response, MAX_OCSP_RESPONSE_BYTES)?;
+    ocsp_status_from_der(&body, url, cert, issuer, chain)
+}
 
-    let ocsp_response = OcspResponse::from_der(&body)
+/// Turns a DER-encoded OCSP response from `url` into the status of `cert`,
+/// once its signature checks out against `issuer`. Split from
+/// [`query_ocsp_responder`] so tests can feed it synthetic responses.
+fn ocsp_status_from_der(
+    body: &[u8],
+    url: &str,
+    cert: &X509,
+    issuer: &X509,
+    chain: &[X509],
+) -> Result<RevocationStatus, String> {
+    use openssl::hash::MessageDigest;
+    use openssl::ocsp::{OcspCertId, OcspFlag, OcspResponse, OcspResponseStatus};
+    use openssl::x509::verify::X509VerifyFlags;
+
+    let ocsp_response = OcspResponse::from_der(body)
         .map_err(|_| "response is not a valid OCSP response".to_string())?;
     if ocsp_response.status() != OcspResponseStatus::SUCCESSFUL {
         return Err(format!(
@@ -1113,16 +1474,33 @@ fn query_ocsp_responder(
     // path can't be built and a perfectly valid response would fail to
     // verify (degrading to `Unknown`). Trust is still anchored solely by
     // `store` (the issuer), so providing these does not weaken the check.
+    //
+    // PARTIAL_CHAIN is what makes the issuer an anchor at all: the issuer is
+    // almost always an intermediate, and without the flag OpenSSL accepts
+    // only a self-signed certificate as a trust anchor, so it kept looking
+    // for a root that is not in `store` and rejected every valid response
+    // ("unable to get local issuer certificate"). It does not widen what is
+    // accepted: OCSP_basic_verify still requires the signer to be the issuer
+    // itself or a certificate it issued with the OCSPSigning extended key
+    // usage (RFC 6960 §4.2.2.2), so a root or the leaf in `certs` cannot
+    // sign for this certificate.
     let internal = |e: ErrorStack| format!("could not verify the response: {e}");
     let mut store = openssl::x509::store::X509StoreBuilder::new().map_err(internal)?;
     store.add_cert(issuer.to_owned()).map_err(internal)?;
+    store
+        .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
+        .map_err(internal)?;
     let store = store.build();
     let mut certs = openssl::stack::Stack::<X509>::new().map_err(internal)?;
     for c in chain {
         let _ = certs.push(c.to_owned());
     }
-    if basic.verify(&certs, &store, OcspFlag::empty()).is_err() {
+    if let Err(e) = basic.verify(&certs, &store, OcspFlag::empty()) {
         warn!("OCSP response signature verification failed; ignoring response from {url}");
+        // OpenSSL's reason (e.g. "unable to get local issuer certificate"),
+        // shown with -v: without it, a verification bug looks like a
+        // misbehaving responder.
+        info!("OCSP verification error for {url}: {e}");
         return Err("response signature verification failed".to_string());
     }
 
@@ -1160,8 +1538,7 @@ fn ocsp_response_status_name(status: openssl::ocsp::OcspResponseStatus) -> Strin
 /// `Ok` is a definitive `Good` or `Revoked`. `Err` is why no CRL gave one,
 /// with each distribution point's failure prefixed by its URL.
 fn crl_revocation(cert: &X509, chain: &[X509]) -> Result<RevocationStatus, String> {
-    let issuer = find_issuer_cert(cert, chain)
-        .ok_or_else(|| "issuer certificate is not in the presented chain".to_string())?;
+    let issuer = revocation_issuer(cert, chain)?;
     // Same helper the reported `crl_urls` come from, so what we display is
     // what we fetch.
     let urls = crl_urls(cert);
@@ -1607,8 +1984,6 @@ impl TLS {
         calculate_grade: bool,
         timeout: Duration,
     ) -> Result<TLS, TLSError> {
-        use openssl::nid::Nid;
-
         // Trim any whitespace, and strip brackets that wrap IPv6 literals
         // (e.g. "[::1]" -> "::1") so address resolution and hostname matching
         // both operate on a bare address. Internationalized hostnames are
@@ -1640,14 +2015,17 @@ impl TLS {
         // `Ssl` object associated with this stream
         let ssl = stream.ssl();
 
+        let cipher_name = ssl
+            .current_cipher()
+            .map(|c| c.name().to_string())
+            .unwrap_or_else(|| "Unknown".to_string());
+        // The connection's protocol — not `SslCipherRef::version`, which is
+        // the oldest version the suite exists in.
+        let version = ssl.version_str().to_string();
         let cipher = Cipher {
-            name: ssl
-                .current_cipher()
-                .map(|c| c.name().to_string())
-                .unwrap_or_else(|| "Unknown".to_string()),
-            // The connection's protocol — not `SslCipherRef::version`, which is
-            // the oldest version the suite exists in.
-            version: ssl.version_str().to_string(),
+            key_exchange: kex::negotiated(ssl, &version, &cipher_name),
+            name: cipher_name,
+            version,
             bits: ssl.current_cipher().map(|c| c.bits().secret).unwrap_or(0),
             // The negotiated ALPN protocol, if any (e.g. "h2", "http/1.1").
             alpn: ssl
@@ -1663,13 +2041,7 @@ impl TLS {
         // Create the Chain objects for return data
         let chain_info = peer_cert_chain
             .iter()
-            .map(|chain| Chain {
-                subject: from_entries(chain.subject_name().entries_by_nid(Nid::COMMONNAME)),
-                valid_to: chain.not_after().to_string(),
-                valid_from: chain.not_before().to_string(),
-                issuer: from_entries(chain.issuer_name().entries_by_nid(Nid::COMMONNAME)),
-                signature_algorithm: chain.signature_algorithm().object().to_string(),
-            })
+            .map(chain_entry)
             .collect::<Vec<Chain>>();
 
         let x509_ref = ssl
@@ -1697,6 +2069,7 @@ impl TLS {
         let cert_chain: Vec<openssl::x509::X509> =
             peer_cert_chain.iter().map(|cert| cert.to_owned()).collect();
         let mut security_warnings = analyze_certificate_chain(&x509_ref, &cert_chain);
+        security_warnings.extend(analyze_negotiated(&cipher));
 
         // Check that the certificate is actually valid for the host we connected to.
         if !cert_matches_hostname(host, &x509_ref) {
@@ -1778,15 +2151,7 @@ impl TLS {
             .public_key()
             .map_err(|e| TLSError::Certificate(e.to_string()))?;
         let cert_key_bits = public_key.bits();
-        let cert_key_algorithm = match public_key.id() {
-            openssl::pkey::Id::RSA => "RSA".to_string(),
-            openssl::pkey::Id::EC => "EC".to_string(),
-            openssl::pkey::Id::DSA => "DSA".to_string(),
-            openssl::pkey::Id::DH => "DH".to_string(),
-            openssl::pkey::Id::ED25519 => "ED25519".to_string(),
-            openssl::pkey::Id::ED448 => "ED448".to_string(),
-            _ => "Unknown".to_string(),
-        };
+        let cert_key_algorithm = key_algorithm_name(public_key.id());
 
         let certificate = CertificateInfo {
             hostname: host.to_string(),
@@ -1901,6 +2266,107 @@ impl TLS {
         }
     }
 
+    /// Reports a classical key exchange (`--pq-check`).
+    ///
+    /// Appends a [`SecurityWarning::ClassicalKeyExchange`] when the negotiated
+    /// key exchange is known and not post-quantum
+    /// ([`kex::KeyExchange::is_post_quantum`]). An unknown key exchange adds
+    /// nothing, like an unknown CT status. Calling it again adds no second
+    /// warning.
+    ///
+    /// The message says what stands in the way when it can tell: a protocol
+    /// older than TLS 1.3, which no post-quantum group supports; otherwise,
+    /// after [`TLS::apply_scan`] (so call it after that), a post-quantum group
+    /// the scan found the server accepting, since the fix is then the
+    /// server's group preference ([`kex::BROWSER_PQ_GROUP`] accepted but not
+    /// chosen) or the group itself (only groups browsers do not offer).
+    ///
+    /// The severity is the verdict's business: Info, or Warning under
+    /// [`verdict::VerdictPolicy::require_pq`].
+    ///
+    /// The grade is unchanged: post-quantum key exchange is still being rolled
+    /// out, so its absence says where a host stands rather than that it is
+    /// misconfigured.
+    pub fn apply_pq_check(&mut self) {
+        let Some(kex) = &self.cipher.key_exchange else {
+            return;
+        };
+        let warnings = &mut self.certificate.security_warnings;
+        if kex.is_post_quantum()
+            || warnings
+                .iter()
+                .any(|w| matches!(w, SecurityWarning::ClassicalKeyExchange(_)))
+        {
+            return;
+        }
+        let mut message = format!(
+            "Connection negotiated classical key exchange {}: traffic recorded now could be decrypted by a future quantum computer",
+            kex.label()
+        );
+        // Every post-quantum group is TLS 1.3 only, so an older protocol is
+        // the first thing to fix; otherwise the scan may name the fix.
+        let hint = if self.cipher.version != "TLSv1.3" {
+            Some(format!(
+                "post-quantum key exchange needs TLS 1.3, and the connection used {}",
+                self.cipher.version
+            ))
+        } else {
+            self.scan.as_ref().and_then(scanned_pq_hint)
+        };
+        if let Some(hint) = hint {
+            message.push_str("; ");
+            message.push_str(&hint);
+        }
+        warnings.push(SecurityWarning::ClassicalKeyExchange(message));
+    }
+
+    /// Whether the server accepts a post-quantum key exchange, from both the
+    /// negotiated connection and the scan: `Some(true)` when the connection
+    /// negotiated one (which proves it, whatever the scan missed), otherwise
+    /// [`probe::TlsScan::post_quantum_supported`]. `None` without a scan,
+    /// unless the connection was post-quantum.
+    pub fn accepts_post_quantum(&self) -> Option<bool> {
+        self.pq_accepted(|_| true, probe::TlsScan::post_quantum_supported)
+    }
+
+    /// Like [`TLS::accepts_post_quantum`], for [`kex::BROWSER_PQ_GROUP`] only
+    /// ([`probe::TlsScan::browser_pq_group_supported`]).
+    pub fn accepts_browser_pq_group(&self) -> Option<bool> {
+        self.pq_accepted(
+            |k| k.group.as_deref() == Some(kex::BROWSER_PQ_GROUP),
+            probe::TlsScan::browser_pq_group_supported,
+        )
+    }
+
+    /// The negotiated key exchange when it is post-quantum and `matches`,
+    /// else what `scanned` reads from the scan, unless the scan's "no" rests
+    /// on TLS 1.3 being unsupported while the connection used it: then a
+    /// probe got no answer, and it proves nothing.
+    fn pq_accepted(
+        &self,
+        matches: impl Fn(&kex::KeyExchange) -> bool,
+        scanned: impl Fn(&probe::TlsScan) -> Option<bool>,
+    ) -> Option<bool> {
+        let negotiated = self
+            .cipher
+            .key_exchange
+            .as_ref()
+            .is_some_and(|k| k.is_post_quantum() && matches(k));
+        if negotiated {
+            return Some(true);
+        }
+        let scan = self.scan.as_ref()?;
+        let tls13_missed = self.cipher.version == "TLSv1.3"
+            && !scan
+                .protocols
+                .iter()
+                .any(|p| p.version == probe::ProtoVersion::Tls1_3 && p.supported);
+        match scanned(scan) {
+            Some(false) if tls13_missed => None,
+            answer => answer,
+        }
+    }
+
     /// Incorporates the outcome of [`ct::check_ct_status`].
     ///
     /// A definitive answer goes through [`TLS::apply_ct`]. An `Err` ("could
@@ -1962,13 +2428,21 @@ impl TLS {
     }
 }
 
+/// The groups the legacy retry offers: the default ones first (the key share
+/// goes to the first), then the post-quantum and finite-field groups browsers
+/// leave out.
+const LEGACY_GROUPS: &str = "?X25519MLKEM768:?X25519:?secp256r1:?X448:?secp384r1:?secp521r1:\
+?SecP256r1MLKEM768:?SecP384r1MLKEM1024:?MLKEM512:?MLKEM768:?MLKEM1024:\
+?ffdhe2048:?ffdhe3072:?ffdhe4096:?ffdhe6144:?ffdhe8192";
+
 /// Connects to `addrs` and completes the inspecting handshake with `host`.
 ///
 /// Peer verification is disabled on purpose (see [`TLS::from_with_timeout`]).
 /// With `legacy`, OpenSSL's security level is lowered to 0 so protocol
 /// versions and parameters the default level refuses (TLS 1.0/1.1, SHA-1
-/// signatures, small keys) can still be negotiated — only used to retry a
-/// server that rejected the default handshake.
+/// signatures, small keys) can still be negotiated, and every key exchange
+/// group is offered ([`LEGACY_GROUPS`]) — only used to retry a server that
+/// rejected the default handshake.
 fn inspecting_handshake(
     host: &str,
     addrs: &[SocketAddr],
@@ -1981,6 +2455,11 @@ fn inspecting_handshake(
     context.set_verify(SslVerifyMode::empty());
     if legacy {
         context.set_security_level(0);
+        // Every group, not only the browser-like defaults the first attempt
+        // offers, so a server that takes only, say, SecP384r1MLKEM1024 or
+        // ffdhe4096 can still be inspected. Best-effort: `?` skips a group
+        // this OpenSSL lacks, and if the list is refused the defaults stay.
+        let _ = context.set_groups_list(LEGACY_GROUPS);
     }
     // Advertise HTTP/2 and HTTP/1.1 via ALPN so we can report what the
     // server negotiates. Wire format: each protocol is a length-prefixed
@@ -2606,13 +3085,18 @@ mod tests {
 
     /// Creates a synthetic TLS struct for offline testing.
     /// No network connection needed — all fields are populated with realistic data.
-    fn make_test_tls() -> TLS {
+    pub(crate) fn make_test_tls() -> TLS {
         TLS {
             cipher: Cipher {
                 name: "TLS_AES_256_GCM_SHA384".to_string(),
                 version: "TLSv1.3".to_string(),
                 bits: 256,
                 alpn: Some("h2".to_string()),
+                key_exchange: Some(crate::kex::KeyExchange {
+                    method: crate::kex::KexMethod::MlKem,
+                    group: Some("X25519MLKEM768".to_string()),
+                    bits: None,
+                }),
             },
             certificate: CertificateInfo {
                 hostname: "test.example.com".to_string(),
@@ -2648,7 +3132,11 @@ mod tests {
                     issuer: "Test CA Root".to_string(),
                     valid_from: "Jan  1 00:00:00 2025 GMT".to_string(),
                     valid_to: "Dec 31 23:59:59 2026 GMT".to_string(),
+                    valid_from_unix: 1_735_689_600,
+                    valid_to_unix: 1_798_761_599,
                     signature_algorithm: "sha256WithRSAEncryption".to_string(),
+                    key_algorithm: "RSA".to_string(),
+                    key_bits: 2048,
                 }]),
                 revocation_status: RevocationStatus::NotChecked,
                 revocation_detail: None,
@@ -2686,16 +3174,19 @@ mod tests {
             protocol_version: tls.cipher.version.clone(),
             cipher_name: tls.cipher.name.clone(),
             cipher_bits: tls.cipher.bits,
+            key_exchange: tls.cipher.key_exchange.clone(),
             cert_key_bits: tls.certificate.cert_key_bits,
             cert_key_algorithm: tls.certificate.cert_key_algorithm.clone(),
             is_expired: tls.certificate.is_expired,
             is_self_signed: tls.certificate.is_self_signed,
             has_incomplete_chain: false,
             has_weak_signature: false,
+            has_weak_key: false,
             has_hostname_mismatch: false,
             has_invalid_chain_signature: false,
             supports_obsolete_protocol: false,
             accepts_weak_cipher: false,
+            accepts_weak_key_exchange: false,
             is_revoked: false,
             is_untrusted: false,
         };
@@ -3683,6 +4174,475 @@ mod tests {
         builder.build()
     }
 
+    /// OCSP response verification, offline: a synthetic root → intermediate
+    /// → leaf PKI and responses signed in-process, so the trust decisions of
+    /// `ocsp_status_from_der` are pinned without a live responder (the
+    /// network test accepts `Unknown`, which hid every response being
+    /// rejected when the issuer was an intermediate).
+    mod ocsp {
+        use crate::{ocsp_status_from_der, revocation_issuer, RevocationStatus};
+        use foreign_types::ForeignType;
+        use openssl::asn1::Asn1Time;
+        use openssl::bn::{BigNum, MsbOption};
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::hash::MessageDigest;
+        use openssl::nid::Nid;
+        use openssl::ocsp::{OcspBasicResponse, OcspCertId, OcspResponse, OcspResponseStatus};
+        use openssl::pkey::{PKey, Private};
+        use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
+        use openssl::x509::{X509Builder, X509NameBuilder, X509};
+        use std::ffi::c_void;
+        use std::os::raw::{c_int, c_ulong};
+
+        // The response-building half of libcrypto's OCSP API, which
+        // `openssl-sys` does not bind; the vendored libcrypto exports it.
+        extern "C" {
+            fn OCSP_basic_add1_status(
+                rsp: *mut openssl_sys::OCSP_BASICRESP,
+                cid: *mut openssl_sys::OCSP_CERTID,
+                status: c_int,
+                reason: c_int,
+                revtime: *mut openssl_sys::ASN1_TIME,
+                thisupd: *mut openssl_sys::ASN1_TIME,
+                nextupd: *mut openssl_sys::ASN1_TIME,
+            ) -> *mut c_void;
+            fn OCSP_basic_sign(
+                brsp: *mut openssl_sys::OCSP_BASICRESP,
+                signer: *mut openssl_sys::X509,
+                key: *mut openssl_sys::EVP_PKEY,
+                dgst: *const openssl_sys::EVP_MD,
+                certs: *mut openssl_sys::stack_st_X509,
+                flags: c_ulong,
+            ) -> c_int;
+        }
+
+        type Identity = (X509, PKey<Private>);
+
+        #[derive(Clone, Copy)]
+        enum Role {
+            Ca,
+            Leaf,
+            /// Issued by the CA with the OCSPSigning extended key usage:
+            /// RFC 6960's delegated responder.
+            OcspResponder,
+        }
+
+        /// Issues a P-256 certificate (the key type of the CAs that exposed
+        /// the bug), self-signed when `issuer` is `None`.
+        fn issue(cn: &str, role: Role, issuer: Option<&Identity>) -> Identity {
+            let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+            let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
+            let name = name.build();
+            let mut serial = BigNum::new().unwrap();
+            serial.rand(64, MsbOption::MAYBE_ZERO, false).unwrap();
+
+            let mut builder = X509Builder::new().unwrap();
+            builder.set_version(2).unwrap();
+            builder
+                .set_serial_number(&serial.to_asn1_integer().unwrap())
+                .unwrap();
+            builder.set_subject_name(&name).unwrap();
+            match issuer {
+                Some((issuer_cert, _)) => builder.set_issuer_name(issuer_cert.subject_name()),
+                None => builder.set_issuer_name(&name),
+            }
+            .unwrap();
+            builder.set_pubkey(&key).unwrap();
+            builder
+                .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            builder
+                .set_not_after(&Asn1Time::days_from_now(365).unwrap())
+                .unwrap();
+            match role {
+                Role::Ca => {
+                    let constraints = BasicConstraints::new().critical().ca().build().unwrap();
+                    builder.append_extension(constraints).unwrap();
+                    let usage = KeyUsage::new()
+                        .critical()
+                        .digital_signature()
+                        .key_cert_sign()
+                        .crl_sign()
+                        .build()
+                        .unwrap();
+                    builder.append_extension(usage).unwrap();
+                }
+                Role::Leaf => {
+                    let usage = ExtendedKeyUsage::new().server_auth().build().unwrap();
+                    builder.append_extension(usage).unwrap();
+                }
+                Role::OcspResponder => {
+                    let usage = ExtendedKeyUsage::new()
+                        .other("OCSPSigning")
+                        .build()
+                        .unwrap();
+                    builder.append_extension(usage).unwrap();
+                }
+            }
+            let signing_key = issuer.map_or(&key, |(_, issuer_key)| issuer_key);
+            builder.sign(signing_key, MessageDigest::sha256()).unwrap();
+            (builder.build(), key)
+        }
+
+        const DAY: i64 = 24 * 3600;
+
+        /// What a synthetic response says and how it is signed.
+        #[derive(Clone, Copy)]
+        struct Answer {
+            status: c_int,
+            /// thisUpdate and nextUpdate, in seconds from now.
+            window: (i64, i64),
+            /// Attach the signer's certificate, as delegated responders do.
+            include_signer: bool,
+            /// Name the signer by its subject (byName) rather than by the
+            /// hash of its key (byKey).
+            signer_by_name: bool,
+        }
+
+        impl Answer {
+            /// The shape of the CA responses that exposed the bug (Sectigo,
+            /// SSL.com): valid for a week, signer named byKey, no
+            /// certificates attached.
+            fn good() -> Self {
+                Answer {
+                    status: openssl_sys::V_OCSP_CERTSTATUS_GOOD,
+                    window: (0, 7 * DAY),
+                    include_signer: false,
+                    signer_by_name: false,
+                }
+            }
+
+            fn revoked() -> Self {
+                Answer {
+                    status: openssl_sys::V_OCSP_CERTSTATUS_REVOKED,
+                    ..Self::good()
+                }
+            }
+
+            fn signed_by_delegate(self) -> Self {
+                Answer {
+                    include_signer: true,
+                    ..self
+                }
+            }
+        }
+
+        /// A DER OCSP response about `subject` (issued by `issuer`), signed
+        /// by `signer`.
+        fn signed_response(
+            subject: &X509,
+            issuer: &X509,
+            signer: &Identity,
+            answer: Answer,
+        ) -> Vec<u8> {
+            let id = OcspCertId::from_cert(MessageDigest::sha1(), subject, issuer).unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let this_update = Asn1Time::from_unix(now + answer.window.0).unwrap();
+            let next_update = Asn1Time::from_unix(now + answer.window.1).unwrap();
+            let revocation_time = if answer.status == openssl_sys::V_OCSP_CERTSTATUS_REVOKED {
+                this_update.as_ptr()
+            } else {
+                std::ptr::null_mut()
+            };
+            let mut flags: c_ulong = 0;
+            if !answer.include_signer {
+                flags |= openssl_sys::OCSP_NOCERTS;
+            }
+            if !answer.signer_by_name {
+                flags |= openssl_sys::OCSP_RESPID_KEY;
+            }
+            // SAFETY: every pointer comes from a live owned value above;
+            // add1_status copies the id and times, sign only borrows signer
+            // and key, and `basic` takes ownership of the fresh BASICRESP.
+            let basic = unsafe {
+                let raw = openssl_sys::OCSP_BASICRESP_new();
+                assert!(!raw.is_null());
+                let basic = OcspBasicResponse::from_ptr(raw);
+                let single = OCSP_basic_add1_status(
+                    basic.as_ptr(),
+                    id.as_ptr(),
+                    answer.status,
+                    openssl_sys::OCSP_REVOKED_STATUS_NOSTATUS,
+                    revocation_time,
+                    this_update.as_ptr(),
+                    next_update.as_ptr(),
+                );
+                assert!(!single.is_null());
+                let signed = OCSP_basic_sign(
+                    basic.as_ptr(),
+                    signer.0.as_ptr(),
+                    signer.1.as_ptr(),
+                    MessageDigest::sha256().as_ptr(),
+                    std::ptr::null_mut(),
+                    flags,
+                );
+                assert_eq!(signed, 1, "OCSP_basic_sign failed");
+                basic
+            };
+            OcspResponse::create(OcspResponseStatus::SUCCESSFUL, Some(&*basic))
+                .unwrap()
+                .to_der()
+                .unwrap()
+        }
+
+        struct Pki {
+            root: Identity,
+            intermediate: Identity,
+            leaf: Identity,
+        }
+
+        fn pki() -> Pki {
+            let root = issue("Test OCSP Root", Role::Ca, None);
+            let intermediate = issue("Test OCSP Intermediate", Role::Ca, Some(&root));
+            let leaf = issue("leaf.example.com", Role::Leaf, Some(&intermediate));
+            Pki {
+                root,
+                intermediate,
+                leaf,
+            }
+        }
+
+        /// Evaluates `der` as `query_ocsp_responder` does, for the leaf of
+        /// `pki` presented with its full chain (leaf, intermediate, root).
+        fn evaluate(pki: &Pki, der: &[u8]) -> Result<RevocationStatus, String> {
+            let chain = [
+                pki.leaf.0.clone(),
+                pki.intermediate.0.clone(),
+                pki.root.0.clone(),
+            ];
+            ocsp_status_from_der(
+                der,
+                "http://ocsp.test",
+                &pki.leaf.0,
+                &pki.intermediate.0,
+                &chain,
+            )
+        }
+
+        /// A response about `pki`'s leaf, signed by `signer`.
+        fn about_leaf(pki: &Pki, signer: &Identity, answer: Answer) -> Vec<u8> {
+            signed_response(&pki.leaf.0, &pki.intermediate.0, signer, answer)
+        }
+
+        fn assert_rejected(result: Result<RevocationStatus, String>) {
+            match result {
+                Err(reason) => assert_eq!(reason, "response signature verification failed"),
+                Ok(status) => panic!("expected the response to be rejected, got {status:?}"),
+            }
+        }
+
+        /// The bug: an intermediate issuer signing for its own certificate
+        /// (Sectigo, SSL.com, DigiCert…) was rejected with "unable to get
+        /// local issuer certificate", because the store held a non-self-signed
+        /// anchor without PARTIAL_CHAIN.
+        #[test]
+        fn test_ocsp_response_signed_by_intermediate_issuer_is_trusted() {
+            let pki = pki();
+            let der = about_leaf(&pki, &pki.intermediate, Answer::good());
+            assert_eq!(evaluate(&pki, &der), Ok(RevocationStatus::Good));
+        }
+
+        /// OpenSSL looks the signer up by a different route for each
+        /// responder-ID form; real CAs use byKey, which the others cover.
+        #[test]
+        fn test_ocsp_response_naming_its_signer_by_name_is_trusted() {
+            let pki = pki();
+            let answer = Answer {
+                signer_by_name: true,
+                ..Answer::good()
+            };
+            let der = about_leaf(&pki, &pki.intermediate, answer);
+            assert_eq!(evaluate(&pki, &der), Ok(RevocationStatus::Good));
+        }
+
+        #[test]
+        fn test_ocsp_revoked_response_from_intermediate_issuer_reports_revoked() {
+            let pki = pki();
+            let der = about_leaf(&pki, &pki.intermediate, Answer::revoked());
+            assert!(
+                matches!(evaluate(&pki, &der), Ok(RevocationStatus::Revoked(_))),
+                "expected Revoked"
+            );
+        }
+
+        #[test]
+        fn test_ocsp_response_signed_by_delegated_responder_is_trusted() {
+            let pki = pki();
+            let responder = issue(
+                "Test OCSP Responder",
+                Role::OcspResponder,
+                Some(&pki.intermediate),
+            );
+            let der = about_leaf(&pki, &responder, Answer::good().signed_by_delegate());
+            assert_eq!(evaluate(&pki, &der), Ok(RevocationStatus::Good));
+        }
+
+        /// A leaf issued straight by a self-signed root: the case that worked
+        /// before the fix, kept working.
+        #[test]
+        fn test_ocsp_response_signed_by_root_issuer_is_trusted() {
+            let root = issue("Test OCSP Root", Role::Ca, None);
+            let leaf = issue("leaf.example.com", Role::Leaf, Some(&root));
+            let der = signed_response(&leaf.0, &root.0, &root, Answer::good());
+            let chain = [leaf.0.clone(), root.0.clone()];
+            let result = ocsp_status_from_der(&der, "http://ocsp.test", &leaf.0, &root.0, &chain);
+            assert_eq!(result, Ok(RevocationStatus::Good));
+        }
+
+        // PARTIAL_CHAIN must not widen who may sign: only the issuer or a
+        // certificate it issued for OCSP signing.
+
+        #[test]
+        fn test_ocsp_response_signed_by_unrelated_ca_is_rejected() {
+            let pki = pki();
+            let other = issue("Unrelated CA", Role::Ca, None);
+            let der = about_leaf(&pki, &other, Answer::good().signed_by_delegate());
+            assert_rejected(evaluate(&pki, &der));
+        }
+
+        /// The root is in the presented chain, but it did not issue the leaf.
+        #[test]
+        fn test_ocsp_response_signed_by_the_root_of_the_chain_is_rejected() {
+            let pki = pki();
+            let der = about_leaf(&pki, &pki.root, Answer::good());
+            assert_rejected(evaluate(&pki, &der));
+        }
+
+        /// A genuine responder, but for another CA (the root, which is in
+        /// the presented chain): RFC 6960 §4.2.2.2 accepts only a delegate
+        /// of the CA that issued the certificate.
+        #[test]
+        fn test_ocsp_response_from_a_delegate_of_another_ca_is_rejected() {
+            let pki = pki();
+            let roots_responder =
+                issue("Root OCSP Responder", Role::OcspResponder, Some(&pki.root));
+            let der = about_leaf(&pki, &roots_responder, Answer::good().signed_by_delegate());
+            assert_rejected(evaluate(&pki, &der));
+        }
+
+        /// Issued by the right CA, but not for OCSP signing.
+        #[test]
+        fn test_ocsp_response_from_responder_without_ocsp_signing_is_rejected() {
+            let pki = pki();
+            let impostor = issue("Not A Responder", Role::Leaf, Some(&pki.intermediate));
+            let der = about_leaf(&pki, &impostor, Answer::good().signed_by_delegate());
+            assert_rejected(evaluate(&pki, &der));
+        }
+
+        /// The leaf chains to the trusted issuer, so it is the closest a
+        /// presented certificate comes to vouching for itself.
+        #[test]
+        fn test_ocsp_response_signed_by_the_leaf_itself_is_rejected() {
+            let pki = pki();
+            let der = about_leaf(&pki, &pki.leaf, Answer::good());
+            assert_rejected(evaluate(&pki, &der));
+        }
+
+        // A correctly signed response is still not a result unless it is
+        // current, about this certificate, and definitive; each falls back
+        // to the CRL.
+
+        /// A replayed response whose nextUpdate has passed.
+        #[test]
+        fn test_ocsp_response_outside_its_validity_window_is_not_a_result() {
+            let pki = pki();
+            let stale = Answer {
+                window: (-10 * DAY, -3 * DAY),
+                ..Answer::good()
+            };
+            let der = about_leaf(&pki, &pki.intermediate, stale);
+            assert_eq!(
+                evaluate(&pki, &der),
+                Err("response is outside its validity window".to_string())
+            );
+        }
+
+        #[test]
+        fn test_ocsp_response_about_another_certificate_is_not_a_result() {
+            let pki = pki();
+            let sibling = issue("other.example.com", Role::Leaf, Some(&pki.intermediate));
+            let der = signed_response(
+                &sibling.0,
+                &pki.intermediate.0,
+                &pki.intermediate,
+                Answer::good(),
+            );
+            assert_eq!(
+                evaluate(&pki, &der),
+                Err("response has no status for this certificate".to_string())
+            );
+        }
+
+        #[test]
+        fn test_ocsp_unknown_status_is_not_a_result() {
+            let pki = pki();
+            let unknown = Answer {
+                status: openssl_sys::V_OCSP_CERTSTATUS_UNKNOWN,
+                ..Answer::good()
+            };
+            let der = about_leaf(&pki, &pki.intermediate, unknown);
+            assert_eq!(
+                evaluate(&pki, &der),
+                Err("responder does not know this certificate".to_string())
+            );
+        }
+
+        // `revocation_issuer` picks the anchor `ocsp_status_from_der` and the
+        // CRL check trust, so it must be the certificate that signed the leaf.
+
+        #[test]
+        fn test_revocation_issuer_is_the_certificate_that_signed_the_leaf() {
+            let pki = pki();
+            let chain = [
+                pki.leaf.0.clone(),
+                pki.intermediate.0.clone(),
+                pki.root.0.clone(),
+            ];
+            let issuer = revocation_issuer(&pki.leaf.0, &chain).unwrap();
+            assert_eq!(
+                issuer.to_der().unwrap(),
+                pki.intermediate.0.to_der().unwrap()
+            );
+        }
+
+        /// A chain carrying a forged issuer (same name, the forger's key):
+        /// were it the anchor, a response or CRL signed with that key would
+        /// report a revoked leaf as good.
+        #[test]
+        fn test_revocation_issuer_rejects_a_forged_issuer() {
+            let pki = pki();
+            let forged = issue("Test OCSP Intermediate", Role::Ca, None);
+            let chain = [pki.leaf.0.clone(), forged.0.clone()];
+            assert_eq!(
+                revocation_issuer(&pki.leaf.0, &chain),
+                Err("the issuer in the presented chain did not sign this certificate".to_string())
+            );
+        }
+
+        /// The forged certificate comes first, so the name match picks it;
+        /// the real issuer behind it is still found.
+        #[test]
+        fn test_revocation_issuer_finds_the_real_issuer_behind_a_forged_one() {
+            let pki = pki();
+            let forged = issue("Test OCSP Intermediate", Role::Ca, None);
+            let chain = [
+                pki.leaf.0.clone(),
+                forged.0.clone(),
+                pki.intermediate.0.clone(),
+            ];
+            let issuer = revocation_issuer(&pki.leaf.0, &chain).unwrap();
+            assert_eq!(
+                issuer.to_der().unwrap(),
+                pki.intermediate.0.to_der().unwrap()
+            );
+        }
+    }
+
     #[test]
     fn test_validate_trust_trusted_when_root_in_store() {
         let (ca, ca_key) = make_test_ca("Test Trust Root");
@@ -3910,6 +4870,432 @@ mod tests {
                 .any(|w| matches!(w, SecurityWarning::InvalidChainSignature(_))),
             "mis-ordered but validly-signed chain must not warn about signatures, got: {:?}",
             warnings
+        );
+    }
+
+    /// Builds a certificate for `key`, self-signed when `issuer` is `None`,
+    /// otherwise signed by the issuer's key (so keys that cannot sign, or that
+    /// OpenSSL would refuse to sign with, can still be put in a certificate).
+    fn make_test_cert_with_key(
+        common_name: &str,
+        key: &PKey<Private>,
+        issuer: Option<(&X509, &PKey<Private>)>,
+    ) -> X509 {
+        make_test_cert_named(
+            &[(openssl::nid::Nid::COMMONNAME, common_name)],
+            key,
+            issuer,
+            MessageDigest::sha256(),
+        )
+    }
+
+    /// Like [`make_test_cert_with_key`], with a caller-chosen subject (in
+    /// order) and signature digest.
+    fn make_test_cert_named(
+        subject: &[(openssl::nid::Nid, &str)],
+        key: &PKey<Private>,
+        issuer: Option<(&X509, &PKey<Private>)>,
+        digest: MessageDigest,
+    ) -> X509 {
+        let mut name = X509NameBuilder::new().unwrap();
+        for (nid, value) in subject {
+            name.append_entry_by_nid(*nid, value).unwrap();
+        }
+        let name = name.build();
+
+        let mut serial = BigNum::new().unwrap();
+        serial.rand(128, MsbOption::MAYBE_ZERO, false).unwrap();
+
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder
+            .set_serial_number(&serial.to_asn1_integer().unwrap())
+            .unwrap();
+        builder.set_subject_name(&name).unwrap();
+        match issuer {
+            Some((issuer_cert, _)) => builder.set_issuer_name(issuer_cert.subject_name()),
+            None => builder.set_issuer_name(&name),
+        }
+        .unwrap();
+        builder.set_pubkey(key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(365).unwrap())
+            .unwrap();
+        let signing_key = issuer.map_or(key, |(_, issuer_key)| issuer_key);
+        builder.sign(signing_key, digest).unwrap();
+        builder.build()
+    }
+
+    fn rsa_key(bits: u32) -> PKey<Private> {
+        PKey::from_rsa(Rsa::generate(bits).unwrap()).unwrap()
+    }
+
+    fn ec_key(curve: openssl::nid::Nid) -> PKey<Private> {
+        let group = openssl::ec::EcGroup::from_curve_name(curve).unwrap();
+        PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap()).unwrap()
+    }
+
+    fn weak_key_messages(warnings: &[SecurityWarning]) -> Vec<&str> {
+        warnings
+            .iter()
+            .filter(|w| matches!(w, SecurityWarning::WeakKey(_)))
+            .map(|w| w.message())
+            .collect()
+    }
+
+    #[test]
+    fn test_weak_key_reason_thresholds() {
+        use openssl::nid::Nid;
+
+        let (ca_cert, ca_key) = make_test_ca("Key Size CA");
+        let reason = |key: PKey<Private>| {
+            let cert = make_test_cert_with_key("key.example.com", &key, Some((&ca_cert, &ca_key)));
+            super::weak_key_reason(&cert)
+        };
+
+        assert_eq!(
+            reason(rsa_key(1024)).as_deref(),
+            Some("RSA 1024-bit key (minimum 2048)")
+        );
+        assert_eq!(
+            reason(rsa_key(2047)).as_deref(),
+            Some("RSA 2047-bit key (minimum 2048)")
+        );
+        assert_eq!(reason(rsa_key(2048)), None);
+
+        // RSA-PSS keys (id-RSASSA-PSS) are judged like rsaEncryption ones.
+        let rsa_pss_key = |bits: u32| {
+            let mut ctx = openssl::pkey_ctx::PkeyCtx::new_id(openssl::pkey::Id::RSA_PSS).unwrap();
+            ctx.keygen_init().unwrap();
+            ctx.set_rsa_keygen_bits(bits).unwrap();
+            ctx.keygen().unwrap()
+        };
+        let pss_cert = make_test_cert_with_key(
+            "pss.example.com",
+            &rsa_pss_key(1024),
+            Some((&ca_cert, &ca_key)),
+        );
+        assert_eq!(
+            pss_cert.public_key().unwrap().id(),
+            openssl::pkey::Id::RSA_PSS,
+            "the certificate must carry an RSA-PSS key for this case to mean anything"
+        );
+        assert_eq!(
+            super::weak_key_reason(&pss_cert).as_deref(),
+            Some("RSA 1024-bit key (minimum 2048)")
+        );
+        assert_eq!(reason(rsa_pss_key(2048)), None);
+
+        assert_eq!(
+            reason(PKey::from_dsa(openssl::dsa::Dsa::generate(1024).unwrap()).unwrap()).as_deref(),
+            Some("DSA 1024-bit key (minimum 2048)")
+        );
+        assert_eq!(
+            reason(ec_key(Nid::X9_62_PRIME192V1)).as_deref(),
+            Some("EC 192-bit key (minimum 224)")
+        );
+        assert_eq!(reason(ec_key(Nid::SECP224R1)), None);
+        assert_eq!(reason(ec_key(Nid::X9_62_PRIME256V1)), None);
+        // Fixed-strength curves have no size to judge.
+        assert_eq!(reason(PKey::generate_ed25519().unwrap()), None);
+    }
+
+    #[test]
+    fn test_analyze_chain_weak_leaf_key() {
+        let (ca_cert, ca_key) = make_test_ca("Strong CA");
+        let leaf = make_test_cert_with_key(
+            "weak.example.com",
+            &rsa_key(1024),
+            Some((&ca_cert, &ca_key)),
+        );
+
+        let warnings = super::analyze_certificate_chain(&leaf, &[leaf.clone(), ca_cert]);
+        assert_eq!(
+            weak_key_messages(&warnings),
+            ["Certificate uses a weak RSA 1024-bit key (minimum 2048)"],
+            "got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_analyze_chain_weak_intermediate_key() {
+        let (root_cert, root_key) = make_test_ca("Strong Root");
+        let int_key = rsa_key(1024);
+        let int_cert =
+            make_test_cert_with_key("Weak Intermediate", &int_key, Some((&root_cert, &root_key)));
+        let leaf = make_test_cert_with_key(
+            "ok.example.com",
+            &rsa_key(2048),
+            Some((&int_cert, &int_key)),
+        );
+
+        let warnings =
+            super::analyze_certificate_chain(&leaf, &[leaf.clone(), int_cert, root_cert]);
+        assert_eq!(
+            weak_key_messages(&warnings),
+            ["Intermediate certificate 'Weak Intermediate' uses a weak RSA 1024-bit key (minimum 2048)"],
+            "got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_analyze_chain_weak_root_key_is_skipped() {
+        // Clients use their own copy of a trust anchor, so the key of a root
+        // the server happens to send is not reported.
+        let root_key = rsa_key(1024);
+        let root_cert = make_test_cert_with_key("Weak Root", &root_key, None);
+        let leaf = make_test_cert_with_key(
+            "ok.example.com",
+            &rsa_key(2048),
+            Some((&root_cert, &root_key)),
+        );
+
+        let warnings = super::analyze_certificate_chain(&leaf, &[leaf.clone(), root_cert]);
+        assert!(weak_key_messages(&warnings).is_empty(), "got: {warnings:?}");
+    }
+
+    #[test]
+    fn test_analyze_chain_weak_self_signed_leaf_reported_once() {
+        // A self-signed leaf is both the leaf and a "root": it is reported by
+        // the leaf check, and not a second time from the chain.
+        let leaf = make_test_cert_with_key("self.example.com", &rsa_key(1024), None);
+
+        let warnings = super::analyze_certificate_chain(&leaf, std::slice::from_ref(&leaf));
+        assert_eq!(
+            weak_key_messages(&warnings),
+            ["Certificate uses a weak RSA 1024-bit key (minimum 2048)"],
+            "got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_analyze_chain_duplicate_intermediate_reported_once() {
+        // Servers sometimes send the same intermediate twice; it is one
+        // certificate and one finding.
+        let (root_cert, root_key) = make_test_ca("Strong Root");
+        let int_key = rsa_key(1024);
+        let int_cert =
+            make_test_cert_with_key("Weak Intermediate", &int_key, Some((&root_cert, &root_key)));
+        let leaf = make_test_cert_with_key(
+            "ok.example.com",
+            &rsa_key(2048),
+            Some((&int_cert, &int_key)),
+        );
+
+        let warnings = super::analyze_certificate_chain(
+            &leaf,
+            &[leaf.clone(), int_cert.clone(), int_cert, root_cert],
+        );
+        assert_eq!(weak_key_messages(&warnings).len(), 1, "got: {warnings:?}");
+    }
+
+    #[test]
+    fn test_analyze_chain_names_cn_less_intermediate_by_dn() {
+        use openssl::nid::Nid;
+
+        // Older CAs, the ones likely to have weak keys, are often named by
+        // O/OU only: the message must still say which certificate it is.
+        let (root_cert, root_key) = make_test_ca("Strong Root");
+        let int_key = rsa_key(1024);
+        let int_cert = make_test_cert_named(
+            &[
+                (Nid::ORGANIZATIONNAME, "Legacy Trust"),
+                (Nid::ORGANIZATIONALUNITNAME, "Class 3 CA"),
+            ],
+            &int_key,
+            Some((&root_cert, &root_key)),
+            MessageDigest::sha256(),
+        );
+        let leaf = make_test_cert_with_key(
+            "ok.example.com",
+            &rsa_key(2048),
+            Some((&int_cert, &int_key)),
+        );
+
+        let warnings =
+            super::analyze_certificate_chain(&leaf, &[leaf.clone(), int_cert, root_cert]);
+        assert_eq!(
+            weak_key_messages(&warnings),
+            [
+                "Intermediate certificate 'O=Legacy Trust, OU=Class 3 CA' uses a weak RSA \
+              1024-bit key (minimum 2048)"
+            ],
+            "got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_subject_display_name() {
+        use openssl::nid::Nid;
+
+        let key = rsa_key(2048);
+        let name = |subject: &[(Nid, &str)]| {
+            super::subject_display_name(&make_test_cert_named(
+                subject,
+                &key,
+                None,
+                MessageDigest::sha256(),
+            ))
+        };
+        // The CN wins when there is one...
+        assert_eq!(
+            name(&[(Nid::ORGANIZATIONNAME, "Org"), (Nid::COMMONNAME, "Some CA")]),
+            "Some CA"
+        );
+        // ...otherwise the whole DN, in order...
+        assert_eq!(
+            name(&[
+                (Nid::COUNTRYNAME, "US"),
+                (Nid::ORGANIZATIONNAME, "Org, Inc.")
+            ]),
+            "C=US, O=Org, Inc."
+        );
+        // ...and "Unknown" only for an empty subject.
+        assert_eq!(name(&[]), "Unknown");
+    }
+
+    #[test]
+    fn test_analyze_chain_weak_signature_leaf_reported_once() {
+        // The presented chain starts with the leaf; a SHA-1 leaf is one
+        // finding, not a second one from the chain loop.
+        let (ca_cert, ca_key) = make_test_ca("Strong CA");
+        let weak_leaf = make_test_x509_weak_sig("weak.example.com", &ca_cert, &ca_key);
+
+        let warnings = super::analyze_certificate_chain(&weak_leaf, &[weak_leaf.clone(), ca_cert]);
+        let weak_signatures = warnings
+            .iter()
+            .filter(|w| matches!(w, SecurityWarning::WeakSignatureAlgorithm(_)))
+            .count();
+        assert_eq!(weak_signatures, 1, "got: {warnings:?}");
+    }
+
+    #[test]
+    fn test_analyze_chain_sha1_root_signature_is_skipped() {
+        // A root's own signature is never checked by clients, so a SHA-1
+        // self-signed root the server sends is not a finding; a SHA-1
+        // intermediate still is.
+        let root_key = rsa_key(2048);
+        let root_cert = make_test_cert_named(
+            &[(openssl::nid::Nid::COMMONNAME, "SHA-1 Root")],
+            &root_key,
+            None,
+            MessageDigest::sha1(),
+        );
+        let leaf = make_test_cert_with_key(
+            "ok.example.com",
+            &rsa_key(2048),
+            Some((&root_cert, &root_key)),
+        );
+        let warnings = super::analyze_certificate_chain(&leaf, &[leaf.clone(), root_cert.clone()]);
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| matches!(w, SecurityWarning::WeakSignatureAlgorithm(_))),
+            "got: {warnings:?}"
+        );
+
+        let int_key = rsa_key(2048);
+        let sha1_int = make_test_cert_named(
+            &[(openssl::nid::Nid::COMMONNAME, "SHA-1 Intermediate")],
+            &int_key,
+            Some((&root_cert, &root_key)),
+            MessageDigest::sha1(),
+        );
+        let leaf = make_test_cert_with_key(
+            "ok.example.com",
+            &rsa_key(2048),
+            Some((&sha1_int, &int_key)),
+        );
+        let warnings =
+            super::analyze_certificate_chain(&leaf, &[leaf.clone(), sha1_int, root_cert]);
+        let messages: Vec<&str> = warnings
+            .iter()
+            .filter(|w| matches!(w, SecurityWarning::WeakSignatureAlgorithm(_)))
+            .map(|w| w.message())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "Chain certificate 'SHA-1 Intermediate' uses weak signature algorithm: \
+              sha1WithRSAEncryption"
+            ],
+            "got: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_chain_entry_describes_the_key() {
+        use openssl::nid::Nid;
+
+        let (ca_cert, ca_key) = make_test_ca("Key CA");
+        let entry = |key: PKey<Private>| {
+            super::chain_entry(&make_test_cert_with_key(
+                "int.example.com",
+                &key,
+                Some((&ca_cert, &ca_key)),
+            ))
+        };
+
+        let rsa = entry(rsa_key(1024));
+        assert_eq!((rsa.key_algorithm.as_str(), rsa.key_bits), ("RSA", 1024));
+        assert_eq!(rsa.key_label(), "RSA 1024-bit");
+        assert_eq!(rsa.subject, "int.example.com");
+        assert_eq!(rsa.issuer, "Key CA");
+
+        assert_eq!(
+            entry(ec_key(Nid::X9_62_PRIME256V1)).key_label(),
+            "EC 256-bit"
+        );
+        assert_eq!(
+            entry(PKey::generate_ed25519().unwrap()).key_algorithm,
+            "ED25519"
+        );
+
+        // A key that could not be read, e.g. a library result deserialized
+        // from before the field existed.
+        let unread = Chain {
+            key_algorithm: String::new(),
+            key_bits: 0,
+            ..rsa
+        };
+        assert_eq!(unread.key_label(), "unknown");
+    }
+
+    #[test]
+    fn test_key_algorithm_names() {
+        use openssl::pkey::Id;
+
+        assert_eq!(super::key_algorithm_name(Id::RSA), "RSA");
+        assert_eq!(super::key_algorithm_name(Id::RSA_PSS), "RSA-PSS");
+        assert_eq!(super::key_algorithm_name(Id::EC), "EC");
+        assert_eq!(super::key_algorithm_name(Id::ED448), "ED448");
+        assert_eq!(super::key_algorithm_name(Id::X25519), "Unknown");
+    }
+
+    #[test]
+    fn test_weak_key_caps_grade_via_build_grading_input() {
+        let mut tls = make_test_tls();
+        let strong = crate::build_grading_input(&tls.cipher, &tls.certificate, None);
+        assert!(!strong.has_weak_key);
+
+        tls.certificate
+            .security_warnings
+            .push(SecurityWarning::WeakKey(
+                "Intermediate certificate 'Weak Intermediate' uses a weak RSA 1024-bit key \
+                 (minimum 2048)"
+                    .to_string(),
+            ));
+        let input = crate::build_grading_input(&tls.cipher, &tls.certificate, None);
+        assert!(input.has_weak_key);
+        let grade = grading::calculate_grade(&input);
+        assert!(
+            grade.score <= 69,
+            "a weak key should cap the grade at C (69), got {} ({})",
+            grade.score,
+            grade.grade
         );
     }
 
@@ -4322,6 +5708,8 @@ mod tests {
             tested: true,
             supported,
             ciphers: ciphers.iter().map(|s| s.to_string()).collect(),
+            key_exchanges: None,
+            key_exchanges_complete: false,
         }
     }
 
@@ -4338,6 +5726,132 @@ mod tests {
         assert!(!super::is_weak_cipher("ECDHE-RSA-AES256-GCM-SHA384"));
         assert!(!super::is_weak_cipher("AES128-GCM-SHA256"));
         assert!(!super::is_weak_cipher("TLS_AES_256_GCM_SHA384"));
+    }
+
+    // ── #217: weaknesses of the negotiated connection ───────────────
+
+    fn negotiated_cipher(version: &str, name: &str) -> super::Cipher {
+        super::Cipher {
+            name: name.to_string(),
+            version: version.to_string(),
+            bits: 128,
+            alpn: None,
+            key_exchange: None,
+        }
+    }
+
+    #[test]
+    fn test_analyze_negotiated_flags_old_protocols() {
+        for version in ["SSLv3", "TLSv1", "TLSv1.1"] {
+            let w = super::analyze_negotiated(&negotiated_cipher(version, "AES128-SHA"));
+            assert!(
+                matches!(&w[..], [super::SecurityWarning::WeakProtocol(m)] if m.contains(version)),
+                "{version}: {w:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_analyze_negotiated_modern_connection_is_clean() {
+        for (version, name) in [
+            ("TLSv1.2", "ECDHE-RSA-AES128-GCM-SHA256"),
+            ("TLSv1.3", "TLS_AES_256_GCM_SHA384"),
+        ] {
+            assert!(super::analyze_negotiated(&negotiated_cipher(version, name)).is_empty());
+        }
+    }
+
+    #[test]
+    fn test_analyze_negotiated_flags_weak_cipher() {
+        for name in ["RC4-SHA", "DES-CBC3-SHA"] {
+            let w = super::analyze_negotiated(&negotiated_cipher("TLSv1.2", name));
+            assert!(
+                matches!(&w[..], [super::SecurityWarning::WeakCipher(m)] if m.contains(name)),
+                "{name}: {w:?}"
+            );
+        }
+        // Both at once: one warning each.
+        let w = super::analyze_negotiated(&negotiated_cipher("TLSv1", "RC4-MD5"));
+        assert_eq!(w.len(), 2, "{w:?}");
+    }
+
+    fn dhe(bits: u32) -> crate::kex::KeyExchange {
+        crate::kex::KeyExchange {
+            method: crate::kex::KexMethod::Dhe,
+            group: None,
+            bits: Some(bits),
+        }
+    }
+
+    #[test]
+    fn test_analyze_negotiated_flags_weak_key_exchange() {
+        let mut cipher = negotiated_cipher("TLSv1.2", "DHE-RSA-AES128-GCM-SHA256");
+        cipher.key_exchange = Some(dhe(1024));
+        let w = super::analyze_negotiated(&cipher);
+        assert!(
+            matches!(&w[..], [super::SecurityWarning::WeakKeyExchange(m)]
+                if m == "Connection negotiated a weak key exchange: DHE 1024-bit group (minimum 2048)"),
+            "{w:?}"
+        );
+        // A 2048-bit group, or a key exchange that could not be read, is clean.
+        cipher.key_exchange = Some(dhe(2048));
+        assert!(super::analyze_negotiated(&cipher).is_empty());
+        cipher.key_exchange = None;
+        assert!(super::analyze_negotiated(&cipher).is_empty());
+    }
+
+    #[test]
+    fn test_weak_key_exchange_caps_the_grade() {
+        let mut tls = make_test_tls();
+        tls.cipher.key_exchange = Some(dhe(1024));
+        let input = super::build_grading_input(&tls.cipher, &tls.certificate, None);
+        assert_eq!(input.key_exchange, Some(dhe(1024)));
+        assert_eq!(grading::calculate_grade(&input).grade, "C");
+    }
+
+    fn classical_findings(tls: &TLS) -> usize {
+        tls.certificate
+            .security_warnings
+            .iter()
+            .filter(|w| matches!(w, SecurityWarning::ClassicalKeyExchange(_)))
+            .count()
+    }
+
+    #[test]
+    fn test_apply_pq_check() {
+        // Post-quantum (the test default): nothing to report.
+        let mut tls = make_test_tls();
+        tls.apply_pq_check();
+        assert_eq!(classical_findings(&tls), 0);
+
+        // Unknown: neither post-quantum nor classical, so no finding.
+        tls.cipher.key_exchange = None;
+        tls.apply_pq_check();
+        assert_eq!(classical_findings(&tls), 0);
+
+        // Classical: one Info finding, however often it is applied.
+        tls.cipher.key_exchange = Some(crate::kex::KeyExchange {
+            method: crate::kex::KexMethod::Ecdhe,
+            group: Some("x25519".to_string()),
+            bits: Some(253),
+        });
+        let before = tls
+            .assess(&crate::verdict::VerdictPolicy::default())
+            .verdict;
+        tls.apply_pq_check();
+        tls.apply_pq_check();
+        assert_eq!(classical_findings(&tls), 1);
+        let message = tls.certificate.security_warnings.last().unwrap().message();
+        assert!(
+            message.contains("classical key exchange ECDHE x25519"),
+            "{message}"
+        );
+        // Informational: the status is unchanged.
+        let after = tls.assess(&crate::verdict::VerdictPolicy::default());
+        assert_eq!(after.verdict, before);
+        assert!(after.findings.iter().any(|f| f.code
+            == crate::verdict::FindingCode::ClassicalKeyExchange
+            && f.severity == crate::verdict::Severity::Info));
     }
 
     #[test]
@@ -4388,6 +5902,219 @@ mod tests {
         );
         assert!(ciphers.iter().any(|m| m.contains("RC4-SHA")));
         assert!(ciphers.iter().any(|m| m.contains("DES-CBC3-SHA")));
+    }
+
+    fn kex(
+        method: crate::kex::KexMethod,
+        group: Option<&str>,
+        bits: Option<u32>,
+    ) -> crate::kex::KeyExchange {
+        crate::kex::KeyExchange {
+            method,
+            group: group.map(str::to_string),
+            bits,
+        }
+    }
+
+    /// A scan whose only entries are TLS 1.2 and 1.3, accepting `tls12` and
+    /// `tls13` key exchanges.
+    fn kex_scan(
+        tls12: Vec<crate::kex::KeyExchange>,
+        tls13: Vec<crate::kex::KeyExchange>,
+    ) -> crate::probe::TlsScan {
+        let mut v12 = proto(ProtoVersion::Tls1_2, true, &["ECDHE-RSA-AES256-GCM-SHA384"]);
+        v12.key_exchanges = Some(tls12);
+        v12.key_exchanges_complete = true;
+        let mut v13 = proto(ProtoVersion::Tls1_3, true, &["TLS_AES_256_GCM_SHA384"]);
+        v13.key_exchanges = Some(tls13);
+        v13.key_exchanges_complete = true;
+        crate::probe::TlsScan {
+            protocols: vec![v12, v13],
+        }
+    }
+
+    #[test]
+    fn test_analyze_scan_flags_weak_key_exchanges() {
+        use crate::kex::KexMethod::{Dhe, Ecdhe, MlKem};
+        let p192 = kex(Ecdhe, Some("secp192r1"), Some(192));
+        let scan = kex_scan(
+            vec![
+                kex(Ecdhe, Some("x25519"), Some(253)),
+                p192.clone(),
+                kex(Dhe, None, Some(1024)),
+            ],
+            // The same weak group at TLS 1.3 is reported once.
+            vec![kex(MlKem, Some("X25519MLKEM768"), None), p192],
+        );
+        let messages: Vec<String> = super::analyze_scan(&scan)
+            .iter()
+            .filter(|w| matches!(w, SecurityWarning::WeakKeyExchange(_)))
+            .map(|w| w.message().to_string())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "Server accepts weak key exchange group secp192r1: ECDHE 192-bit curve (minimum 224)",
+                "Server accepts a weak key exchange: DHE 1024-bit group (minimum 2048)",
+            ]
+        );
+
+        // An unsupported version's list is not read.
+        let mut scan = kex_scan(vec![kex(Dhe, None, Some(1024))], vec![]);
+        scan.protocols[0].supported = false;
+        assert!(super::analyze_scan(&scan).is_empty());
+    }
+
+    #[test]
+    fn test_scan_weak_key_exchange_caps_the_grade() {
+        let mut tls = make_test_tls_with_grade();
+        assert_eq!(tls.grade.as_ref().unwrap().grade, "A+");
+        let strong = kex_scan(
+            vec![kex(crate::kex::KexMethod::Dhe, None, Some(2048))],
+            vec![],
+        );
+        let input = super::build_grading_input(&tls.cipher, &tls.certificate, Some(&strong));
+        assert!(!input.accepts_weak_key_exchange);
+
+        tls.apply_scan(kex_scan(
+            vec![kex(crate::kex::KexMethod::Dhe, None, Some(1024))],
+            vec![],
+        ));
+        assert_eq!(tls.grade.as_ref().unwrap().grade, "C");
+    }
+
+    #[test]
+    fn test_apply_pq_check_says_tls_1_3_comes_first() {
+        let mut tls = make_test_tls();
+        tls.cipher.version = "TLSv1.2".to_string();
+        tls.cipher.key_exchange =
+            Some(kex(crate::kex::KexMethod::Ecdhe, Some("x25519"), Some(253)));
+        // A scan cannot add anything once the protocol rules it out.
+        tls.scan = Some(kex_scan(
+            vec![],
+            vec![kex(
+                crate::kex::KexMethod::MlKem,
+                Some("X25519MLKEM768"),
+                None,
+            )],
+        ));
+        tls.apply_pq_check();
+        let message = tls.certificate.security_warnings.last().unwrap().message();
+        assert!(
+            message.ends_with(
+                "future quantum computer; post-quantum key exchange needs TLS 1.3, and the connection used TLSv1.2"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn test_apply_pq_check_names_post_quantum_groups_the_scan_found() {
+        use crate::kex::KexMethod::{Ecdhe, MlKem};
+        let classical = |scan| {
+            let mut tls = make_test_tls();
+            tls.cipher.key_exchange = Some(kex(Ecdhe, Some("x25519"), Some(253)));
+            tls.scan = Some(scan);
+            tls.apply_pq_check();
+            tls.certificate
+                .security_warnings
+                .last()
+                .unwrap()
+                .message()
+                .to_string()
+        };
+
+        // The browser group accepted but not chosen: a preference problem.
+        let message = classical(kex_scan(
+            vec![],
+            vec![
+                kex(MlKem, Some("X25519MLKEM768"), None),
+                kex(MlKem, Some("SecP256r1MLKEM768"), None),
+                kex(Ecdhe, Some("x25519"), Some(253)),
+            ],
+        ));
+        assert!(
+            message.ends_with(
+                "; the server also accepts X25519MLKEM768 but prefers the classical group"
+            ),
+            "{message}"
+        );
+
+        // Only groups browsers do not offer.
+        let message = classical(kex_scan(
+            vec![],
+            vec![
+                kex(MlKem, Some("SecP256r1MLKEM768"), None),
+                kex(MlKem, Some("SecP384r1MLKEM1024"), None),
+            ],
+        ));
+        assert!(
+            message.ends_with(
+                "; the server also accepts SecP256r1MLKEM768, SecP384r1MLKEM1024, which browsers do not offer"
+            ),
+            "{message}"
+        );
+
+        // No post-quantum group found: the plain message.
+        let message = classical(kex_scan(
+            vec![],
+            vec![kex(Ecdhe, Some("x25519"), Some(253))],
+        ));
+        assert!(message.ends_with("future quantum computer"), "{message}");
+
+        // A post-quantum group without a name cannot be named: no hint
+        // rather than an empty list.
+        let message = classical(kex_scan(vec![], vec![kex(MlKem, None, None)]));
+        assert!(message.ends_with("future quantum computer"), "{message}");
+    }
+
+    #[test]
+    fn test_accepts_post_quantum_counts_the_negotiated_key_exchange() {
+        use crate::kex::KexMethod::{Ecdhe, MlKem};
+        let both = |tls: &TLS| (tls.accepts_post_quantum(), tls.accepts_browser_pq_group());
+
+        // Negotiated X25519MLKEM768 (the test default) proves both, scan or not,
+        // even where the scan missed it.
+        let mut tls = make_test_tls();
+        assert_eq!(both(&tls), (Some(true), Some(true)));
+        tls.scan = Some(kex_scan(
+            vec![],
+            vec![kex(Ecdhe, Some("x25519"), Some(253))],
+        ));
+        assert_eq!(both(&tls), (Some(true), Some(true)));
+
+        // A non-browser group proves only the first; the scan answers the other.
+        tls.cipher.key_exchange = Some(kex(MlKem, Some("SecP384r1MLKEM1024"), None));
+        assert_eq!(
+            both(&tls),
+            (
+                Some(true),
+                tls.scan.as_ref().unwrap().browser_pq_group_supported()
+            )
+        );
+
+        // Classical: the scan alone, and nothing without one.
+        tls.cipher.key_exchange = Some(kex(Ecdhe, Some("x25519"), Some(253)));
+        tls.scan = Some(kex_scan(
+            vec![],
+            vec![kex(MlKem, Some("X25519MLKEM768"), None)],
+        ));
+        assert_eq!(both(&tls), (Some(true), Some(true)));
+        tls.scan = None;
+        assert_eq!(both(&tls), (None, None));
+
+        // The scan's TLS 1.3 probes got no answer although the connection
+        // used TLS 1.3 (the test default): its "no" proves nothing.
+        let mut scan = kex_scan(vec![kex(Ecdhe, Some("x25519"), Some(253))], vec![]);
+        scan.protocols[1].supported = false;
+        scan.protocols[1].key_exchanges = None;
+        scan.protocols[1].key_exchanges_complete = false;
+        tls.scan = Some(scan.clone());
+        assert_eq!(both(&tls), (None, None));
+        // Over TLS 1.2 the same scan is a definite no (on a build with ML-KEM).
+        tls.cipher.version = "TLSv1.2".to_string();
+        let no = cfg!(ossl350).then_some(false);
+        assert_eq!(both(&tls), (no, no));
     }
 
     #[test]

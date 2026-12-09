@@ -4,6 +4,394 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- `example/k8s-cronjob.yml` reads its hosts from a `tlschecker-hosts`
+  ConfigMap (`--hosts-file`), so the list changes without touching the
+  CronJob. **The `tlschecker` CronJob now pushes to a Pushgateway with
+  `--fail-on never --allow-unreachable`**: a Critical certificate or one
+  unreachable host no longer fails the Job, which fails only when the check
+  itself is broken; alert in Prometheus instead. If you apply the old example
+  and alert on failed Jobs, switch to the new `tlschecker-exit-code` CronJob,
+  created suspended, which keeps the old behaviour. Both set `timeZone`,
+  `--connect-timeout`, a job-wide deadline sized for `--scan` and a single
+  retry (for exit 3 only); the metrics CronJob has no CPU limit.
+- `TLSCheckerStale` in `example/prometheus-alerts.yaml` names its other
+  causes: an unreachable host under `--allow-unreachable`, and a host removed
+  from the list.
+
+### Fixed
+
+- OCSP never gave a result for a certificate issued by an intermediate CA,
+  which is nearly every public certificate: each response was rejected with
+  "response signature verification failed", because its signature was checked
+  against the issuer as a trust anchor without allowing a non-self-signed
+  anchor. A certificate with a CRL still got a status from the CRL; one with
+  OCSP only (github.com's, for one) read `Unknown`, so a revoked certificate
+  of that kind was never reported. Broken since 2.0.2 (#194). Who may sign a
+  response is unchanged: the issuer, or a certificate it issued for OCSP
+  signing.
+
+### Security
+
+- OCSP and CRL checks accepted any certificate in the presented chain whose
+  name (or key identifier) matched the leaf's issuer as the issuer, without
+  checking that it had signed the leaf. A chain carrying a forged issuer could
+  then have a revoked certificate reported as good, through an OCSP response
+  or CRL signed with the forger's key and served over the plain-HTTP fetch.
+  The issuer must now verify the leaf's signature; otherwise the check reports
+  "the issuer in the presented chain did not sign this certificate" and the
+  status is `Unknown`.
+
+## [3.2.0] - 2026-12-08
+
+Post-quantum monitoring: the Prometheus export now carries what `--scan`
+learns about post-quantum key exchange, so a dashboard can tell a host that
+cannot do post-quantum from one that accepts it but prefers a classical group.
+`--scan` says when a key exchange list may be incomplete, and finds TLS 1.3
+behind groups outside OpenSSL's default offer. The example dashboard, alert
+rules and Kubernetes CronJob are up to date, and `example/monitoring/` starts
+a local Prometheus and Grafana to try them. The command line changes only
+additively; JSON stays at `schema_version` 1.
+
+### Added
+
+- Prometheus export of what `--scan` learns about post-quantum key exchange:
+  `tlschecker_post_quantum_supported` and
+  `tlschecker_post_quantum_browser_group_supported` (`X25519MLKEM768`) are `1`
+  or `0`, and absent when TLS 1.3 groups were not enumerated, cut short or
+  none were identified, or when the linked OpenSSL has no ML-KEM; with the negotiated
+  `tlschecker_post_quantum_key_exchange` they tell "cannot do post-quantum"
+  from "accepts it but prefers a classical group".
+  `tlschecker_key_exchange_accepted{protocol_version, key_exchange, post_quantum}`
+  is `1` per accepted key exchange.
+- `--scan` says whether each key exchange list is complete: JSON
+  `scan.protocols[].key_exchanges_complete` (`null` when not enumerated), and
+  "(may be incomplete)" in the text output and the dashboard. A list is
+  complete when the server refused the rest of the offer with a TLS alert; a
+  probe that gets no answer is retried once, and if it still gets none the
+  list keeps what was found but no longer passes for the whole truth.
+- Library: `ProtocolSupport::key_exchanges_complete`,
+  `TlsScan::accepted_key_exchanges`,
+  `TlsScan::accepted_key_exchanges_by_version`, `TlsScan::post_quantum_supported`,
+  `TlsScan::browser_pq_group_supported`, `TLS::accepts_post_quantum` and
+  `TLS::accepts_browser_pq_group`.
+- `example/monitoring/`: a Docker Compose environment (Pushgateway, Prometheus,
+  Grafana) for trying `--prometheus` locally, with the datasource and the
+  example Grafana dashboard provisioned.
+
+### Changed
+
+- The example Grafana dashboard covers every exported metric. Critical and
+  Warning tiles read `tlschecker_verdict`, replacing the fixed "Critical ≤ 15
+  days" tile, which counted short-lived certificates the status calls healthy.
+  A post-quantum section shows the negotiated and the accepted key exchanges,
+  hosts that accept `X25519MLKEM768` but prefer a classical group, and the
+  `--scan` gauges as "unknown" when absent. The inventory table is built from
+  `tlschecker_certificate_info`, so hosts checked without `--grade` keep their
+  issuer, cipher and key exchange. Adds a Host variable; Expired counts by
+  hour, not by day; grade-score colours follow the letter bands. The default
+  time range is 24 hours (was 90 days, whose 2-hour query step left the
+  over-time panels empty until Prometheus had hours of history).
+- Example alert rules: `TLSCertExpiringSoon` (a fixed 15 days, which fired
+  for most of a short-lived certificate's life) is replaced by
+  `TLSHostWarning` on `tlschecker_verdict == 1`, whose expiry window follows
+  the certificate's lifetime like `TLSHostCritical`'s. A days-based SLO stays
+  available through `--min-validity` and `TLSCertBelowMinValidity`.
+- `example/k8s-cronjob.yml` pins the 3.2.0 image (was 2.0.0), and its
+  Prometheus pattern runs `--scan --pq-check` to fill the dashboard's grade
+  and post-quantum panels.
+
+### Fixed
+
+- `--scan` reported TLS 1.3 as unsupported, with no ciphers or key exchanges,
+  for a server that accepts TLS 1.3 only with groups outside OpenSSL's default
+  offer (`SecP384r1MLKEM1024`, a pure ML-KEM group, a brainpool curve). The
+  TLS 1.3 probe now retries with every candidate group, as the connection
+  itself already did.
+- The Prometheus `issuer` label (on `tlschecker_certificate_info`) was the
+  placeholder `None` for an issuer with no organization, common for private
+  and test CAs. It now falls back to the issuer's common name, then `-`, like
+  the summary table's Issuer column.
+- Example alert rules: the `TLSCertExpired` and `TLSCertRevoked` descriptions
+  used an `issuer` label that only `tlschecker_certificate_info` carries, so
+  they rendered "(issuer )", and `TLSCertExpired` printed a negative day count
+  ("-5 days past expiry").
+
+### Breaking
+
+- Library only (the command line is not affected): `probe::ProtocolSupport`
+  has a new `key_exchanges_complete` field.
+
+## [3.1.0] - 2026-12-07
+
+Weak and pre-post-quantum cryptography: weak keys and weak key exchanges are
+now findings, every connection reports its key exchange and whether it is
+post-quantum, `--scan` lists every key exchange the server accepts, and
+`--pq-check` / `--require-pq` report or require post-quantum key exchange. See
+the README's *Post-quantum key exchange* section. The command line changes
+only additively; JSON stays at `schema_version` 1.
+
+### Added
+
+- A `weak-key` finding (Warning, label `WEAK KEY`) for a certificate or
+  intermediate with an RSA or DSA key under 2048 bits or an EC key under 224
+  bits. A 1024-bit RSA certificate used to pass as Healthy: the key size only
+  lowered the grade, and the grade never sets the status. A root the server
+  sends is not checked, since clients use their own copy. Accept it with
+  `--allow weak-key`.
+- Each certificate in the chain now shows its public key: a `Key:` line in
+  the text output's chain listing and in the dashboard explorer, and a `key`
+  object (`algorithm`, `bits`; `null` if unreadable) on every JSON `chain`
+  entry. Before, only the leaf's key was shown anywhere.
+- The negotiated key exchange is shown everywhere, read from the connection:
+  for example `X25519MLKEM768 (post-quantum)`, `ECDHE x25519`, `DHE 1024-bit`
+  or `RSA (no forward secrecy)`. It is a `Key exchange:` line in text output, a
+  line in the dashboard and its explorer, a Key Exchange column with `--wide`,
+  `connection.key_exchange` in JSON (`method`, `group`, `bits`,
+  `post_quantum`, `forward_secrecy`; additive, schema 1), and a
+  `tlschecker_post_quantum_key_exchange` gauge plus a `key_exchange` label on
+  `tlschecker_certificate_info` in Prometheus.
+- A `weak-key-exchange` finding (Warning, label `WEAK KEY EXCHANGE`) for a
+  negotiated DHE group under 2048 bits (or an elliptic curve under 224 bits).
+  Accept it with `--allow weak-key-exchange`.
+- `--pq-check` lists a classical key exchange as a `classical-key-exchange`
+  finding (Info, label `NOT POST-QUANTUM`). Like `not-in-ct`, it changes
+  neither the status nor the grade.
+- `--scan` lists the key exchanges the server accepts at TLS 1.2 and 1.3:
+  every TLS 1.3 group (post-quantum, elliptic-curve, finite-field), every
+  TLS 1.2 elliptic curve including the legacy ones under 224 bits, DHE with
+  the size of the server's group, and RSA key transport. It is a "Supported
+  Key Exchanges" block in text output, a "Key Exchange Scan" section in the
+  dashboard explorer, and `scan.protocols[].key_exchanges` in JSON (additive,
+  schema 1). A weak one the server accepts but did not negotiate, such as
+  1024-bit DHE behind a preferred ECDHE, is a `weak-key-exchange` finding and
+  caps the grade at C. With `--pq-check`, the `classical-key-exchange` finding
+  says when the server accepts `X25519MLKEM768` but prefers a classical group,
+  or accepts post-quantum only through groups browsers do not offer.
+- `--require-pq` (implies `--pq-check`) makes `classical-key-exchange` a
+  Warning instead of Info, so `--fail-on warning` fails a run on a host that is
+  not post-quantum. Hosts whose key exchange could not be identified are not
+  findings; a note on stderr counts them. The `classical-key-exchange` message
+  also says when the connection used a protocol older than TLS 1.3, which no
+  post-quantum group supports.
+
+### Changed
+
+- A weak key caps the grade at C, like a weak cipher, and the Certificate Key
+  Size reason says so. On its own, the key-size category left a 1024-bit RSA
+  key on an otherwise modern server at A.
+- The Key Exchange grade category scores the negotiated key exchange when it
+  is known, rather than guessing from the cipher suite name: a TLS 1.3 FFDHE
+  group scores as DHE (80) instead of ECDHE (100), RSA key transport behind a
+  suite such as `AES256-GCM-SHA384` as RSA (30) instead of unknown (20), and a
+  DHE group under 2048 bits as weak (20), which also caps the grade at C.
+- The retry for servers that reject the first handshake now offers every key
+  exchange group, including the post-quantum ones browsers leave out, so a
+  server that accepts only `SecP384r1MLKEM1024` or `MLKEM1024` can be checked
+  instead of failing the handshake (exit 3).
+- A chain certificate without a Common Name is named by its subject DN in
+  findings (e.g. `O=Legacy Trust, OU=Class 3 CA`) instead of `Unknown`.
+- An RSA-PSS key is named `RSA-PSS` instead of `Unknown`.
+- The Docker image is now built with Rust 1.100.1 (was 1.98). The MSRV stays
+  at 1.88.0.
+
+### Fixed
+
+- A leaf signed with SHA-1 or MD5 was reported twice as `weak-signature`.
+- A self-signed root the server sends was reported as `weak-signature` for its
+  own SHA-1 signature, which no client checks. Roots are now skipped, as they
+  already were for `expiring-intermediate`.
+- An intermediate the server sends twice was reported twice
+  (`expiring-intermediate`).
+
+### Breaking
+
+- Library only (the command line is not affected): `SecurityWarning` has new
+  `WeakKey`, `WeakKeyExchange` and `ClassicalKeyExchange` variants,
+  `grading::GradingInput` new `has_weak_key`, `key_exchange` and
+  `accepts_weak_key_exchange` fields, `verdict::VerdictPolicy` a new
+  `require_pq` field, `Cipher` a new `key_exchange` field (see
+  the new `kex` module), `probe::ProtocolSupport` a new `key_exchanges` field,
+  and `Chain` new `key_algorithm` / `key_bits` fields.
+
+## [3.0.0] - 2026-10-16
+
+One status for every host and an exit code you can gate CI on (#205, #206), a
+versioned JSON schema (#208), and binaries for Windows plus a Homebrew tap
+(#215). See the README's *Status & exit codes* and *JSON output* sections for
+the full rules, and *Migration* below to upgrade from v2.
+
+**What v3 keeps stable.** From 3.0.0 on, the command line follows semver:
+flags, exit codes, the status and severity table, and JSON `schema_version` 1
+change incompatibly only in a major version. The Rust library API
+(`tlschecker::TLS` and the rest of the crate) is not covered yet: it may still
+change in 3.x minor releases until the crate is published on crates.io (#21).
+
+### Breaking
+
+1. **tlschecker fails by default.** It exits 1 when any host is Critical and 3
+   when a host could not be checked. v2 exited 0 unless `--exit-code` was set.
+2. **Fixed exit codes:** 0 ok, 1 certificate problem, 2 usage/config, 3 host(s)
+   not checked, 4 internal. Precedence: 1 beats 3.
+   - Config and validation errors, and out-of-range `--connect-timeout` /
+     `--concurrency`, move from 1 to 2.
+   - Runtime and dashboard terminal errors move from 1 to 4.
+3. **One status everywhere (#205).** The summary Status column, text, JSON, the
+   dashboard, Prometheus and the exit code all use
+   `tlschecker::verdict::assess`.
+   - The summary now shows Critical for hostname mismatch and revoked
+     certificates (v2 showed Healthy), and Warning for self-signed, untrusted
+     or any warning.
+   - The dashboard now shows hostname mismatch as Critical (was Warning).
+   - A host whose only finding is not-in-CT is now Healthy, because that
+     finding is Info (was Warning).
+4. **Expiry windows are now "fewer than".**
+   - Critical below 15 days (was ≤ 15); Warning below 30 days (was ≤ 30).
+   - Certificates with a lifetime under 90 days use the last sixth (Critical)
+     or third (Warning) of their lifetime.
+   - `--min-validity N` now also makes the status Critical below N days, with
+     exactly v2's `< N`, and replaces the default critical window. 0 means only
+     expired certificates are Critical.
+5. **`--exit-code` / `exit_code` are deprecated.** 1 is a no-op (it is the
+   default). 0 means `--fail-on never`, and unreachable hosts still exit 3. Any
+   other value is an error (exit 2).
+6. **`--fail-on-error` is a deprecated no-op.** Use `--allow-unreachable` to
+   opt out.
+7. **`--export-pem` follows the same exit rules.** Extraction scripts need
+   `--fail-on never`.
+8. **Prometheus `instance` includes the port when it is not 443** (#207):
+   `example.com:8443` instead of `example.com`. Hosts on 443 keep their series.
+   Before, two ports of one host shared a grouping key and each push replaced
+   the other's series.
+9. **New JSON schema (#208).** `-o json` prints
+   `{"schema_version": 1, "results": [...]}` instead of a bare array of the
+   library's `TLS` structs:
+   - Hosts that could not be checked are listed (`"outcome": "error"` with an
+     `error` object) instead of being missing from the output.
+   - Missing values are `null`, never the string `"None"`; every key is always
+     present.
+   - Dates are RFC 3339 (`not_before` / `not_after`) with the Unix seconds
+     alongside, also for each `chain` entry.
+   - Fields are grouped and renamed, e.g. `certificate.validity_days` →
+     `certificate.days_remaining`, `certificate.issued` → `certificate.issuer`,
+     `cipher.name` / `cipher.version` → `connection.cipher` /
+     `connection.protocol`, `cert_ver` "2" → `version` 3, `cert_sha256` →
+     `fingerprints.sha256`, `revocation_status` / `revocation_detail` →
+     `revocation.status` / `revocation.detail`, `ct_detail` → `ct.detail`.
+   - `security_warnings` is gone: every warning is a finding in `status`, with
+     its code and severity.
+   From schema version 1 on, changes are additive; anything else bumps
+   `schema_version`.
+
+### Added
+
+- `--fail-on <critical|warning|never>` and the `fail_on` config key.
+- `--allow <finding>` to accept a finding: it is still reported, marked
+  `allowed`, but no longer affects the status or the exit code.
+- `--allow-unreachable` to tolerate hosts that cannot be reached, as long as at
+  least one host was checked.
+- A `status` object in each JSON result: `{"verdict": "critical",
+  "findings": [{"code", "severity", "allowed", "message"}]}`.
+- A `Status:` line and a "Findings" block in text output; a "Findings" footer
+  in the summary table.
+- The `tlschecker_verdict` Prometheus gauge (0 healthy, 1 warning, 2 critical).
+- A stderr explanation of every non-zero exit, naming the findings, the counts
+  and the flag that changes the outcome.
+- The exit-status table in `--help`.
+- `port`, `target` and `input` in each JSON result and a `Port:` line in text
+  output.
+- **Windows binary and Homebrew tap** (#215): releases ship
+  `tlschecker-windows-x86_64.zip` (static C runtime, no Visual C++
+  redistributable needed), and `brew install jbovet/tap/tlschecker` installs
+  the macOS / Linux binary with shell completions. Connection-failure hints
+  also recognize Windows socket errors, in any system language.
+- `--output` as the long form of `-o`; `--hosts-file <PATH>` and `-` to read
+  hosts from a file or stdin; `--wide` for the summary table; `--completions
+  <SHELL>` to print a shell completion script (#214).
+- `-v` / `-vv` / `-q` to choose how much is shown on stderr (`-v`/`-vv` raise
+  tlschecker's own messages; other crates stay at warnings), and `RUST_LOG`
+  support (#209).
+- `error.hint` in JSON error entries: the same plain-language explanation
+  stderr shows. The dashboard shows it above the raw error.
+- The `tlschecker::verdict` library module and `SecurityWarning::message()`.
+- `tlschecker::rfc3339_from_unix`, and `valid_from_unix` / `valid_to_unix` on
+  `Chain`.
+- A `weak-protocol` / `weak-cipher` finding (Warning) for a weak protocol or
+  cipher **negotiated** on the connection, without `--scan` (#217). A host
+  reachable only through the legacy-protocol retry used to read Healthy while
+  graded D.
+
+### Changed
+
+- **stderr reads like a CLI, not a log** (#209). Lines are `error: …` /
+  `warning: …` with no timestamp, module path or span fields, and colour only
+  when stderr is a terminal and `NO_COLOR` is unset. Info-level messages (e.g.
+  the legacy-protocol retry) are no longer shown by default. A host that could
+  not be checked reads `error: <host>: <plain-language reason>` for common
+  errors (wrong port, refused, DNS, timeout, handshake rejected, client
+  certificate required, …); the raw error is shown with `-v`.
+- Running `tlschecker` with no arguments (and no `tlschecker.toml` in the
+  current directory) prints the help instead of an error. The "no hosts" error is one line.
+- **README first screen rewritten** (#213): what tlschecker does in one
+  sentence, the dashboard demo, and a quick start (install → check → JSON →
+  CI gate) with real output. "Experimental" is gone from the README, the crate
+  description and `--help`.
+- **Slimmer summary table** (#214): `Host | Days left | Issuer | Protocol |
+  Revocation | Status` (+ Grade / CT). The Expired and Self-Signed columns are
+  gone — the Status column and the Findings section say both, with the reason
+  — and Cipher Suite / Hours left moved behind `--wide`. The Issuer column falls
+  back to the issuer's CN when it has no organization (it showed `None`).
+
+### Fixed
+
+- #205: the summary table, dashboard and exit code disagreed about the same
+  host.
+- #206: a run where every host was unreachable exited 0.
+- #207: checking several ports of one host printed identical `host` labels in
+  the summary table and findings; they now read `host:port`.
+- #208: JSON silently dropped hosts that could not be checked.
+- A `tlschecker.toml` in the current directory that failed to parse was
+  silently ignored, dropping its hosts and settings; its error is now reported
+  (exit 2).
+- #221: a port written out that equals the scheme's default (`http://host:80`)
+  was ignored and the host was checked on 443. A written port is now always
+  used; a URL without a port (`http://host`) is still checked on 443.
+- Config errors now print the actual error, not only the usage hints.
+- `--fail-on-error` alone used to do nothing (it needed `--exit-code`).
+- `--exit-code 256` silently exited 0.
+
+### Security
+
+- rustls 0.23.46 (#204) fixes RUSTSEC-2026-0346, -0347, -0348 and -0349.
+  rustls is only used for the crt.sh, OCSP and CRL downloads and none of the
+  four is reachable from tlschecker, but `cargo audit` is clean again.
+
+### Migration
+
+| v2 | v3 |
+|---|---|
+| `--exit-code 1` | drop it |
+| `--exit-code 1 --fail-on-error` | drop both |
+| relied on exit 0 / monitoring cron / Prometheus | `--fail-on never` (add `--allow-unreachable` to also ignore down hosts) |
+| config `exit_code = 0` | `fail_on = "never"` |
+| config `exit_code = 1` | delete it |
+| `--exit-code N` with `$? -eq N` | test for 1 |
+| matched 1 for config errors | match 2 |
+| check by IP without IP SANs | `--allow hostname-mismatch` or check by name |
+| short-lived certs with a fixed SLO | `--min-validity` |
+| export chains from broken hosts | `--export-pem --fail-on never` |
+| `jq '.[]'` | `jq '.results[]'` (and `select(.outcome == "checked")` to skip failed hosts) |
+| `.certificate.validity_days` / `.certificate.issued` | `.certificate.days_remaining` / `.certificate.issuer` |
+| `.cipher.name` / `.cipher.version` | `.connection.cipher` / `.connection.protocol` |
+| `.certificate.cert_sha256` | `.certificate.fingerprints.sha256` |
+| `.certificate.security_warnings` | `.status.findings` |
+| summary columns Cipher Suite / Hours before expired | `--wide` (or `-o text` / `-o json`) |
+| summary columns Expired / Self-Signed | the Status column and Findings section |
+| `tlschecker $(cat hosts.txt)` | `tlschecker --hosts-file hosts.txt` (or `… \| tlschecker -`) |
+
 ## [2.0.2] - 2026-09-29
 
 ### Added
@@ -109,6 +497,10 @@ scanning, and Certificate Transparency support.
 
 See the Git history for changes in 1.1.1 and earlier.
 
+[Unreleased]: https://github.com/jbovet/tlschecker/compare/v3.2.0...HEAD
+[3.2.0]: https://github.com/jbovet/tlschecker/compare/v3.1.0...v3.2.0
+[3.1.0]: https://github.com/jbovet/tlschecker/compare/v3.0.0...v3.1.0
+[3.0.0]: https://github.com/jbovet/tlschecker/compare/v2.0.2...v3.0.0
 [2.0.1]: https://github.com/jbovet/tlschecker/compare/v2.0.0...v2.0.1
 [2.0.2]: https://github.com/jbovet/tlschecker/compare/v2.0.1...v2.0.2
 [2.0.0]: https://github.com/jbovet/tlschecker/compare/v1.1.1...v2.0.0

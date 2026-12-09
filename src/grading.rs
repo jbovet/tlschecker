@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::kex::{KexMethod, KeyExchange};
+
 /// Individual category score on a 0-100 scale.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct CategoryScore {
@@ -35,12 +37,19 @@ pub struct GradingInput {
     pub protocol_version: String,
     pub cipher_name: String,
     pub cipher_bits: i32,
+    /// The negotiated key exchange, when it could be determined. Scores the
+    /// Key Exchange category (the cipher name is the fallback), and a weak one
+    /// ([`KeyExchange::weakness`]) caps the grade at C.
+    pub key_exchange: Option<KeyExchange>,
     pub cert_key_bits: u32,
     pub cert_key_algorithm: String,
     pub is_expired: bool,
     pub is_self_signed: bool,
     pub has_incomplete_chain: bool,
     pub has_weak_signature: bool,
+    /// The leaf or an intermediate has a public key below the safe minimum
+    /// (RSA/DSA < 2048 bits, EC < 224 bits).
+    pub has_weak_key: bool,
     pub has_hostname_mismatch: bool,
     /// A presented certificate's signature does not verify against the key of
     /// the issuer found for it in the chain.
@@ -49,6 +58,10 @@ pub struct GradingInput {
     pub supports_obsolete_protocol: bool,
     /// Server accepts a weak cipher suite, via `--scan`.
     pub accepts_weak_cipher: bool,
+    /// Server accepts a weak key exchange ([`KeyExchange::weakness`]) that it
+    /// did not negotiate here, via `--scan`. Caps the grade at C, like a weak
+    /// negotiated one.
+    pub accepts_weak_key_exchange: bool,
     pub is_revoked: bool,
     /// The presented chain did not build to a trusted system root.
     pub is_untrusted: bool,
@@ -86,9 +99,28 @@ fn score_cipher_bits(bits: i32) -> (u8, String) {
 
 /// Score the key exchange mechanism.
 ///
-/// Forward secrecy (ECDHE/DHE) is strongly preferred.
-/// TLS 1.3 ciphers (prefixed with `TLS_`) always use ephemeral key exchange.
-fn score_key_exchange(cipher_name: &str) -> (u8, String) {
+/// Forward secrecy (ECDHE/DHE) is strongly preferred. The negotiated key
+/// exchange decides when it is known, so a TLS 1.3 FFDHE group scores as DHE
+/// and a small DHE group as weak; otherwise the cipher suite name is the
+/// guide, and TLS 1.3 suites (prefixed with `TLS_`) count as ECDHE.
+fn score_key_exchange(cipher_name: &str, kex: Option<&KeyExchange>) -> (u8, String) {
+    if let Some(kex) = kex {
+        if let Some(weakness) = kex.weakness() {
+            return (20, format!("{weakness} - Weak; caps the grade at C"));
+        }
+        return match kex.method {
+            KexMethod::MlKem => (
+                100,
+                format!(
+                    "{} - Post-quantum, forward secrecy",
+                    kex.group.as_deref().unwrap_or("ML-KEM")
+                ),
+            ),
+            KexMethod::Ecdhe => (100, format!("{} - Forward secrecy", kex.label())),
+            KexMethod::Dhe => (80, format!("{} - Forward secrecy", kex.label())),
+            KexMethod::Rsa => (30, "RSA key exchange - No forward secrecy".into()),
+        };
+    }
     if cipher_name.contains("ECDHE") || cipher_name.starts_with("TLS_") {
         (100, "ECDHE - Forward secrecy".into())
     } else if cipher_name.contains("DHE") {
@@ -196,9 +228,9 @@ fn score_to_letter(score: u8) -> String {
 const CAP_NEGOTIATED_OBSOLETE_PROTOCOL: u8 = 54; // D max
 
 /// Ceiling applied for trust problems (self-signed, untrusted chain, hostname
-/// mismatch, invalid chain signature) and for
-/// scan-/negotiation-discovered weaknesses (obsolete protocol support, weak
-/// cipher).
+/// mismatch, invalid chain signature), for a weak key in the leaf or an
+/// intermediate, for a weak negotiated key exchange, and for scan-/
+/// negotiation-discovered weaknesses (obsolete protocol support, weak cipher).
 ///
 /// Set to the top of the C band in [`score_to_letter`] so the cap means
 /// "C at best" — keep this in lockstep with that band if it ever changes.
@@ -222,12 +254,31 @@ const CAP_TRUST_OR_WEAKNESS: u8 = 69; // C max
 ///   the grade honest when no system trust store is available (trust `Unknown`)
 /// - Accepts a weak cipher (negotiated, or discovered via `--scan`) or supports
 ///   an obsolete protocol (SSLv3/TLS 1.0, via `--scan`): score capped at 69 (C max)
+/// - Weak key exchange (DHE < 2048 bits, ECDHE < 224 bits), negotiated or
+///   accepted (`--scan`): score capped at 69 (C max)
+/// - Weak key in the leaf or an intermediate (RSA/DSA < 2048 bits, EC < 224
+///   bits): score capped at 69 (C max). The key-size category already scores
+///   the leaf low, but at 15% weight that alone leaves a 1024-bit RSA leaf on
+///   an otherwise modern server at A (91), and an intermediate's key is not
+///   scored at all
 pub fn calculate_grade(input: &GradingInput) -> TLSGrade {
     let (protocol_score, protocol_reason) = score_protocol(&input.protocol_version);
     let (cipher_score, cipher_reason) = score_cipher_bits(input.cipher_bits);
-    let (kex_score, kex_reason) = score_key_exchange(&input.cipher_name);
-    let (key_size_score, key_size_reason) =
+    let (kex_score, mut kex_reason) =
+        score_key_exchange(&input.cipher_name, input.key_exchange.as_ref());
+    if input.accepts_weak_key_exchange {
+        // The category scores the negotiated key exchange, so without this a
+        // weak one the server merely accepts would cap the grade unexplained.
+        kex_reason
+            .push_str("; the server also accepts a weak key exchange, which caps the grade at C");
+    }
+    let (key_size_score, mut key_size_reason) =
         score_cert_key_size(input.cert_key_bits, &input.cert_key_algorithm);
+    if input.has_weak_key {
+        // The category scores only the leaf, so without this a weak
+        // intermediate would cap the grade with nothing saying why.
+        key_size_reason.push_str("; weak key in the chain caps the grade at C");
+    }
     let (trust_score, trust_reason) = score_certificate_trust(input);
 
     let categories = vec![
@@ -287,6 +338,17 @@ pub fn calculate_grade(input: &GradingInput) -> TLSGrade {
     if input.supports_obsolete_protocol || input.accepts_weak_cipher {
         composite = composite.min(CAP_TRUST_OR_WEAKNESS);
     }
+    if input.has_weak_key {
+        composite = composite.min(CAP_TRUST_OR_WEAKNESS);
+    }
+    if input.accepts_weak_key_exchange
+        || input
+            .key_exchange
+            .as_ref()
+            .is_some_and(|k| k.weakness().is_some())
+    {
+        composite = composite.min(CAP_TRUST_OR_WEAKNESS);
+    }
 
     let grade = score_to_letter(composite);
 
@@ -306,16 +368,19 @@ mod tests {
             protocol_version: "TLSv1.3".into(),
             cipher_name: "TLS_AES_256_GCM_SHA384".into(),
             cipher_bits: 256,
+            key_exchange: None,
             cert_key_bits: 2048,
             cert_key_algorithm: "RSA".into(),
             is_expired: false,
             is_self_signed: false,
             has_incomplete_chain: false,
             has_weak_signature: false,
+            has_weak_key: false,
             has_hostname_mismatch: false,
             has_invalid_chain_signature: false,
             supports_obsolete_protocol: false,
             accepts_weak_cipher: false,
+            accepts_weak_key_exchange: false,
             is_revoked: false,
             is_untrusted: false,
         };
@@ -587,10 +652,73 @@ mod tests {
 
     #[test]
     fn test_key_exchange_scoring() {
-        assert_eq!(score_key_exchange("ECDHE-RSA-AES256-GCM-SHA384").0, 100);
-        assert_eq!(score_key_exchange("TLS_AES_256_GCM_SHA384").0, 100);
-        assert_eq!(score_key_exchange("DHE-RSA-AES256-GCM-SHA384").0, 80);
-        assert_eq!(score_key_exchange("AES256-GCM-SHA384").0, 20); // unknown
+        // Without a known key exchange, the suite name is the guide.
+        assert_eq!(
+            score_key_exchange("ECDHE-RSA-AES256-GCM-SHA384", None).0,
+            100
+        );
+        assert_eq!(score_key_exchange("TLS_AES_256_GCM_SHA384", None).0, 100);
+        assert_eq!(score_key_exchange("DHE-RSA-AES256-GCM-SHA384", None).0, 80);
+        assert_eq!(score_key_exchange("AES256-GCM-SHA384", None).0, 20); // unknown
+    }
+
+    fn kex(method: KexMethod, group: Option<&str>, bits: Option<u32>) -> KeyExchange {
+        KeyExchange {
+            method,
+            group: group.map(str::to_string),
+            bits,
+        }
+    }
+
+    #[test]
+    fn test_key_exchange_scoring_uses_the_negotiated_group() {
+        let tls13 = "TLS_AES_256_GCM_SHA384";
+        let pq = kex(KexMethod::MlKem, Some("X25519MLKEM768"), None);
+        assert_eq!(
+            score_key_exchange(tls13, Some(&pq)),
+            (
+                100,
+                "X25519MLKEM768 - Post-quantum, forward secrecy".to_string()
+            )
+        );
+        let ecdhe = kex(KexMethod::Ecdhe, Some("x25519"), Some(253));
+        assert_eq!(
+            score_key_exchange(tls13, Some(&ecdhe)),
+            (100, "ECDHE x25519 - Forward secrecy".to_string())
+        );
+        // A TLS 1.3 suite name used to count every group as ECDHE.
+        let ffdhe = kex(KexMethod::Dhe, Some("ffdhe2048"), Some(2048));
+        assert_eq!(
+            score_key_exchange(tls13, Some(&ffdhe)),
+            (80, "DHE ffdhe2048 - Forward secrecy".to_string())
+        );
+        // A suite naming no key exchange used to score as unknown.
+        let rsa = kex(KexMethod::Rsa, None, None);
+        assert_eq!(score_key_exchange("AES256-GCM-SHA384", Some(&rsa)).0, 30);
+        let weak = kex(KexMethod::Dhe, None, Some(1024));
+        assert_eq!(
+            score_key_exchange("DHE-RSA-AES128-GCM-SHA256", Some(&weak)),
+            (
+                20,
+                "DHE 1024-bit group (minimum 2048) - Weak; caps the grade at C".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn test_weak_key_exchange_caps_at_c() {
+        let dhe = |bits| {
+            make_input(|i| {
+                i.protocol_version = "TLSv1.2".into();
+                i.cipher_name = "DHE-RSA-AES256-GCM-SHA384".into();
+                i.key_exchange = Some(kex(KexMethod::Dhe, None, Some(bits)));
+            })
+        };
+        let strong = calculate_grade(&dhe(2048));
+        assert!(strong.score > 69, "{strong:?}");
+        let weak = calculate_grade(&dhe(1024));
+        assert_eq!(weak.score, 69);
+        assert_eq!(weak.grade, "C");
     }
 
     // ── score_cipher_bits edge cases ─────────────────────────────────
@@ -809,12 +937,81 @@ mod tests {
     }
 
     #[test]
+    fn test_weak_key_caps_at_c() {
+        // The key-size category alone barely dents a modern configuration:
+        // a 1024-bit RSA leaf still scores A...
+        let uncapped = calculate_grade(&make_input(|i| i.cert_key_bits = 1024));
+        assert_eq!(uncapped.score, 91);
+        assert_eq!(uncapped.grade, "A");
+
+        // ...so the weak-key finding caps it at the top of the C band.
+        let capped = calculate_grade(&make_input(|i| {
+            i.cert_key_bits = 1024;
+            i.has_weak_key = true;
+        }));
+        assert_eq!(capped.score, 69);
+        assert_eq!(capped.grade, "C");
+
+        // A weak intermediate key is not scored by the key-size category (it
+        // only sees the leaf), so the cap is what moves the grade, and the
+        // category's reason is what explains it.
+        let weak_intermediate = calculate_grade(&make_input(|i| {
+            i.cert_key_bits = 4096;
+            i.has_weak_key = true;
+        }));
+        assert_eq!(weak_intermediate.grade, "C");
+        let key_size = weak_intermediate
+            .categories
+            .iter()
+            .find(|c| c.category == "Certificate Key Size")
+            .unwrap();
+        assert_eq!(key_size.score, 100);
+        assert_eq!(
+            key_size.reason,
+            "RSA 4096-bit - Excellent; weak key in the chain caps the grade at C"
+        );
+
+        // Without a weak key the reason is unchanged.
+        let strong = calculate_grade(&make_input(|i| i.cert_key_bits = 4096));
+        assert!(strong
+            .categories
+            .iter()
+            .all(|c| !c.reason.contains("weak key")));
+    }
+
+    #[test]
     fn test_key_exchange_ecdh_static() {
-        assert_eq!(score_key_exchange("ECDH-RSA-AES256-SHA384").0, 50);
+        assert_eq!(score_key_exchange("ECDH-RSA-AES256-SHA384", None).0, 50);
     }
 
     #[test]
     fn test_key_exchange_rsa() {
-        assert_eq!(score_key_exchange("RSA-AES256-SHA256").0, 30);
+        assert_eq!(score_key_exchange("RSA-AES256-SHA256", None).0, 30);
+    }
+
+    #[test]
+    fn test_scan_accepted_weak_key_exchange_caps_at_c() {
+        // Negotiated post-quantum, but a scan found the server also taking a
+        // 1024-bit DHE group.
+        let input = make_input(|i| {
+            i.cert_key_bits = 4096;
+            i.accepts_weak_key_exchange = true;
+        });
+        let grade = calculate_grade(&input);
+        assert_eq!(grade.score, CAP_TRUST_OR_WEAKNESS);
+        assert_eq!(grade.grade, "C");
+        // The breakdown says why.
+        let kex = grade
+            .categories
+            .iter()
+            .find(|c| c.category == "Key Exchange")
+            .unwrap();
+        assert!(
+            kex.reason.ends_with(
+                "; the server also accepts a weak key exchange, which caps the grade at C"
+            ),
+            "{}",
+            kex.reason
+        );
     }
 }

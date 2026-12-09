@@ -1,78 +1,144 @@
-# TLSChecker
+# tlschecker
 
-Experimental TLS/SSL certificate command-line checker
+Check the TLS certificates of every host you run, in one command: expiry,
+revocation (OCSP and CRL), hostname and chain trust. Each host gets one status,
+and the run one exit code your CI can gate on. A single binary for Linux, macOS
+and Windows.
 
-[![codecov](https://codecov.io/gh/jbovet/tlschecker/branch/main/graph/badge.svg?token=MN4EE3WYQ6)](https://codecov.io/gh/jbovet/tlschecker)
+[![CI](https://github.com/jbovet/tlschecker/actions/workflows/minimal.yml/badge.svg?branch=main)](https://github.com/jbovet/tlschecker/actions/workflows/minimal.yml)
+[![Release](https://img.shields.io/github/v/release/jbovet/tlschecker)](https://github.com/jbovet/tlschecker/releases/latest)
+[![Docker](https://img.shields.io/docker/v/josebovet/tlschecker?label=docker&sort=semver)](https://hub.docker.com/r/josebovet/tlschecker)
+[![License](https://img.shields.io/github/license/jbovet/tlschecker)](LICENSE)
+<!-- crates.io badge: add once the crate is published (#21). -->
 
-## Docker run
+![The dashboard checking six hosts, then opening one certificate in the explorer](img/demo.gif)
 
-[DockerHub](https://hub.docker.com/repository/docker/josebovet/tlschecker)
+## Quick start
 
-Build the image locally:
-
-```sh
-docker build -t tlschecker:local .
-```
-
-Run the CLI from the container:
-
-```sh
-docker run --rm tlschecker:local example.com
-```
-
-For the interactive TUI, run the container with a pseudo-TTY and stdin attached:
+**1. Install** — one line per channel; every release archive has a `.sha256`
+next to it on the [releases page](https://github.com/jbovet/tlschecker/releases).
 
 ```sh
-docker run --rm -it tlschecker:local example.com
+# Homebrew (macOS, Linux) — also installs bash/zsh/fish completions
+brew install jbovet/tap/tlschecker
+
+# Linux / macOS binary: use linux-x86_64, linux-aarch64, macos-x86_64 or macos-aarch64
+curl -fsSL https://github.com/jbovet/tlschecker/releases/latest/download/tlschecker-linux-x86_64.tar.gz | tar -xz && sudo install tlschecker /usr/local/bin/
+
+# Docker (linux/amd64, linux/arm64)
+docker run --rm josebovet/tlschecker example.com
+
+# From source (needs a C compiler and perl: OpenSSL is built in)
+cargo install --locked --git https://github.com/jbovet/tlschecker
 ```
 
-The TUI is only used when stdout is an interactive terminal. In non-interactive environments (pipelines, redirected output, CI), the container falls back to the classic text output.
+```powershell
+# Windows (x86_64, PowerShell): unpacks tlschecker.exe into the current directory
+Invoke-WebRequest https://github.com/jbovet/tlschecker/releases/latest/download/tlschecker-windows-x86_64.zip -OutFile tlschecker.zip; Expand-Archive tlschecker.zip .
+```
 
-If you are utilizing M1 or higher, please add the option --platform linux/x86_64.
+**2. Check your hosts.** `tlschecker example.com` opens the dashboard above in
+a terminal. Piped, or with `--no-dashboard`, it prints a summary, the findings
+behind each status, and why the run failed:
+
+```console
+$ tlschecker --no-dashboard shop.example.com api.example.com legacy.example.com old.example.com
+┌────────────────────┬───────────┬─────────────┬──────────┬─────────────┬──────────┐
+│ Host               ┆ Days left ┆ Issuer      ┆ Protocol ┆ Revocation  ┆ Status   │
+╞════════════════════╪═══════════╪═════════════╪══════════╪═════════════╪══════════╡
+│ shop.example.com   ┆     62    ┆ Example CA  ┆ TLSv1.3  ┆ Not checked ┆  Healthy │
+├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌┤
+│ api.example.com    ┆     8     ┆ Example CA  ┆ TLSv1.3  ┆ Not checked ┆ Critical │
+├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌┤
+│ legacy.example.com ┆    264    ┆ Internal CA ┆ TLSv1.3  ┆ Not checked ┆  Warning │
+├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌┤
+│ old.example.com    ┆     -5    ┆ Example CA  ┆ TLSv1.3  ┆ Not checked ┆ Critical │
+└────────────────────┴───────────┴─────────────┴──────────┴─────────────┴──────────┘
+
+Findings:
+
+  Host: api.example.com (Critical)
+    [critical] EXPIRES SOON: 8 days left (below 15 days)
+
+  Host: legacy.example.com (Warning)
+    [warning] UNTRUSTED: Certificate chain is not trusted: unable to get local issuer certificate
+
+  Host: old.example.com (Critical)
+    [critical] EXPIRED: Certificate expired on Oct 11 12:39:02 2026 GMT
+    [warning] UNTRUSTED: Certificate chain is not trusted: certificate has expired
+error: api.example.com: Critical - EXPIRES SOON: 8 days left (below 15 days)
+error: old.example.com: Critical - EXPIRED: Certificate expired on Oct 11 12:39:02 2026 GMT
+error: 4 host(s): 2 critical, 1 warning, 1 healthy, 0 not checked -> exit 1 (certificate problem at --fail-on critical; report only: --fail-on never; accept one finding: --allow <finding>)
+```
+
+Add `--check-revocation` to ask each CA over OCSP (CRL as the fallback),
+`--hosts-file hosts.txt` or `-` (stdin) for long lists, and `--grade`, `--scan`,
+`--ct-check` or `--pq-check` for more (see [How to use](#how-to-use)).
+
+**3. Script it.** `-o json` prints one versioned document, every host included
+— see [JSON output](#json-output):
+
+```console
+$ tlschecker -o json --fail-on never shop.example.com api.example.com legacy.example.com old.example.com \
+    | jq -c '.results[] | {target, verdict: .status.verdict, days: .certificate.days_remaining}'
+{"target":"shop.example.com","verdict":"healthy","days":62}
+{"target":"api.example.com","verdict":"critical","days":8}
+{"target":"legacy.example.com","verdict":"warning","days":264}
+{"target":"old.example.com","verdict":"critical","days":-5}
+```
+
+**4. Gate CI.** The exit code is the answer: `0` all good, `1` a certificate
+problem (Critical by default, `--fail-on warning` for stricter), `2` a usage
+error, `3` a host that could not be checked — see
+[Status & exit codes](#status--exit-codes). A daily check in GitHub Actions:
+
+```yaml
+on:
+  schedule: [{ cron: "0 6 * * *" }]
+jobs:
+  certificates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: curl -fsSL https://github.com/jbovet/tlschecker/releases/latest/download/tlschecker-linux-x86_64.tar.gz | tar -xz
+      - run: ./tlschecker --check-revocation --hosts-file hosts.txt
+```
+
+## Docker
+
+The published image [`josebovet/tlschecker`](https://hub.docker.com/r/josebovet/tlschecker)
+runs natively on amd64 and arm64 (Apple Silicon included):
 
 ```sh
-docker run --platform linux/x86_64 josebovet/tlschecker:2.0.2 jpbd.dev
+docker run --rm josebovet/tlschecker example.com        # summary table
+docker run --rm -it josebovet/tlschecker example.com    # interactive dashboard
 ```
 
-## Install
-
-Linux (x86_64)
-
-```sh
-curl -LO https://github.com/jbovet/tlschecker/releases/download/v2.0.2/tlschecker-linux-x86_64.tar.gz
-tar -xzf tlschecker-linux-x86_64.tar.gz
-sudo install tlschecker /usr/local/bin/tlschecker
-```
-
-Linux (aarch64)
-
-```sh
-curl -LO https://github.com/jbovet/tlschecker/releases/download/v2.0.2/tlschecker-linux-aarch64.tar.gz
-tar -xzf tlschecker-linux-aarch64.tar.gz
-sudo install tlschecker /usr/local/bin/tlschecker
-```
-
-macOS (x86_64)
-
-```sh
-curl -LO https://github.com/jbovet/tlschecker/releases/download/v2.0.2/tlschecker-macos-x86_64.tar.gz
-tar -xzf tlschecker-macos-x86_64.tar.gz
-sudo install tlschecker /usr/local/bin/tlschecker
-```
-
-macOS (Apple Silicon)
-
-```sh
-curl -LO https://github.com/jbovet/tlschecker/releases/download/v2.0.2/tlschecker-macos-aarch64.tar.gz
-tar -xzf tlschecker-macos-aarch64.tar.gz
-sudo install tlschecker /usr/local/bin/tlschecker
-```
+The dashboard needs a terminal, so it only opens with `-it`; without it the
+container prints the summary, as in pipelines and CI. To build the image
+yourself: `docker build -t tlschecker:local .`
 
 ## How to use
 
+`tlschecker --help` lists every flag, with the exit codes at the end.
+
+Hosts can be given as arguments, read from a file, or piped in — one or more
+per line, with blank lines and `#` comments ignored:
+
 ```sh
-➜  tlschecker --help
+➜ tlschecker example.com api.example.com:8443
+➜ tlschecker --hosts-file hosts.txt
+➜ kubectl get ingress -A -o jsonpath='{..host}' | tlschecker -
 ```
+
+The summary table (the non-interactive default) shows `Host | Days left |
+Issuer | Protocol | Revocation | Status` (plus `Grade` / `CT` when they ran);
+`--wide` adds the hours left, the cipher suite and the key exchange. `-o text`
+and `-o json`
+(also `--output`) carry every field.
+
+Shell completions: `tlschecker --completions bash|zsh|fish|elvish|powershell`,
+e.g. `tlschecker --completions zsh > ~/.zfunc/_tlschecker`.
 
 ### Interactive dashboard
 
@@ -87,9 +153,10 @@ default. Hosts stream in as they are checked:
 
 **Fleet list.** Every host with its verdict and grade:
 
-- `✓` healthy · `⚠` warning (self-signed, any security warning, or ≤ 30 days
-  left) · `✗` critical (expired, revoked, or ≤ 15 days left). A host that could
-  not be checked shows why, e.g. `✗ host (DNS)`.
+- `✓` healthy · `⚠` warning · `✗` critical — the same status the summary
+  table, JSON, Prometheus and the exit code report (see
+  [*Status & exit codes*](#status--exit-codes)). A host that could not be
+  checked shows why, e.g. `✗ host (DNS)`.
 - A yellow `?` after the grade means a revocation or CT check you asked for
   could not reach a verdict (see *Not verified* below). It does not change the
   verdict: an unreachable OCSP responder or a crt.sh outage says nothing bad
@@ -109,7 +176,9 @@ unverified checks.
 - **Not verified** — why a requested revocation or CT check came back
   `Unknown`, e.g. `OCSP: http://ocsp.example: response signature verification
   failed; CRL: certificate lists no CRL distribution point`.
-- **Warnings** — every security warning for the host.
+- **Warnings** — every security warning for the host, marked by severity
+  (`✗` critical, `⚠` warning, `·` info) and `(allowed)` when accepted with
+  `--allow`.
 
 **Certificate explorer.** Press `Enter` on a host for the full report: subject
 and issuer, validity, **Trust & Revocation** (self-signed, trust, revocation
@@ -129,7 +198,7 @@ the certificate up in Certificate Transparency. The footer offers each one only
 while the host has no definitive answer yet (never checked, or `Unknown`, so a
 failed check can be retried). The pane shows `checking…` meanwhile; the verdict
 and grade update when the result arrives, and a revocation found this way
-counts toward `--exit-code`.
+counts toward the exit status.
 
 **Keys:**
 
@@ -161,13 +230,233 @@ whenever stdout is piped or redirected, and can always be forced with
 format) — so scripts, CI pipelines, and `tlschecker -o json | jq` behave
 exactly as before.
 
-## Examples
+### Status & exit codes
 
-Basic usage:
+Every host gets one status — **Healthy**, **Warning** or **Critical** — computed
+by a single function (`tlschecker::verdict::assess`). The summary table's
+Status column, the text `Status:` line, the JSON `status` object, the dashboard,
+the `tlschecker_verdict` Prometheus gauge and the exit code all read it, so
+they always agree.
+
+- **Critical** — every validating client rejects the certificate now or very
+  soon, whatever trust store it uses.
+- **Warning** — the outcome depends on the client or its trust store, or
+  security is weakened. Private CAs are legitimate, so untrusted and
+  self-signed certificates are Warning, not Critical.
+- **Info** — reported, never affects the status.
+
+The status is the highest severity among the host's findings (Healthy when
+there are none):
+
+| Finding | Code (`--allow`) | Severity | Label | Allowable |
+|---|---|---|---|---|
+| Certificate expired | `expired` | Critical | `EXPIRED` | no |
+| Certificate revoked (OCSP/CRL) | `revoked` | Critical | `REVOKED` | no |
+| Inside the critical expiry window | `expires-soon` | Critical | `EXPIRES SOON` | no |
+| Inside the warning expiry window | `expires-soon` | Warning | `EXPIRES SOON` | no |
+| Not valid for the checked name | `hostname-mismatch` | Critical | `HOSTNAME MISMATCH` | yes |
+| Self-signed certificate | `self-signed` | Warning | `SELF-SIGNED` | yes |
+| Chain does not build to a system root | `untrusted` | Warning | `UNTRUSTED` | yes |
+| Chain link not signed by its issuer | `invalid-chain-signature` | Warning | `INVALID CHAIN SIGNATURE` | yes |
+| Issuer missing from the chain | `incomplete-chain` | Warning | `INCOMPLETE CHAIN` | yes |
+| Chain not in issuer order | `invalid-chain-order` | Warning | `INVALID CHAIN ORDER` | yes |
+| SHA-1 / MD5 signature | `weak-signature` | Warning | `WEAK ALGORITHM` | yes |
+| Key too small (RSA/DSA < 2048, EC < 224 bits) | `weak-key` | Warning | `WEAK KEY` | yes |
+| Intermediate expired or expiring | `expiring-intermediate` | Warning | `EXPIRING INTERMEDIATE` | yes |
+| Obsolete protocol negotiated, or supported (`--scan`) | `weak-protocol` | Warning | `WEAK PROTOCOL` | yes |
+| Weak cipher negotiated, or accepted (`--scan`) | `weak-cipher` | Warning | `WEAK CIPHER` | yes |
+| Weak key exchange negotiated, or accepted (`--scan`) (DHE < 2048, ECDHE < 224 bits) | `weak-key-exchange` | Warning | `WEAK KEY EXCHANGE` | yes |
+| Issuance best-practice violation | `misissuance` | Warning | `MISISSUANCE` | yes |
+| Not in public CT logs (`--ct-check`) | `not-in-ct` | Info | `NOT IN CT LOG` | yes |
+| Key exchange not post-quantum (`--pq-check`) | `classical-key-exchange` | Info (Warning with `--require-pq`) | `NOT POST-QUANTUM` | yes |
+
+**Never a finding**, at any level: a revocation or CT check that came back
+`Unknown` (or was not requested), trust `Unknown` (no system CA bundle), and the
+grade. An unreachable OCSP responder or a crt.sh outage says nothing bad about
+the certificate, and the grade measures configuration quality, not validity.
+
+**Expiry windows** are "fewer than N" everywhere:
+
+- Certificates with a lifetime of 90 days or more (Let's Encrypt's 90-day
+  certificates included): Critical below 15 days left, Warning below 30.
+- Shorter-lived certificates scale with their lifetime — Critical in its last
+  sixth, Warning in its last third — with no step at 90 days:
+
+  | Lifetime | Critical | Warning |
+  |---|---|---|
+  | ≥ 90 days | < 15 days | < 30 days |
+  | 47 days | < 188 hours | < 376 hours |
+  | 6 days | < 24 hours | < 48 hours |
+  | 24 hours | < 4 hours | < 8 hours |
+
+- `--min-validity N` (or `min_validity = N`) replaces the critical window with
+  your own threshold: fewer than N days left is Critical. `0` leaves only
+  expired certificates Critical. The warning window still applies.
+
+**Exit codes:**
+
+| Code | Name | When |
+|---|---|---|
+| 0 | OK | No checked host is at or above the `--fail-on` level, and every host was checked. With `--allow-unreachable`, unreachable hosts are tolerated as long as at least one host was checked. Also returned by `--help`, `--version`, `--generate-config`, and a dashboard quit while hosts were still pending (pending hosts are never errors). |
+| 1 | Certificate problem | A checked host's status is at or above `--fail-on` (default `critical`). |
+| 2 | Usage / config | Nothing was checked: invalid flags or values, a missing or unparsable config file, no hosts, a negative `min_validity`, a legacy `exit_code` other than 0 or 1, or `--connect-timeout` / `--concurrency` out of range. |
+| 3 | Host(s) not checked | A host failed: DNS, connection, handshake, certificate retrieval, an internal error while checking it, or an invalid address. Unreachable hosts are exempt under `--allow-unreachable` when at least one host was checked; invalid addresses never are (they are a host-list typo, not a flaky network). |
+| 4 | Internal | The run failed after it started, e.g. a dashboard terminal error. |
+
+Precedence is 2 > 4 > 1 > 3 > 0: a definitive certificate problem is never
+hidden behind a flaky-network code. The two controls are independent —
+`--fail-on` decides only exit 1, `--allow-unreachable` only exit 3 — and a run
+where hosts were attempted but none could be checked never exits 0. Every
+non-zero exit is explained on stderr (stdout stays clean for `| jq`): the
+findings that caused it, the counts, and the flag that changes the outcome.
+
+**Controls:**
+
+- `--fail-on critical|warning|never` (config `fail_on`) — the status that fails
+  the run. `never` reports only; hosts that could not be checked still exit 3.
+- `--allow <finding>` — accept one finding (comma-separated or repeated). It is
+  still reported, marked `allowed`, but no longer affects the status or the exit
+  code. `expired`, `revoked` and `expires-soon` cannot be allowed: use
+  `--fail-on never` to report them without failing, or `--min-validity` to tune
+  the window.
+- `--allow-unreachable` — do not exit 3 for hosts that cannot be reached, as
+  long as at least one host was checked.
+
+Recipes:
+
 ```sh
-➜ tlschecker --check-revocation x.com revoked.badssl.com jpbd.dev expired.badssl.com 
+# CI gate (the default): fail on expired, revoked, wrong-name or expiring certs
+tlschecker -o json example.com api.example.com
+
+# Strict: also fail on self-signed, untrusted, chain defects, < 30 days left
+tlschecker --fail-on warning example.com
+
+# Report only (monitoring cron, Prometheus): never exit 1, ignore down hosts
+tlschecker --fail-on never --allow-unreachable --prometheus example.com
+
+# Private CA: trust your CA explicitly, or accept the finding
+SSL_CERT_FILE=/etc/ssl/bundle-with-my-ca.pem tlschecker internal.example.com
+tlschecker --allow untrusted internal.example.com
 ```
-![](/img/1-2.png)
+
+The severity table is part of the public contract: raising a severity, or
+adding a Critical finding, is a breaking change; lowering a severity, or adding
+a Warning or Info finding, is a minor change.
+
+### JSON output
+
+`-o json` prints one document with a schema version and one entry per host,
+in input order — including hosts that could not be checked:
+
+```json
+{
+  "schema_version": 1,
+  "results": [
+    {
+      "input": "example.com:8443",
+      "target": "example.com:8443",
+      "host": "example.com",
+      "port": 8443,
+      "outcome": "checked",
+      "error": null,
+      "status": { "verdict": "warning", "findings": [
+        { "code": "untrusted", "severity": "warning", "allowed": false,
+          "message": "Certificate chain is not trusted: self-signed certificate" } ] },
+      "connection": { "protocol": "TLSv1.3", "cipher": "TLS_AES_256_GCM_SHA384",
+                      "cipher_bits": 256, "alpn": null,
+                      "key_exchange": { "method": "ml_kem", "group": "X25519MLKEM768",
+                                        "bits": null, "post_quantum": true,
+                                        "forward_secrecy": true } },
+      "certificate": {
+        "subject": { "common_name": "example.com", "organization": null, "...": "..." },
+        "issuer": { "common_name": "Example CA", "organization": null, "country": null },
+        "not_before": "2026-10-15T19:19:49Z", "not_after": "2027-05-03T19:19:49Z",
+        "not_before_unix": 1792091989, "not_after_unix": 1809371989,
+        "days_remaining": 199, "hours_remaining": 4794, "expired": false,
+        "serial": "0B:C9:…", "version": 3, "signature_algorithm": "sha256WithRSAEncryption",
+        "key": { "algorithm": "RSA", "bits": 2048 },
+        "fingerprints": { "sha256": "FB:F0:…", "sha1": "2F:97:…" },
+        "sans": ["example.com"],
+        "trust": { "status": "untrusted", "reason": "self-signed certificate" },
+        "revocation": { "status": "not_checked", "reason": null, "detail": null },
+        "urls": { "ocsp": [], "ca_issuers": [], "crl": [] },
+        "chain": [ { "subject": "example.com", "issuer": "Example CA",
+                     "not_before": "…", "not_after": "…",
+                     "key": { "algorithm": "RSA", "bits": 2048 }, "…": "…" } ],
+        "…": "…"
+      },
+      "grade": null,
+      "scan": null,
+      "ct": null
+    },
+    {
+      "input": "down.example.com",
+      "target": "down.example.com",
+      "host": "down.example.com",
+      "port": 443,
+      "outcome": "error",
+      "error": { "kind": "dns", "message": "failed to lookup address information: …",
+                 "hint": "DNS lookup failed: the host name does not resolve" },
+      "status": null, "connection": null, "certificate": null,
+      "grade": null, "scan": null, "ct": null
+    }
+  ]
+}
+```
+
+- **Every key is always present.** A value that does not apply is `null`, never
+  the string `"None"`; `grade`, `scan` and `ct` are `null` unless `--grade`,
+  `--scan` or `--ct-check` produced them.
+- **`outcome`** is `checked` or `error`. An error entry carries
+  `error.kind` (`dns`, `connection`, `handshake`, `certificate`, `invalid`,
+  `internal` or `error`), the raw `message`, and a plain-language `hint` for
+  common errors (`null` otherwise); an invalid address has `null` `host`, `port`
+  and `target`.
+- **`target`** is how every output names the host: `host` on 443, `host:port`
+  otherwise. `input` is exactly what you typed.
+- **`status`** is the same verdict and findings the summary, dashboard,
+  Prometheus and exit code use (see *Status & exit codes*).
+- **Timestamps** are RFC 3339 UTC strings with the Unix seconds alongside;
+  `chain` lists every certificate the server presented, leaf first, each with
+  its own `key` (`null` if it could not be read), so a `weak-key` finding on an
+  intermediate can be traced to its entry.
+- **`connection.key_exchange`** is the negotiated key exchange (see
+  [*Post-quantum key exchange*](#post-quantum-key-exchange)): `method`
+  (`ml_kem`, `ecdhe`, `dhe` or `rsa`), `group` as OpenSSL names it (`null` for
+  TLS 1.2 DHE and RSA key transport), `bits` of the server's ephemeral key
+  (`null` when unreadable, as for hybrid groups), and `post_quantum` /
+  `forward_secrecy`. The whole object is `null` when it could not be determined.
+- **`scan.protocols[].key_exchanges`** (`--scan`) lists the key exchanges the
+  server accepted at that version, as objects of the same shape; `null` when
+  they were not enumerated (only TLS 1.2 and 1.3 are, when supported).
+  **`key_exchanges_complete`** says whether that is the whole list: `true`
+  when the server refused the rest of the offer, `false` when a probe got no
+  answer (even after one retry) or the listing ended early, so a key
+  exchange may be missing; `null` with `key_exchanges`. TLS 1.2 behind an
+  ECDSA-only certificate is always `false`: the certificate's curve must stay
+  on offer, so the listing cannot end on a refusal.
+- **Stability:** from `schema_version` 1 on, changes are additive (new keys).
+  Renaming, removing or retyping a key bumps the version.
+
+```sh
+# Hosts whose certificate expires within 30 days
+tlschecker -o json --fail-on never --hosts-file hosts.txt \
+  | jq -r '.results[] | select(.certificate.days_remaining < 30) | .target'
+
+# Hosts that could not be checked, with the reason
+tlschecker -o json --fail-on never --allow-unreachable --hosts-file hosts.txt \
+  | jq -r '.results[] | select(.outcome == "error") | "\(.input): \(.error.message)"'
+```
+
+### Versioning
+
+tlschecker follows [semantic versioning](https://semver.org) for its command
+line: flags, exit codes, the severity table and the JSON schema change
+incompatibly only in a major version. The Rust library API is not covered yet:
+it may still change in 3.x minor releases until the crate is published on
+crates.io.
+
+## Examples
 
 Using custom ports:
 ```sh
@@ -181,13 +470,15 @@ You can specify the port in three ways:
 
 ### Trust Validation
 
-TLSChecker verifies that the presented certificate chain builds to a trusted root in your operating system's trust store — the same authoritative check a browser performs. This runs automatically for every host (it is offline and adds no latency) and is reported as a `Trust:` line and, in JSON, a `trust` field:
+TLSChecker verifies that the presented certificate chain builds to a trusted root in your operating system's trust store — the same authoritative check a browser performs. This runs automatically for every host (it is offline and adds no latency) and is reported as a `Trust:` line and, in JSON, as `certificate.trust` (`status` + `reason`):
 
 - **Trusted**: the chain builds to a system root CA
 - **Untrusted (reason)**: the chain does not verify — the reason is the underlying error, e.g. `self-signed certificate`, `unable to get local issuer certificate`, or `certificate has expired`
 - **Unknown**: no system trust store was available, so trust could not be determined (never reported as a problem)
 
-An untrusted chain adds an `UNTRUSTED` security warning and caps the configuration grade at C. Because verification happens *after* inspection, expired and self-signed certificates are still fully reported rather than rejected at the handshake.
+An untrusted chain adds an `UNTRUSTED` finding (Warning: shown everywhere, fails the run only with `--fail-on warning`) and caps the configuration grade at C. Because verification happens *after* inspection, expired and self-signed certificates are still fully reported rather than rejected at the handshake.
+
+To make hosts behind a private CA read as Trusted, point `SSL_CERT_FILE` at a bundle that contains the system roots plus your CA (it replaces the system bundle, so include both).
 
 ### Certificate Metadata
 
@@ -199,11 +490,12 @@ connection details:
 - **Validation Level** — `DV` / `OV` / `EV` / `IV`, derived from the CA/Browser-Forum policy OIDs.
 - **Key Usage / Extended Key Usage / Basic Constraints** — what the certificate is authorized for.
 
-It also raises **informational warnings** (which do *not* affect the grade, so
-legitimate private/internal certificates are never penalized) for issuance
-problems: a leaf asserting `CA:TRUE`, a missing `serverAuth` EKU, a low-entropy
-serial, an over-long (> 398-day) validity period, or a chain link whose
-signature does not cryptographically verify.
+It also raises `MISISSUANCE` warnings (Warning severity; they do *not* affect
+the grade, so legitimate private/internal certificates are never penalized)
+for issuance problems: a leaf asserting `CA:TRUE`, a missing `serverAuth` EKU, a
+low-entropy serial, or an over-long (> 398-day) validity period. A chain link
+whose signature does not cryptographically verify is reported separately as
+`INVALID CHAIN SIGNATURE` and caps the grade at C.
 
 ### Certificate Revocation Checking
 
@@ -226,7 +518,7 @@ When you enable revocation checking, TLSChecker will:
 The revocation status is shown the same way in every output (summary, text, and the dashboard):
 - **Not revoked**: confirmed by OCSP or CRL
 - **Revoked**: the certificate has been revoked, with how or when when available, e.g. `Revoked (via CRL)`
-- **Unknown**: the status could not be determined. The reason — each OCSP responder and CRL distribution point that failed — is shown in `text` output, in JSON as `revocation_detail`, and in the dashboard's *Not verified* block
+- **Unknown**: the status could not be determined. The reason — each OCSP responder and CRL distribution point that failed — is shown in `text` output, in JSON as `certificate.revocation.detail`, and in the dashboard's *Not verified* block
 - **Not checked**: revocation was not requested (the default without the flag; in the dashboard, press `r` to check the selected host)
 
 Example with a revoked certificate:
@@ -265,13 +557,38 @@ A `tlschecker_revocation_status` metric is exported with the following values:
 
 ##### Metric labels and the push grouping key
 
-Every pushed series carries only stable identity labels in the push **grouping key**: `job="tlschecker"` and `instance="<host>"`. This is deliberate — a `push_metrics` `PUT` replaces the series under its exact grouping key, so putting volatile values (grade, cipher, expired, …) in the key would leave the previous run's series orphaned in the gateway whenever one of those values changed.
+Every pushed series carries only stable identity labels in the push **grouping key**: `job="tlschecker"` and `instance="<host>"` (`"<host>:<port>"` when the port is not 443, so two ports of one host never overwrite each other). This is deliberate — a `push_metrics` `PUT` replaces the series under its exact grouping key, so putting volatile values (grade, cipher, expired, …) in the key would leave the previous run's series orphaned in the gateway whenever one of those values changed.
 
-Descriptive, changeable metadata therefore lives on a dedicated info metric, `tlschecker_certificate_info` (constant value `1`), with labels `cipher`, `cipher_protocol_version`, `issuer`, and `grade` (`N/A` when grading did not run). Join it to the numeric metrics on `instance` in your queries, e.g.:
+Each host also gets `tlschecker_verdict` — its status as `0` healthy, `1` warning, `2` critical, by the same rules as the CLI status and exit code (including `--min-validity` and `--allow`). Alert on it to page on exactly what would fail a CI run:
+
+```promql
+tlschecker_verdict{job="tlschecker"} == 2
+```
+
+`tlschecker_below_min_validity` is unchanged: it is driven only by an explicit `--min-validity` and is `0` when that is unset.
+
+`tlschecker_post_quantum_key_exchange` is `1` when the negotiated key exchange is post-quantum (ML-KEM) and `0` when it is classical; it is absent when the key exchange could not be determined.
+
+With `--scan`, two more gauges say what the server *accepts*, not just what it negotiated:
+
+- `tlschecker_post_quantum_supported` — `1` if the server accepts any post-quantum key exchange (the scan found one, or the connection negotiated one), `0` if it does not (no TLS 1.3, or TLS 1.3 groups enumerated with none post-quantum).
+- `tlschecker_post_quantum_browser_group_supported` — the same, but only for `X25519MLKEM768`, the post-quantum group browsers offer.
+
+Both are absent when that could not be established — TLS 1.3 groups not enumerated (an OpenSSL older than 3.2), a listing cut short because a probe got no answer even after a retry (`key_exchanges_complete: false` in the JSON), a scan that found no TLS 1.3 although the connection used it, or a build whose OpenSSL has no ML-KEM (older than 3.5; the release binaries have it): what was not seen is never reported as `0`. A `0` needs the server to have refused every remaining group with a TLS alert. A server that accepts the browser group but negotiates a classical one prefers the classical group:
+
+```promql
+tlschecker_post_quantum_browser_group_supported == 1 and on(instance) tlschecker_post_quantum_key_exchange == 0
+```
+
+`--scan` also exports `tlschecker_key_exchange_accepted` (`1`) for each key exchange the server accepts, labelled `protocol_version` (`TLSv1.2`/`TLSv1.3`), `key_exchange` (e.g. `ECDHE x25519`) and `post_quantum` (`true`/`false`). It is bounded by the groups the scan offers — a few series per host in practice, about 50 at most. `--require-pq` needs no metric of its own: it raises a classical key exchange to a warning in `tlschecker_verdict`.
+
+Descriptive, changeable metadata therefore lives on a dedicated info metric, `tlschecker_certificate_info` (constant value `1`), with labels `cipher`, `cipher_protocol_version`, `issuer` (the issuer's organization, else its common name, as in the summary table), `grade` (`N/A` when grading did not run) and `key_exchange` (e.g. `X25519MLKEM768 (post-quantum)`, `N/A` when unknown). Join it to the numeric metrics on `instance` in your queries, e.g.:
 
 ```promql
 tlschecker_days_before_expired * on(instance) group_left(grade, issuer) tlschecker_certificate_info
 ```
+
+To try the export locally, [`example/monitoring/`](example/monitoring/) starts a Pushgateway, Prometheus and Grafana with the [example dashboard](example/grafana-dashboard.json) provisioned (`docker compose up -d`, then push to `http://localhost:9091`).
 
 ### Connection Timeout
 
@@ -290,7 +607,7 @@ It is deliberately named for what it bounds: it does **not** cap the whole check
 Hosts are checked 32 at a time by default. Use `--concurrency` to change that (1–128):
 
 ```sh
-➜ tlschecker --concurrency 64 $(cat hosts.txt)
+➜ tlschecker --concurrency 64 --hosts-file hosts.txt
 ```
 
 A check spends its time waiting on the network, not the CPU, so the default does not depend on the machine's cores: a container limited to a single CPU checks as many hosts at once as a large server. Raise it for large host lists; lower it to go easy on a shared network or on many hosts behind a single address.
@@ -315,15 +632,29 @@ This works for multiple hosts too; each host's chain is printed in sequence.
 
 ### TLS Protocol & Cipher Scanning
 
-By default tlschecker reports only the protocol and cipher that were negotiated for a single connection. With `--scan` it actively probes the server to enumerate **every** TLS protocol version (SSLv3 through TLS 1.3) and the cipher suites accepted at each version:
+By default tlschecker reports only the protocol and cipher that were negotiated for a single connection. With `--scan` it actively probes the server to enumerate **every** TLS protocol version (SSLv3 through TLS 1.3), the cipher suites accepted at each version, and at TLS 1.2 and 1.3 the key exchanges it accepts:
 
 ```sh
-➜ tlschecker --scan example.com
+➜ tlschecker --scan -o text cloudflare.com
+...
+Supported Key Exchanges:
+  TLSv1.2:
+    - ECDHE x25519
+    - ECDHE secp256r1
+    - RSA (no forward secrecy)
+  TLSv1.3:
+    - X25519MLKEM768 (post-quantum)
+    - ECDHE x25519
+    - ECDHE secp256r1
+    - ECDHE secp384r1
+    - ECDHE secp521r1
 ```
 
-Because this performs many short handshakes (one per version/cipher), it is slower than a normal check. Results are included in `text` and `json` output.
+The key exchanges are every group the server takes at TLS 1.3 (post-quantum, elliptic-curve and finite-field), and at TLS 1.2 every elliptic curve (including the legacy ones under 224 bits), then DHE with the size of the server's group and RSA key transport. Each group is found by offering all of them, noting the one the server picks and offering the rest again, so the cost is one handshake per accepted group, plus one. DHE is probed offering no finite-field group, as an older client would, so a server that negotiates `ffdhe2048` with modern clients still shows the group it gives the rest. A TLS 1.2 server with only an ECDSA certificate needs its certificate's curve kept on offer; if it also imposes its own curve order, its TLS 1.2 list can be incomplete. A group the linked OpenSSL cannot offer is never listed, and listing needs OpenSSL 3.2 or later (the vendored build is 3.6).
 
-`--scan` implies `--grade` (the scan is surfaced through the grade, including in the summary table). Scan results feed the analysis: supporting an obsolete/deprecated protocol or accepting a weak cipher produces security warnings (see below) and lowers the grade. This makes the grade reflect the server's *full* posture rather than only the single negotiated connection (e.g. a server that negotiates TLS 1.3 but still allows TLS 1.0 will no longer score an A).
+Because this performs many short handshakes (one per version/cipher), it is slower than a normal check. Results are included in `text`, `json` and the dashboard's explorer.
+
+`--scan` implies `--grade` (the scan is surfaced through the grade, including in the summary table). Scan results feed the analysis: supporting an obsolete/deprecated protocol or accepting a weak cipher or a weak key exchange produces security warnings (see below) and lowers the grade. This makes the grade reflect the server's *full* posture rather than only the single negotiated connection (e.g. a server that negotiates TLS 1.3 but still allows TLS 1.0 will no longer score an A).
 
 ### Embedded SCTs (offline Certificate Transparency)
 
@@ -350,45 +681,133 @@ Modern browsers reject publicly-trusted certificates that are not logged in [Cer
 This performs a network request to an external service (crt.sh), so it is opt-in and adds latency. The result is **tri-state**, like revocation status:
 
 - **Logged** — the exact certificate was found in CT. The `text`/`json` output include a direct `crt.sh` link; the summary table shows `✓`.
-- **Not logged** — crt.sh has no record of the certificate *and* it carries no embedded SCTs, so absence from CT is plausible. Reported as a security warning (see below) and shown as `✗` in the summary. A publicly-trusted certificate that is not logged will be rejected by modern browsers.
-- **Unknown** — crt.sh was unreachable or rate-limited, or it has no record of a certificate that carries embedded SCTs (crt.sh is an aggregator and misses some certificates the logs do include), so the status could not be determined (`?` in the summary). This is kept distinct from "not logged" so an outage is never mistaken for a problem. The reason — together with any embedded-SCT evidence — is logged to **stderr** (stdout stays clean for `… -o json | jq`), kept in JSON as `ct_detail`, and shown in `text` output and the dashboard.
+- **Not logged** — crt.sh has no record of the certificate *and* it carries no embedded SCTs, so absence from CT is plausible. Reported as an informational `NOT IN CT LOG` finding (see below) and shown as `✗` in the summary. A publicly-trusted certificate that is not logged will be rejected by modern browsers.
+- **Unknown** — crt.sh was unreachable or rate-limited, or it has no record of a certificate that carries embedded SCTs (crt.sh is an aggregator and misses some certificates the logs do include), so the status could not be determined (`?` in the summary). This is kept distinct from "not logged" so an outage is never mistaken for a problem. The reason — together with any embedded-SCT evidence — is logged to **stderr** (stdout stays clean for `… -o json | jq`), kept in JSON as `ct.detail`, and shown in `text` output and the dashboard.
 
-When `--ct-check` is used, the summary table gains a `CT` column (`✓`/`✗`/`?`); without it the column is hidden. Being absent from CT does **not** affect the grade — many legitimate internal/private certificates are intentionally absent from public CT logs, so what that means is left to you rather than the grade.
+When `--ct-check` is used, the summary table gains a `CT` column (`✓`/`✗`/`?`); without it the column is hidden. Being absent from CT does **not** affect the status or the grade — many legitimate internal/private certificates are intentionally absent from public CT logs, so what that means is left to you rather than the grade.
+
+### Post-quantum key exchange
+
+Every check reports the key exchange the connection negotiated, read from the
+connection itself rather than guessed from the cipher suite name (a TLS 1.3
+suite such as `TLS_AES_256_GCM_SHA384` does not name one):
+
+```sh
+➜ tlschecker -o text google.com
+...
+Protocol: TLSv1.3
+Key exchange: X25519MLKEM768 (post-quantum)
+```
+
+It is shown in `text` output, the dashboard, `--wide`'s Key Exchange column,
+JSON (`connection.key_exchange`) and Prometheus. The forms are:
+
+- `X25519MLKEM768 (post-quantum)`: a group that includes ML-KEM (FIPS 203),
+  here the hybrid with X25519 that browsers and large sites deploy. It protects
+  the session key against "harvest now, decrypt later": traffic recorded today
+  stays confidential once a quantum computer can break classical key exchange.
+- `ECDHE x25519`, `ECDHE secp384r1`, `DHE ffdhe2048`, `DHE 2048-bit`:
+  classical, with forward secrecy.
+- `RSA (no forward secrecy)`: RSA key transport (TLS 1.2 and earlier); anyone
+  who later obtains the certificate's private key can decrypt recorded traffic.
+- `unknown`: OpenSSL did not report enough to tell. Never a finding.
+
+tlschecker offers the post-quantum hybrid first, as current browsers do, so a
+server that supports it is reported as post-quantum. A server that supports
+post-quantum only through a group browsers do not offer (`SecP256r1MLKEM768`,
+`SecP384r1MLKEM1024`, `MLKEM1024`), and also accepts a classical one, is
+reported as classical, since that is what browsers get; one that accepts
+nothing else is still checked, by a retry that offers every group, and is
+reported as post-quantum. Certificate signatures are
+classical everywhere; they are not part of this check, since a signature is
+verified when the connection is made and recording traffic gains nothing
+against it.
+
+A DHE group under 2048 bits (or a curve under 224 bits) is always a
+`WEAK KEY EXCHANGE` finding (Warning) and caps the grade at C; with `--scan`,
+so is one the server accepts but did not negotiate. With `--pq-check`, a classical key exchange is also
+listed as an informational `NOT POST-QUANTUM` finding, to see which hosts still
+need to move:
+
+```sh
+➜ tlschecker --pq-check --hosts-file hosts.txt
+```
+
+The finding says what stands in the way when it can tell:
+
+- `post-quantum key exchange needs TLS 1.3, and the connection used TLSv1.2`:
+  every post-quantum group is TLS 1.3 only, so enable TLS 1.3 first.
+- With `--scan` as well, `the server also accepts X25519MLKEM768 but prefers
+  the classical group`: move `X25519MLKEM768` ahead of the classical groups in
+  the server's group preference.
+- With `--scan` as well, `the server also accepts SecP384r1MLKEM1024, which
+  browsers do not offer`: enable `X25519MLKEM768`.
+
+Like `not-in-ct`, it affects neither the status nor the grade unless you
+require it (below): post-quantum key exchange is still being rolled out, so its
+absence says where a host stands, not that it is misconfigured.
+
+To hold a fleet to post-quantum key exchange, `--require-pq` (which implies
+`--pq-check`) makes the finding a Warning, so `--fail-on warning` fails the
+run on any host that is not post-quantum yet:
+
+```sh
+➜ tlschecker --require-pq --fail-on warning --hosts-file hosts.txt
+```
+
+`--allow classical-key-exchange` still accepts it for a host you cannot move
+yet. A key exchange tlschecker could not identify is never a finding, so it
+cannot fail the run either; such hosts are counted in a note on stderr. The
+grade is unchanged.
 
 ### Security Warnings
 
-In addition to revocation and grading, tlschecker surfaces certificate problems as security warnings in all output formats:
+In addition to revocation and grading, tlschecker surfaces certificate problems as security warnings in all output formats. Each is a finding with a severity (see [*Status & exit codes*](#status--exit-codes)):
 
-- **Weak signature algorithm** — the certificate or a chain certificate is signed with SHA-1 or MD5
-- **Incomplete chain** — the certificate's issuer was not found in the presented chain
-- **Invalid chain order** — the chain is not in issuer order (each certificate should be followed by the one that issued it)
-- **Hostname mismatch** — the certificate is not valid for the hostname you checked (no matching SAN, with wildcard support, or Common Name)
-- **Invalid chain signature** — a presented certificate is not validly signed by the issuer found for it in the chain (forged or corrupted certificate)
-- **Expiring intermediate** — an intermediate certificate in the chain has expired or expires within 30 days
-- **Weak protocol** (`--scan`) — the server still supports an obsolete (SSLv3) or deprecated (TLS 1.0/1.1) protocol version
-- **Weak cipher** (`--scan`) — the server accepts a weak cipher suite (RC4, DES/3DES, NULL, EXPORT, anonymous, ...)
-- **Not in CT log** (`--ct-check`) — the presented certificate was not found in any public Certificate Transparency log
+- **Hostname mismatch** (Critical) — the certificate is not valid for the hostname you checked (no matching SAN, with wildcard support, or Common Name)
+- **Untrusted** (Warning) — the chain does not build to a system root (see *Trust Validation*)
+- **Weak signature algorithm** (Warning) — the certificate or an intermediate is signed with SHA-1 or MD5 (a root the server sends is not checked: clients never verify a trust anchor's own signature)
+- **Weak key** (Warning) — the certificate or an intermediate has an RSA or DSA key under 2048 bits or an EC key under 224 bits; caps the grade at C. A root the server sends is not checked, since clients use their own copy
+- **Incomplete chain** (Warning) — the certificate's issuer was not found in the presented chain
+- **Invalid chain order** (Warning) — the chain is not in issuer order (each certificate should be followed by the one that issued it)
+- **Invalid chain signature** (Warning) — a presented certificate is not validly signed by the issuer found for it in the chain (forged or corrupted certificate); caps the grade at C
+- **Expiring intermediate** (Warning) — an intermediate certificate in the chain has expired or expires within 30 days
+- **Weak protocol** (Warning) — the connection negotiated an obsolete (SSLv3) or deprecated (TLS 1.0/1.1) protocol version, or, with `--scan`, the server still supports one
+- **Weak cipher** (Warning) — the connection negotiated a weak cipher suite (RC4, DES/3DES, NULL, EXPORT, anonymous, ...), or, with `--scan`, the server accepts one
+- **Weak key exchange** (Warning) — the connection negotiated a DHE group under 2048 bits (Logjam-era parameters) or an elliptic curve under 224 bits, or, with `--scan`, the server accepts one; caps the grade at C
+- **Misissuance** (Warning) — the leaf deviates from issuance best practice (see *Certificate Metadata*)
+- **Not in CT log** (Info, `--ct-check`) — the presented certificate was not found in any public Certificate Transparency log
+- **Not post-quantum** (Info, `--pq-check`; Warning with `--require-pq`) — the negotiated key exchange is classical (see *Post-quantum key exchange*)
 
-A hostname mismatch, an invalid chain signature, support for an obsolete protocol (SSLv3/TLS 1.0), or acceptance of a weak cipher each cap the TLS grade at C, the same as a self-signed certificate.
+A hostname mismatch, an untrusted chain, an invalid chain signature, a weak key, a weak key exchange (scanned or negotiated), support for an obsolete protocol (SSLv3/TLS 1.0), or acceptance of a weak cipher (scanned or negotiated) each cap the TLS grade at C, the same as a self-signed certificate.
 
 ### Troubleshooting Connection Issues
 
-If you encounter connection problems, here are some common error messages and solutions:
+A host that cannot be checked is reported on stderr as one line, with the
+common errors explained in plain language:
 
-1. **"Cannot resolve hostname"**
-   - Check that the hostname is spelled correctly
-   - Verify your network and DNS configuration
-   - Try using an IP address instead if DNS resolution is not available
+```
+error: example.com:8080: the port does not speak TLS (plain HTTP or another protocol?)
+error: 10.0.0.5: connection refused (nothing is listening on that port)
+error: typo.example: DNS lookup failed: the host name does not resolve
+```
 
-2. **"Connection refused"**
-   - Verify the host is running a TLS service on the specified port
-   - Check if a firewall might be blocking the connection
-   - Confirm the service is publicly accessible
+| Message | What to check |
+|---|---|
+| `DNS lookup failed` | Spelling of the hostname, your DNS configuration; try the IP address |
+| `connection refused` | That a TLS service listens on that port; firewalls |
+| `timed out` | Network path and firewalls; raise `--connect-timeout` for slow links |
+| `the port does not speak TLS` | The port: e.g. `:80` is plain HTTP — use the TLS port |
+| `no TLS version in common` / `rejected the TLS handshake` | The server only offers protocols or ciphers too old (or too new) for a handshake |
+| `requires a client certificate` | The service uses mutual TLS |
+| `does not recognize this hostname (SNI)` | The name you checked is not configured on that server |
 
-3. **"TLS handshake failed"**
-   - The server might be using an unsupported TLS version
-   - There might be an issue with the server's certificate configuration
-   - Your network might be intercepting the TLS connection
+Add `-v` to also see the raw error (OpenSSL's error stack or the OS error) and
+informational messages, `-vv` for debug output, or `-q` to show errors only.
+`RUST_LOG` (e.g. `RUST_LOG=debug` or `RUST_LOG=tlschecker=debug,reqwest=warn`)
+overrides both. Colours are used only when stderr is a terminal and
+[`NO_COLOR`](https://no-color.org) is not set. In JSON output, the same
+explanation is `error.hint` next to the raw `error.message`.
 
 ### Configuration File Support
 
@@ -403,7 +822,7 @@ hosts = [
 
 # Optional settings
 output = "summary"
-exit_code = 1
+fail_on = "critical"   # or "warning", "never"
 check_revocation = true
 grade = false
 min_validity = 30

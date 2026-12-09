@@ -11,14 +11,41 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use tlschecker::TLS;
+use tlschecker::verdict::{classify_under, Severity};
+use tlschecker::{SecurityWarning, TLS};
 
-use super::state::{
-    unverified_checks, verdict, App, ExportPrompt, FlashKind, OnDemand, Screen, Verdict,
+use super::state::{unverified_checks, App, ExportPrompt, FlashKind, OnDemand, Screen, Verdict};
+use crate::{
+    ct_label, key_exchange_text, revocation_label, warning_label, HostOutcome, StatusLabel, Tone,
 };
-use crate::{ct_label, revocation_label, warning_label, HostOutcome, StatusLabel, Tone};
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
+
+/// The mark a warning line starts with, by the severity of its finding.
+fn severity_mark(severity: Severity) -> (&'static str, Style) {
+    match severity {
+        Severity::Critical => ("✗", Style::new().fg(Color::Red)),
+        Severity::Warning => ("⚠", Style::new().fg(Color::Yellow)),
+        Severity::Info => ("·", DIM),
+    }
+}
+
+/// One "Warnings" line: severity mark and label, the message, and an
+/// `(allowed)` note when `--allow` accepted the finding. `indent` is the
+/// explorer's left margin (the fleet pane has none).
+fn warning_line(app: &App, warning: &SecurityWarning, indent: &str) -> Line<'static> {
+    let (kind, msg) = warning_label(warning);
+    // Under the run's policy, so `--require-pq` shows a warning mark.
+    let (mark, style) = severity_mark(classify_under(warning, &app.policy).1);
+    let mut spans = vec![
+        Span::styled(format!("{indent}{mark} {kind}: "), style),
+        Span::raw(msg.to_string()),
+    ];
+    if app.policy.allow.contains(&warning.code()) {
+        spans.push(Span::styled(" (allowed)", DIM));
+    }
+    Line::from(spans)
+}
 
 fn verdict_color(verdict: Verdict) -> Color {
     match verdict {
@@ -105,6 +132,20 @@ fn fact_key(key: &str) -> Span<'static> {
     Span::styled(format!("{key:<11}"), DIM)
 }
 
+/// The negotiated key exchange, green when post-quantum and red when weak.
+fn key_exchange_span(kex: Option<&tlschecker::kex::KeyExchange>) -> Span<'static> {
+    match kex {
+        Some(kex) if kex.weakness().is_some() => {
+            Span::styled(kex.label(), Style::new().fg(Color::Red))
+        }
+        Some(kex) if kex.is_post_quantum() => {
+            Span::styled(kex.label(), Style::new().fg(Color::Green))
+        }
+        Some(kex) => Span::raw(kex.label()),
+        None => Span::styled("unknown", DIM),
+    }
+}
+
 /// How an on-demand check in flight is shown in place of its status.
 const CHECKING: &str = "checking…";
 const CHECKING_STYLE: Style = Style::new().fg(Color::Cyan);
@@ -142,6 +183,24 @@ fn status_text(label: &StatusLabel) -> String {
     }
 }
 
+/// Why a host could not be checked: the plain-language hint for a common
+/// error (bold), then the raw error (dimmed), or just the raw error.
+fn failure_lines(detail: &str) -> Vec<Line<'static>> {
+    match crate::diagnostics::failure_hint(detail) {
+        Some(hint) => vec![
+            Line::from(Span::styled(
+                hint,
+                Style::new().add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                detail.to_string(),
+                Style::new().fg(Color::DarkGray),
+            )),
+        ],
+        None => vec![Line::from(detail.to_string())],
+    }
+}
+
 /// One list row: state symbol + label + grade letter, plus a `?` when a
 /// requested check could not be verified.
 fn host_row(app: &App, index: usize) -> Line<'_> {
@@ -154,7 +213,7 @@ fn host_row(app: &App, index: usize) -> Line<'_> {
             Span::styled(format!("  ({})", kind), Style::new().fg(Color::Red)),
         ]),
         Some(HostOutcome::Checked(tls)) => {
-            let v = verdict(tls);
+            let v = app.verdict_of(tls);
             let color = verdict_color(v);
             let grade = tls
                 .grade
@@ -237,14 +296,14 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
             );
         }
         Some(HostOutcome::Failed { kind, detail }) => {
-            let lines = vec![
+            let mut lines = vec![
                 Line::from(Span::styled(
                     format!("✗ Could not check ({})", kind),
                     Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
                 )),
                 Line::default(),
-                Line::from(detail.as_str()),
             ];
+            lines.extend(failure_lines(detail));
             frame.render_widget(
                 Paragraph::new(lines)
                     .wrap(Wrap { trim: true })
@@ -287,12 +346,12 @@ fn lifetime_consumed(tls: &TLS) -> f64 {
 
 fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, area: Rect) {
     let checking = |kind| app.is_running(app.selected, kind);
-    let v = verdict(tls);
+    let v = app.verdict_of(tls);
     let color = verdict_color(v);
     let cert = &tls.certificate;
 
     let block = Block::bordered().title(format!(" {} ", label)).title(
-        Line::from(format!(" {} {:?} ", verdict_symbol(v), v))
+        Line::from(format!(" {} {} ", verdict_symbol(v), v.label()))
             .style(Style::new().fg(color).add_modifier(Modifier::BOLD))
             .right_aligned(),
     );
@@ -306,14 +365,6 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
         .unwrap_or(0);
     let ct = ct_label(tls);
     let ct_checking = checking(OnDemand::Ct);
-    let info_rows = 6 + u16::from(ct.is_some() || ct_checking);
-    let [info_area, gauge_area, grade_area, warn_area] = Layout::vertical([
-        Constraint::Length(info_rows),
-        Constraint::Length(1),
-        Constraint::Length(grade_rows),
-        Constraint::Min(0),
-    ])
-    .areas(inner);
 
     // Trust is always computed; show it red when the chain doesn't verify.
     let (trust_text, trust_style) = match &cert.trust {
@@ -334,6 +385,10 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
                 Some(alpn) => format!("{} · {} · {}", tls.cipher.version, tls.cipher.name, alpn),
                 None => format!("{} · {}", tls.cipher.version, tls.cipher.name),
             }),
+        ]),
+        Line::from(vec![
+            fact_key("Exchange"),
+            key_exchange_span(tls.cipher.key_exchange.as_ref()),
         ]),
         Line::from(vec![
             fact_key("Issuer"),
@@ -373,8 +428,18 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
         None => None,
     };
     if let Some(value) = ct_value {
-        info.insert(4, Line::from(vec![fact_key("CT"), value]));
+        // After Revocation, the other lookup.
+        let at = info.len() - 2;
+        info.insert(at, Line::from(vec![fact_key("CT"), value]));
     }
+    let info_rows = info.len() as u16;
+    let [info_area, gauge_area, grade_area, warn_area] = Layout::vertical([
+        Constraint::Length(info_rows),
+        Constraint::Length(1),
+        Constraint::Length(grade_rows),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
     frame.render_widget(Paragraph::new(info), info_area);
 
     // Lifetime gauge: how much of notBefore→notAfter has elapsed.
@@ -427,11 +492,7 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
             Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         )));
         for warning in &cert.security_warnings {
-            let (kind, msg) = warning_label(warning);
-            lines.push(Line::from(vec![
-                Span::styled(format!("⚠ {}: ", kind), Style::new().fg(Color::Yellow)),
-                Span::raw(msg.to_string()),
-            ]));
+            lines.push(warning_line(app, warning, ""));
         }
     }
     if !lines.is_empty() {
@@ -502,15 +563,15 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                 Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::default());
-            lines.push(Line::from(detail.clone()));
+            lines.extend(failure_lines(detail));
         }
         Some(HostOutcome::Checked(tls)) => {
             let cert = &tls.certificate;
-            let v = verdict(tls);
+            let v = app.verdict_of(tls);
             let color = verdict_color(v);
 
             let mut headline = vec![Span::styled(
-                format!("{} {:?}", verdict_symbol(v), v),
+                format!("{} {}", verdict_symbol(v), v.label()),
                 Style::new().fg(color).add_modifier(Modifier::BOLD),
             )];
             if let Some(grade) = &tls.grade {
@@ -636,6 +697,7 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                 "Cipher Suite",
                 format!("{} ({}-bit)", tls.cipher.name, tls.cipher.bits),
             ));
+            lines.push(kv("Key Exchange", key_exchange_text(&tls.cipher)));
             if let Some(alpn) = &tls.cipher.alpn {
                 lines.push(kv("ALPN", alpn.clone()));
             }
@@ -671,6 +733,7 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                         format!("{} → {}", link.valid_from, link.valid_to),
                     ));
                     lines.push(kv("  Signature", link.signature_algorithm.clone()));
+                    lines.push(kv("  Key", link.key_label()));
                 }
             }
 
@@ -703,6 +766,42 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                         lines.push(kv(proto.version.label(), "not supported".to_string()));
                     }
                 }
+
+                // Only TLS 1.2 and 1.3 are enumerated (see ProtocolSupport).
+                let enumerated: Vec<_> = scan
+                    .protocols
+                    .iter()
+                    .filter_map(|p| {
+                        Some((
+                            p.version,
+                            p.key_exchanges_complete,
+                            p.key_exchanges.as_ref()?,
+                        ))
+                    })
+                    .collect();
+                if !enumerated.is_empty() {
+                    lines.push(section("Key Exchange Scan"));
+                    for (version, complete, kexes) in enumerated {
+                        // A probe got no answer: the list may be missing some.
+                        let partial = if complete { "" } else { "may be incomplete" };
+                        if kexes.is_empty() {
+                            let none = if complete {
+                                "none identified".to_string()
+                            } else {
+                                format!("none identified ({partial})")
+                            };
+                            lines.push(kv(version.label(), none));
+                            continue;
+                        }
+                        lines.push(kv(version.label(), partial));
+                        for kex in kexes {
+                            lines.push(Line::from(vec![
+                                Span::raw("      · "),
+                                key_exchange_span(Some(kex)),
+                            ]));
+                        }
+                    }
+                }
             }
 
             if !cert.security_warnings.is_empty() {
@@ -711,11 +810,7 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                     cert.security_warnings.len()
                 )));
                 for warning in &cert.security_warnings {
-                    let (kind, msg) = warning_label(warning);
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("  ⚠ {}: ", kind), Style::new().fg(Color::Yellow)),
-                        Span::raw(msg.to_string()),
-                    ]));
+                    lines.push(warning_line(app, warning, "  "));
                 }
             }
         }
@@ -1009,6 +1104,36 @@ mod tests {
     }
 
     #[test]
+    fn test_key_exchange_color_says_post_quantum_or_weak() {
+        let tls = make_test_tls(); // X25519MLKEM768
+        let app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(tls.clone())))],
+            &["pq.example"],
+        );
+        assert_eq!(fg_of(&app, "X25519MLKEM768 (post-quantum)"), Color::Green);
+
+        let mut weak = tls.clone();
+        weak.cipher.key_exchange = Some(tlschecker::kex::KeyExchange {
+            method: tlschecker::kex::KexMethod::Dhe,
+            group: None,
+            bits: Some(1024),
+        });
+        let app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(weak)))],
+            &["dhe.example"],
+        );
+        assert_eq!(fg_of(&app, "DHE 1024-bit"), Color::Red);
+
+        let mut unknown = tls;
+        unknown.cipher.key_exchange = None;
+        let app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(unknown)))],
+            &["unknown.example"],
+        );
+        assert!(render(&app).contains(&format!("{:<11}unknown", "Exchange")));
+    }
+
+    #[test]
     fn test_detail_pane_values_share_one_column() {
         let mut tls = make_test_tls();
         tls.certificate.revocation_status = tlschecker::RevocationStatus::Good;
@@ -1027,6 +1152,7 @@ mod tests {
         // (key, first characters of its value) for every line of the facts block.
         let facts = [
             ("Protocol", "TLSv1.3"),
+            ("Exchange", "X25519MLKEM768"),
             ("Issuer", "Test CA"),
             ("Key", "RSA"),
             ("Revocation", "Not revoked"),
@@ -1233,6 +1359,12 @@ mod tests {
                 tested: true,
                 supported: true,
                 ciphers: vec!["TLS_AES_256_GCM_SHA384".to_string()],
+                key_exchanges: Some(vec![tlschecker::kex::KeyExchange {
+                    method: tlschecker::kex::KexMethod::Ecdhe,
+                    group: Some("x25519".to_string()),
+                    bits: Some(253),
+                }]),
+                key_exchanges_complete: true,
             }],
         });
         let mut app = app_with(
@@ -1242,7 +1374,7 @@ mod tests {
         app.open_detail();
 
         // Tall enough to show the whole report without scrolling.
-        let content = render_sized(&app, 110, 70);
+        let content = render_sized(&app, 110, 80);
         // Sections
         for heading in [
             "Subject",
@@ -1254,6 +1386,7 @@ mod tests {
             "Subject Alternative Names (2)",
             "Certificate Chain (1)",
             "Protocol & Cipher Scan",
+            "Key Exchange Scan",
         ] {
             assert!(content.contains(heading), "missing section {heading:?}");
         }
@@ -1265,7 +1398,26 @@ mod tests {
         assert!(content.contains("http://c.example.com/ca.crl")); // CRL distribution point
         assert!(content.contains("www.example.com")); // SAN entry
         assert!(content.contains("Test CA Root")); // chain issuer
+                                                   // The chain entry's own key line (indented under its entry, unlike the
+                                                   // leaf's "Key" fact).
+        assert!(content.contains(&format!("  {:<22}RSA 2048-bit", "  Key")));
+        assert!(content.contains(&format!(
+            "  {:<22}X25519MLKEM768 (post-quantum)",
+            "Key Exchange"
+        )));
+        assert!(content.contains("      · ECDHE x25519")); // scanned key exchange
+        assert!(!content.contains("may be incomplete")); // a complete listing
         assert!(content.contains("esc back")); // explorer footer
+
+        // A listing cut short carries the caveat next to its version.
+        if let HostOutcome::Checked(tls) = app.slots[0].as_mut().unwrap() {
+            tls.scan.as_mut().unwrap().protocols[0].key_exchanges_complete = false;
+        }
+        let content = render_sized(&app, 110, 80);
+        assert!(
+            content.contains(&format!("  {:<22}may be incomplete", "TLSv1.3")),
+            "{content}"
+        );
     }
 
     #[test]
@@ -1303,7 +1455,7 @@ mod tests {
     }
 
     #[test]
-    fn test_draw_warning_host_shows_warnings() {
+    fn test_draw_mismatch_host_is_critical() {
         let mut tls = make_test_tls();
         tls.certificate
             .security_warnings
@@ -1315,7 +1467,178 @@ mod tests {
             &["wrong.example"],
         );
         let content = render(&app);
-        assert!(content.contains("HOSTNAME MISMATCH"));
+        // The warning line carries the critical mark, and so does the row.
+        assert!(content.contains("✗ HOSTNAME MISMATCH: not valid for host"));
+        assert!(content.contains("✗ wrong.example"));
+        assert!(content.contains("1 critical"));
+        assert!(content.contains("0 warning"));
+        assert!(content.contains("✗ Critical"));
+    }
+
+    /// Every frontend reads one status (#205). Lives here because the
+    /// dashboard's renderer is private to `tui`, while the CLI formatters,
+    /// `collect` and the Prometheus families are visible crate-wide.
+    #[test]
+    fn test_every_frontend_agrees_on_the_status() {
+        use crate::{Formatter, JsonFormat, SummaryFormat};
+        use tlschecker::verdict::{FindingCode, VerdictPolicy};
+
+        let mut self_signed = make_test_tls();
+        self_signed.certificate.is_self_signed = true;
+        let mut mismatch = make_test_tls();
+        mismatch
+            .certificate
+            .security_warnings
+            .push(tlschecker::SecurityWarning::HostnameMismatch(
+                "not valid for this name".to_string(),
+            ));
+        let mut not_in_ct = make_test_tls();
+        not_in_ct.apply_ct(tlschecker::ct::CtStatus::NotLogged);
+        let default = VerdictPolicy::default();
+        let allow_mismatch = VerdictPolicy {
+            allow: vec![FindingCode::HostnameMismatch],
+            ..VerdictPolicy::default()
+        };
+
+        let fixtures = [
+            ("healthy", make_test_tls(), &default, Verdict::Healthy),
+            ("self-signed", self_signed, &default, Verdict::Warning),
+            ("mismatch", mismatch.clone(), &default, Verdict::Critical),
+            ("not-in-ct only", not_in_ct, &default, Verdict::Healthy),
+            (
+                "allowed mismatch",
+                mismatch,
+                &allow_mismatch,
+                Verdict::Healthy,
+            ),
+        ];
+
+        for (name, tls, policy, expected) in fixtures {
+            let label = "fixture.example".to_string();
+
+            // Library.
+            let verdict = tls.assess(policy).verdict;
+            assert_eq!(verdict, expected, "{name}: assess");
+
+            // Summary table.
+            let (reports, _, tally) = crate::collect(
+                vec![Some(HostOutcome::Checked(Box::new(tls.clone())))],
+                std::slice::from_ref(&label),
+                policy,
+            );
+            let summary = SummaryFormat::default().format(&reports);
+            let shown: Vec<&str> = ["Healthy", "Warning", "Critical"]
+                .into_iter()
+                .filter(|status| summary.contains(status))
+                .collect();
+            assert_eq!(shown, vec![verdict.label()], "{name}: summary\n{summary}");
+
+            // JSON.
+            let json: serde_json::Value =
+                serde_json::from_str(&JsonFormat.format(&reports)).unwrap();
+            assert_eq!(
+                json["results"][0]["status"]["verdict"],
+                verdict.label().to_lowercase(),
+                "{name}: json"
+            );
+
+            // Dashboard: row symbol and detail-pane title.
+            let mut app = App::with_policy(std::slice::from_ref(&label), policy.clone());
+            app.record(0, HostOutcome::Checked(Box::new(tls)));
+            let content = render(&app);
+            let symbol = verdict_symbol(verdict);
+            assert!(
+                content.contains(&format!("{symbol} {label}")),
+                "{name}: dashboard row"
+            );
+            assert!(
+                content.contains(&format!("{symbol} {}", verdict.label())),
+                "{name}: dashboard title"
+            );
+
+            // Prometheus.
+            let families = crate::metrics::prom::host_metric_families(
+                &reports[0].tls,
+                reports[0].status.verdict,
+                0,
+            );
+            let gauge = families
+                .iter()
+                .find(|f| f.name() == "tlschecker_verdict")
+                .unwrap()
+                .get_metric()[0]
+                .get_gauge()
+                .value();
+            let expected_gauge = match verdict {
+                Verdict::Healthy => 0.0,
+                Verdict::Warning => 1.0,
+                Verdict::Critical => 2.0,
+            };
+            assert_eq!(gauge, expected_gauge, "{name}: prometheus");
+
+            // Exit status input.
+            assert_eq!(tally.worst(), Some(verdict), "{name}: exit tally");
+        }
+    }
+
+    #[test]
+    fn test_warning_lines_carry_severity_and_allowed_marks() {
+        let mut tls = make_test_tls();
+        tls.certificate.security_warnings = vec![
+            tlschecker::SecurityWarning::IncompleteChain("issuer missing".to_string()),
+            tlschecker::SecurityWarning::NotInCertificateTransparency("not logged".to_string()),
+        ];
+        let mut app = App::with_policy(
+            &["chain.example".to_string()],
+            tlschecker::verdict::VerdictPolicy {
+                allow: vec![tlschecker::verdict::FindingCode::IncompleteChain],
+                ..Default::default()
+            },
+        );
+        app.record(0, HostOutcome::Checked(Box::new(tls)));
+
+        let content = render(&app);
+        assert!(content.contains("⚠ INCOMPLETE CHAIN: issuer missing (allowed)"));
+        assert!(content.contains("· NOT IN CT LOG: not logged"));
+        assert!(!content.contains("not logged (allowed)"));
+        // Allowed and Info findings leave the host Healthy.
+        assert!(content.contains("1 healthy"));
+
+        app.open_detail();
+        let explorer = render_sized(&app, 110, 70);
+        assert!(explorer.contains("  ⚠ INCOMPLETE CHAIN: issuer missing (allowed)"));
+        assert!(explorer.contains("  · NOT IN CT LOG: not logged"));
+    }
+
+    #[test]
+    fn test_require_pq_marks_a_classical_key_exchange_as_a_warning() {
+        let classical = || {
+            let mut tls = make_test_tls();
+            tls.certificate.security_warnings =
+                vec![tlschecker::SecurityWarning::ClassicalKeyExchange(
+                    "classical x25519".to_string(),
+                )];
+            tls
+        };
+        let labels = ["pq.example".to_string()];
+
+        let mut app = App::with_policy(&labels, tlschecker::verdict::VerdictPolicy::default());
+        app.record(0, HostOutcome::Checked(Box::new(classical())));
+        let content = render(&app);
+        assert!(content.contains("· NOT POST-QUANTUM: classical x25519"));
+        assert!(content.contains("1 healthy"));
+
+        let mut app = App::with_policy(
+            &labels,
+            tlschecker::verdict::VerdictPolicy {
+                require_pq: true,
+                ..Default::default()
+            },
+        );
+        app.record(0, HostOutcome::Checked(Box::new(classical())));
+        let content = render(&app);
+        // The mark agrees with the verdict it causes.
+        assert!(content.contains("⚠ NOT POST-QUANTUM: classical x25519"));
         assert!(content.contains("1 warning"));
     }
 

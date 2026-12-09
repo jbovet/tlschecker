@@ -9,23 +9,47 @@
 //! - `tlschecker_hours_before_expired` - Hours until certificate expiration (gauge)
 //! - `tlschecker_revocation_status` - Certificate revocation status (gauge)
 //! - `tlschecker_grade_score` - TLS configuration grade score, only when grading ran (gauge)
-//! - `tlschecker_below_min_validity` - Whether certificate is below minimum validity threshold (gauge)
-//!
+//! - `tlschecker_verdict` - Host status: 0 healthy, 1 warning, 2 critical — the same
+//!   `tlschecker::verdict::assess` result the CLI status and exit code use (gauge)
+//! - `tlschecker_below_min_validity` - Whether certificate is below the explicit
+//!   `--min-validity` threshold; always 0 when `--min-validity` is unset (gauge)
+//! - `tlschecker_post_quantum_key_exchange` - 1 if the negotiated key exchange is
+//!   post-quantum (ML-KEM), 0 if classical; absent when it could not be
+//!   determined (gauge)
+//! - `tlschecker_post_quantum_supported` - with `--scan` only: 1 if the server
+//!   accepts any post-quantum key exchange (found by the scan, or negotiated),
+//!   0 if not (no TLS 1.3, or TLS 1.3 groups enumerated with none
+//!   post-quantum); absent when that could not be established: TLS 1.3 groups
+//!   not enumerated, cut short (`key_exchanges_complete` false) or none
+//!   identified, or an OpenSSL without ML-KEM (gauge)
+//! - `tlschecker_post_quantum_browser_group_supported` - with `--scan` only: the
+//!   same for `X25519MLKEM768`, the post-quantum group browsers offer. `1` here
+//!   with `tlschecker_post_quantum_key_exchange` `0` means the server prefers a
+//!   classical group (gauge)
+//! - `tlschecker_key_exchange_accepted` - with `--scan` only: `1` per key exchange
+//!   the server accepts, labelled `protocol_version`, `key_exchange` and `post_quantum`;
+//!   bounded by the scan's candidate groups (at most about 50 series per host,
+//!   typically under 10) (gauge)
 //! - `tlschecker_certificate_info` - Descriptive info metric (constant `1`), carrying
-//!   the cipher/issuer/grade labels (the standard Prometheus "info metric" pattern)
+//!   the cipher/cipher_protocol_version/issuer/grade/key_exchange labels (the
+//!   standard Prometheus "info metric" pattern)
 //!
 //! # Metric Labels
 //!
-//! Every metric carries the push **grouping key** — `job` and `instance` (the target
-//! host) — and nothing else. Only these stable identity labels belong in the grouping
-//! key: a `PUT` to the push gateway replaces series under the exact grouping key, so
-//! putting volatile labels (grade, expired, cipher, …) there would orphan the previous
-//! run's series every time one of those values changed. Descriptive, changeable labels
-//! live on `tlschecker_certificate_info` instead:
+//! Every metric carries the push **grouping key** — `job` and `instance` (the target:
+//! `host`, or `host:port` when the port is not 443) — and nothing else. Only these
+//! stable identity labels belong in the grouping key: a `PUT` to the push gateway
+//! replaces series under the exact grouping key, so putting volatile labels (grade,
+//! expired, cipher, …) there would orphan the previous run's series every time one of
+//! those values changed. Descriptive, changeable labels live on
+//! `tlschecker_certificate_info` instead:
 //! - `cipher` - TLS cipher suite name
 //! - `cipher_protocol_version` - TLS protocol version
-//! - `issuer` - Certificate issuer organization
+//! - `issuer` - Certificate issuer organization, else its common name, else `-`
+//!   (the summary table's Issuer column, via `issuer_name`)
 //! - `grade` - TLS configuration grade letter (`N/A` when grading did not run)
+//! - `key_exchange` - Negotiated key exchange, e.g. `X25519MLKEM768 (post-quantum)`
+//!   or `ECDHE x25519` (`N/A` when it could not be determined)
 //!
 //! # Revocation Status Values
 //!
@@ -36,15 +60,19 @@
 //! - `3.0` - Revoked
 
 use prometheus::proto::MetricFamily;
-use prometheus::{labels, Gauge, Opts, Registry};
+use prometheus::{labels, Gauge, GaugeVec, Opts, Registry};
 use tracing::warn;
 
+use tlschecker::verdict::Verdict;
 use tlschecker::RevocationStatus;
 use tlschecker::TLS;
 
+use crate::{issuer_name, HostReport};
+
 /// Returns whether a host's certificate is below the configured minimum validity.
 ///
-/// `min_validity <= 0` disables the check; expired certificates are excluded (they are
+/// Explicit-only: `min_validity <= 0` (including `--min-validity` unset) disables the
+/// check, independent of the default expiry windows behind `tlschecker_verdict`; expired certificates are excluded (they are
 /// already reported via the expiry metrics), so this specifically flags "valid but
 /// running out".
 fn is_below_min_validity(tls: &TLS, min_validity: i32) -> bool {
@@ -57,7 +85,14 @@ fn is_below_min_validity(tls: &TLS, min_validity: i32) -> bool {
 /// with shared global gauges, a host without a grade would push the previous
 /// host's `tlschecker_grade_score` under its own labels. The grade gauge is
 /// only registered when grading was actually performed for this host.
-fn host_metric_families(tls: &TLS, min_validity: i32) -> Vec<MetricFamily> {
+///
+/// `verdict` is the host's status under the run's policy, exported as
+/// `tlschecker_verdict`.
+pub(crate) fn host_metric_families(
+    tls: &TLS,
+    verdict: Verdict,
+    min_validity: i32,
+) -> Vec<MetricFamily> {
     let registry = Registry::new();
 
     let register = |opts: Opts, value: f64| {
@@ -108,6 +143,18 @@ fn host_metric_families(tls: &TLS, min_validity: i32) -> Vec<MetricFamily> {
         );
     }
 
+    // 0 = healthy, 1 = warning, 2 = critical
+    let verdict_value = match verdict {
+        Verdict::Healthy => 0.0,
+        Verdict::Warning => 1.0,
+        Verdict::Critical => 2.0,
+    };
+    register_gauge(
+        "tlschecker_verdict",
+        "host status: 0 healthy, 1 warning, 2 critical (same rules as the CLI status and exit code)",
+        verdict_value,
+    );
+
     register_gauge(
         "tlschecker_below_min_validity",
         "1 if certificate validity is below the configured minimum threshold, 0 otherwise",
@@ -118,23 +165,111 @@ fn host_metric_families(tls: &TLS, min_validity: i32) -> Vec<MetricFamily> {
         },
     );
 
+    // Only exported when the key exchange is known: an unknown one is neither
+    // post-quantum nor classical.
+    if let Some(kex) = &tls.cipher.key_exchange {
+        register_gauge(
+            "tlschecker_post_quantum_key_exchange",
+            "1 if the negotiated key exchange is post-quantum (ML-KEM), 0 if classical",
+            if kex.is_post_quantum() { 1.0 } else { 0.0 },
+        );
+    }
+
+    // Post-quantum support, only with --scan. Each gauge is absent when it
+    // could not be established (TLS 1.3 groups not enumerated, or an OpenSSL
+    // without ML-KEM): absence is never claimed. With the negotiated gauge above,
+    // `supported == 1 and negotiated == 0` means the server prefers a
+    // classical group.
+    if let Some(scan) = &tls.scan {
+        let gauge = |supported: Option<bool>, name: &str, help: &str| {
+            if let Some(supported) = supported {
+                register_gauge(name, help, if supported { 1.0 } else { 0.0 });
+            }
+        };
+        // Read through `TLS`, not the scan alone: a negotiated post-quantum key
+        // exchange proves support even where a probe timed out.
+        gauge(
+            tls.accepts_post_quantum(),
+            "tlschecker_post_quantum_supported",
+            "1 if the scan found the server accepting a post-quantum (ML-KEM) key exchange, 0 if not",
+        );
+        gauge(
+            tls.accepts_browser_pq_group(),
+            "tlschecker_post_quantum_browser_group_supported",
+            &format!(
+                "1 if the scan found the server accepting {}, the post-quantum group browsers offer, 0 if not",
+                tlschecker::kex::BROWSER_PQ_GROUP
+            ),
+        );
+        register_accepted_key_exchanges(&registry, scan);
+    }
+
     // Info metric (constant 1) carrying the descriptive, changeable labels. Keeping
     // these off the push grouping key is what prevents stale series from piling up in
     // the gateway when a cipher/issuer/grade changes between runs.
     let info = Opts::new(
         "tlschecker_certificate_info",
-        "TLS certificate metadata (constant 1); labels carry cipher/issuer/grade",
+        "TLS certificate metadata (constant 1); labels carry cipher/issuer/grade/key exchange",
     )
     .const_label("cipher", &tls.cipher.name)
     .const_label("cipher_protocol_version", &tls.cipher.version)
-    .const_label("issuer", &tls.certificate.issued.organization)
+    // Not `issued.organization` alone: it is the placeholder "None" for the
+    // many private and test CAs that set only a CN.
+    .const_label("issuer", issuer_name(&tls.certificate.issued))
     .const_label(
         "grade",
         tls.grade.as_ref().map_or("N/A", |g| g.grade.as_str()),
+    )
+    .const_label(
+        "key_exchange",
+        tls.cipher
+            .key_exchange
+            .as_ref()
+            .map_or_else(|| "N/A".to_string(), |k| k.label()),
     );
     register(info, 1.0);
 
     registry.gather()
+}
+
+/// Registers `tlschecker_key_exchange_accepted` = 1 for every key exchange
+/// the scan found accepted, labelled `protocol_version` (`TLSv1.2`/`TLSv1.3`),
+/// `key_exchange` (`KeyExchange::label()`) and `post_quantum`
+/// (`true`/`false`). Cardinality is bounded by the scan's candidate lists
+/// (at most about 50 series per host, typically under 10). Nothing is
+/// registered when no key exchange was enumerated.
+fn register_accepted_key_exchanges(registry: &Registry, scan: &tlschecker::probe::TlsScan) {
+    const NAME: &str = "tlschecker_key_exchange_accepted";
+    let accepted: Vec<_> = scan.accepted_key_exchanges_by_version().collect();
+    if accepted.is_empty() {
+        return;
+    }
+    let vec = match GaugeVec::new(
+        Opts::new(
+            NAME,
+            "1 for each key exchange the scan found the server accepting",
+        ),
+        &["protocol_version", "key_exchange", "post_quantum"],
+    ) {
+        Ok(vec) => vec,
+        Err(e) => {
+            warn!("Failed to create metric {}: {}", NAME, e);
+            return;
+        }
+    };
+    for (protocol, kex) in accepted {
+        let label = kex.label();
+        let post_quantum = if kex.is_post_quantum() {
+            "true"
+        } else {
+            "false"
+        };
+        vec.with_label_values(&[protocol.label(), label.as_str(), post_quantum])
+            .set(1.0);
+    }
+    if let Err(e) = registry.register(Box::new(vec)) {
+        warn!("Failed to register metric {}: {}", NAME, e);
+    }
 }
 
 /// Pushes TLS certificate metrics to a Prometheus Push Gateway.
@@ -144,18 +279,25 @@ fn host_metric_families(tls: &TLS, min_validity: i32) -> Vec<MetricFamily> {
 ///
 /// # Arguments
 ///
-/// * `results` - Vector of TLS certificate check results
+/// * `reports` - Checked hosts with their status
 /// * `prometheus_address` - URL of the Prometheus Push Gateway (e.g., "http://localhost:9091")
-/// * `min_validity` - Minimum validity threshold in days (0 = disabled)
+/// * `min_validity` - Explicit `--min-validity` in days (0 = unset / disabled)
 ///
 /// # Metrics Exported
 ///
-/// For each certificate (one push per host, keyed by `instance=<host>`):
+/// For each certificate (one push per host, keyed by `instance=<target>`, i.e.
+/// `host` or `host:port`):
 /// - Days and hours until expiration
 /// - Revocation status (0-3, see module documentation)
 /// - Grade score (only when grading was performed)
+/// - `tlschecker_verdict` (0 healthy, 1 warning, 2 critical)
 /// - `below_min_validity` (0/1)
-/// - `tlschecker_certificate_info` = 1, carrying the `cipher`/`issuer`/`grade` labels
+/// - `tlschecker_post_quantum_key_exchange` (1/0; absent when the key exchange is unknown)
+/// - With `--scan`: `tlschecker_post_quantum_supported` and
+///   `tlschecker_post_quantum_browser_group_supported` (1/0; absent when not
+///   enumerated), and `tlschecker_key_exchange_accepted` per accepted key exchange
+/// - `tlschecker_certificate_info` = 1, carrying the `cipher`/`cipher_protocol_version`/
+///   `issuer`/`grade`/`key_exchange` labels
 ///
 /// # Error Handling
 ///
@@ -165,34 +307,35 @@ fn host_metric_families(tls: &TLS, min_validity: i32) -> Vec<MetricFamily> {
 ///
 /// # Example
 ///
-/// ```no_run
-/// use tlschecker::TLS;
-/// use tlschecker::metrics::prom::prometheus_metrics;
-///
-/// # fn run(results: Vec<TLS>) {
-/// // `address` is the push gateway root — `/metrics/job/tlschecker/instance/<host>`
+/// ```ignore
+/// // `reports` come from `collect` in main.rs: each checked host with its status.
+/// // `address` is the push gateway root — `/metrics/job/tlschecker/instance/<target>`
 /// // is appended internally. `min_validity` (days, 0 = off) drives the
 /// // `tlschecker_below_min_validity` gauge.
-/// prometheus_metrics(results, "http://localhost:9091".to_string(), 30);
-/// # }
+/// prometheus_metrics(&reports, "http://localhost:9091", 30);
 /// ```
-pub fn prometheus_metrics(results: Vec<TLS>, prometheus_address: String, min_validity: i32) {
-    for tls in results.iter() {
-        let metric_families = host_metric_families(tls, min_validity);
+pub fn prometheus_metrics(reports: &[HostReport], prometheus_address: &str, min_validity: i32) {
+    for report in reports {
+        let tls = &report.tls;
+        let metric_families = host_metric_families(tls, report.status.verdict, min_validity);
 
         // Grouping key = stable identity only. A push_metrics PUT replaces the series
-        // under this exact key, so `instance` = host is what lets each host own (and
-        // overwrite) its own series without orphaning previous runs. Volatile labels
-        // (grade, cipher, expired, …) are metric values or live on the info metric.
+        // under this exact key, so `instance` = target is what lets each host own (and
+        // overwrite) its own series without orphaning previous runs. The target
+        // carries the port when it is not 443; with the bare hostname, two ports of
+        // one host shared a key and each push replaced the other's series. Volatile
+        // labels (grade, cipher, expired, …) are metric values or live on the info
+        // metric.
+        let instance = report.target();
         let prometheus_client = prometheus::push_metrics(
             "tlschecker",
             labels! {
-                "instance".to_owned() => tls.certificate.hostname.to_owned(),
+                "instance".to_owned() => instance.clone(),
             },
             // Base URL only: push_metrics appends `/metrics/job/<job>/<label>/<value>…`
             // itself. Passing `<addr>/metrics/job` here doubled the path so the gateway
             // parsed "metrics" as the job name (job label came out as "metrics").
-            &prometheus_address,
+            prometheus_address,
             metric_families,
             None,
         );
@@ -200,7 +343,7 @@ pub fn prometheus_metrics(results: Vec<TLS>, prometheus_address: String, min_val
         if let Err(e) = prometheus_client {
             warn!(
                 "Failed to push metrics to prometheus for {}: {}",
-                tls.certificate.hostname, e
+                instance, e
             );
         }
     }
@@ -209,6 +352,7 @@ pub fn prometheus_metrics(results: Vec<TLS>, prometheus_address: String, min_val
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tlschecker::verdict::{FindingCode, VerdictPolicy};
     use tlschecker::{CertificateInfo, Cipher, Issuer, Subject};
 
     fn make_test_tls() -> TLS {
@@ -218,6 +362,11 @@ mod tests {
                 version: "TLSv1.3".to_string(),
                 bits: 256,
                 alpn: None,
+                key_exchange: Some(tlschecker::kex::KeyExchange {
+                    method: tlschecker::kex::KexMethod::MlKem,
+                    group: Some("X25519MLKEM768".to_string()),
+                    bits: None,
+                }),
             },
             certificate: CertificateInfo {
                 hostname: "test.example.com".to_string(),
@@ -275,6 +424,22 @@ mod tests {
         }
     }
 
+    /// The host's metric families with its verdict under the default policy.
+    fn families(tls: &TLS, min_validity: i32) -> Vec<MetricFamily> {
+        let verdict = tls.assess(&VerdictPolicy::default()).verdict;
+        host_metric_families(tls, verdict, min_validity)
+    }
+
+    fn gauge_value(families: &[MetricFamily], name: &str) -> f64 {
+        families
+            .iter()
+            .find(|f| f.name() == name)
+            .unwrap_or_else(|| panic!("{name} missing"))
+            .get_metric()[0]
+            .get_gauge()
+            .value()
+    }
+
     fn family_names(families: &[MetricFamily]) -> Vec<&str> {
         families.iter().map(|f| f.name()).collect()
     }
@@ -284,7 +449,7 @@ mod tests {
         // Regression: with shared global gauges, a grade-less host pushed the
         // previous host's grade score under its own labels.
         let tls = make_test_tls();
-        let families = host_metric_families(&tls, 0);
+        let families = families(&tls, 0);
         let names = family_names(&families);
         assert!(!names.contains(&"tlschecker_grade_score"));
         assert!(names.contains(&"tlschecker_days_before_expired"));
@@ -299,7 +464,7 @@ mod tests {
             score: 90,
             categories: vec![],
         });
-        let families = host_metric_families(&tls, 0);
+        let families = families(&tls, 0);
         let names = family_names(&families);
         assert!(names.contains(&"tlschecker_grade_score"));
 
@@ -321,7 +486,7 @@ mod tests {
             score: 90,
             categories: vec![],
         });
-        let families = host_metric_families(&tls, 0);
+        let families = families(&tls, 0);
         let info = families
             .iter()
             .find(|f| f.name() == "tlschecker_certificate_info")
@@ -337,12 +502,77 @@ mod tests {
         assert_eq!(labels.get("cipher_protocol_version"), Some(&"TLSv1.3"));
         assert_eq!(labels.get("issuer"), Some(&"Test CA"));
         assert_eq!(labels.get("grade"), Some(&"A"));
+        assert_eq!(
+            labels.get("key_exchange"),
+            Some(&"X25519MLKEM768 (post-quantum)")
+        );
+    }
+
+    #[test]
+    fn test_post_quantum_key_exchange_gauge() {
+        let mut tls = make_test_tls(); // X25519MLKEM768
+        assert_eq!(
+            gauge_value(&families(&tls, 0), "tlschecker_post_quantum_key_exchange"),
+            1.0
+        );
+        tls.cipher.key_exchange = Some(tlschecker::kex::KeyExchange {
+            method: tlschecker::kex::KexMethod::Ecdhe,
+            group: Some("x25519".to_string()),
+            bits: Some(253),
+        });
+        assert_eq!(
+            gauge_value(&families(&tls, 0), "tlschecker_post_quantum_key_exchange"),
+            0.0
+        );
+        // Unknown is neither: the gauge is absent and the label says N/A.
+        tls.cipher.key_exchange = None;
+        let families = families(&tls, 0);
+        assert!(!families
+            .iter()
+            .any(|f| f.name() == "tlschecker_post_quantum_key_exchange"));
+        let info = families
+            .iter()
+            .find(|f| f.name() == "tlschecker_certificate_info")
+            .unwrap();
+        assert!(info.get_metric()[0]
+            .get_label()
+            .iter()
+            .any(|l| l.name() == "key_exchange" && l.value() == "N/A"));
+    }
+
+    #[test]
+    fn test_certificate_info_issuer_falls_back_like_the_summary() {
+        // A CA with only a CN (common for private and test CAs) has the
+        // organization placeholder "None", which the label must not carry.
+        let issuer_label = |organization: &str, common_name: &str| {
+            let mut tls = make_test_tls();
+            tls.certificate.issued.organization = organization.to_string();
+            tls.certificate.issued.common_name = common_name.to_string();
+            families(&tls, 0)
+                .iter()
+                .find(|f| f.name() == "tlschecker_certificate_info")
+                .expect("info metric present")
+                .get_metric()[0]
+                .get_label()
+                .iter()
+                .find(|l| l.name() == "issuer")
+                .map(|l| l.value().to_string())
+        };
+        assert_eq!(
+            issuer_label("Test CA", "Test CA Root"),
+            Some("Test CA".into())
+        );
+        assert_eq!(
+            issuer_label("None", "Private Root CA"),
+            Some("Private Root CA".into())
+        );
+        assert_eq!(issuer_label("None", "None"), Some("-".into()));
     }
 
     #[test]
     fn test_certificate_info_grade_defaults_to_na() {
         let tls = make_test_tls(); // no grade
-        let families = host_metric_families(&tls, 0);
+        let families = families(&tls, 0);
         let info = families
             .iter()
             .find(|f| f.name() == "tlschecker_certificate_info")
@@ -359,7 +589,7 @@ mod tests {
     fn test_below_min_validity_gauge() {
         let tls = make_test_tls(); // 100 days left
         let get_value = |min_validity: i32| {
-            host_metric_families(&tls, min_validity)
+            families(&tls, min_validity)
                 .iter()
                 .find(|f| f.name() == "tlschecker_below_min_validity")
                 .unwrap()
@@ -370,5 +600,314 @@ mod tests {
         assert_eq!(get_value(0), 0.0); // disabled
         assert_eq!(get_value(30), 0.0); // above threshold
         assert_eq!(get_value(365), 1.0); // below threshold
+    }
+
+    // 35
+    #[test]
+    fn test_verdict_gauge() {
+        let healthy = make_test_tls(); // 100 days left
+        let mut self_signed = make_test_tls();
+        self_signed.certificate.is_self_signed = true;
+        let mut expired = make_test_tls();
+        expired.certificate.is_expired = true;
+        expired.certificate.validity_days = -2;
+
+        for (tls, expected) in [(healthy, 0.0), (self_signed, 1.0), (expired, 2.0)] {
+            assert_eq!(
+                gauge_value(&families(&tls, 0), "tlschecker_verdict"),
+                expected
+            );
+        }
+
+        // The gauge carries the run's policy: an allowed finding no longer counts.
+        let mut mismatch = make_test_tls();
+        mismatch
+            .certificate
+            .security_warnings
+            .push(tlschecker::SecurityWarning::HostnameMismatch(
+                "not valid".to_string(),
+            ));
+        assert_eq!(
+            gauge_value(&families(&mismatch, 0), "tlschecker_verdict"),
+            2.0
+        );
+        let allowed = mismatch
+            .assess(&VerdictPolicy {
+                allow: vec![FindingCode::HostnameMismatch],
+                ..VerdictPolicy::default()
+            })
+            .verdict;
+        assert_eq!(
+            gauge_value(
+                &host_metric_families(&mismatch, allowed, 0),
+                "tlschecker_verdict"
+            ),
+            0.0
+        );
+    }
+
+    #[test]
+    fn test_below_min_validity_stays_explicit_only() {
+        // 10 days left is Critical by the default window, but without an
+        // explicit --min-validity the gauge stays 0.
+        let mut tls = make_test_tls();
+        tls.certificate.validity_days = 10;
+        let gauges = families(&tls, 0);
+        assert_eq!(gauge_value(&gauges, "tlschecker_verdict"), 2.0);
+        assert_eq!(gauge_value(&gauges, "tlschecker_below_min_validity"), 0.0);
+    }
+
+    fn kex(method: tlschecker::kex::KexMethod, group: &str) -> tlschecker::kex::KeyExchange {
+        tlschecker::kex::KeyExchange {
+            method,
+            group: Some(group.to_string()),
+            bits: None,
+        }
+    }
+
+    /// A scan with TLS 1.2 (ECDHE x25519) and TLS 1.3 with `tls13` as its
+    /// key exchanges (`None` = not enumerated).
+    fn scan_with_tls13(
+        tls13: Option<Vec<tlschecker::kex::KeyExchange>>,
+    ) -> tlschecker::probe::TlsScan {
+        use tlschecker::kex::KexMethod;
+        use tlschecker::probe::{ProtoVersion, ProtocolSupport, TlsScan};
+        TlsScan {
+            protocols: vec![
+                ProtocolSupport {
+                    version: ProtoVersion::Tls1_2,
+                    tested: true,
+                    supported: true,
+                    ciphers: vec!["ECDHE-RSA-AES128-GCM-SHA256".to_string()],
+                    key_exchanges: Some(vec![kex(KexMethod::Ecdhe, "x25519")]),
+                    key_exchanges_complete: true,
+                },
+                ProtocolSupport {
+                    version: ProtoVersion::Tls1_3,
+                    tested: true,
+                    supported: true,
+                    ciphers: vec!["TLS_AES_128_GCM_SHA256".to_string()],
+                    key_exchanges: tls13,
+                    key_exchanges_complete: true,
+                },
+            ],
+        }
+    }
+
+    /// The two scan-derived post-quantum gauges, `None` when absent.
+    fn pq_gauges(tls: &TLS) -> (Option<f64>, Option<f64>) {
+        let families = families(tls, 0);
+        let get = |name: &str| {
+            families
+                .iter()
+                .find(|f| f.name() == name)
+                .map(|f| f.get_metric()[0].get_gauge().value())
+        };
+        (
+            get("tlschecker_post_quantum_supported"),
+            get("tlschecker_post_quantum_browser_group_supported"),
+        )
+    }
+
+    /// A definite "no" for a scan gauge: `0` on a build that can offer
+    /// ML-KEM, absent on one that cannot.
+    fn definite_no() -> Option<f64> {
+        cfg!(ossl350).then_some(0.0)
+    }
+
+    fn classical(tls: &mut TLS) {
+        tls.cipher.key_exchange = Some(kex(tlschecker::kex::KexMethod::Ecdhe, "x25519"));
+    }
+
+    #[test]
+    fn test_pq_supported_with_browser_group() {
+        use tlschecker::kex::KexMethod;
+        let mut tls = make_test_tls();
+        classical(&mut tls);
+        tls.scan = Some(scan_with_tls13(Some(vec![
+            kex(KexMethod::Ecdhe, "x25519"),
+            kex(KexMethod::MlKem, "X25519MLKEM768"),
+        ])));
+        assert_eq!(pq_gauges(&tls), (Some(1.0), Some(1.0)));
+        // Supported but not negotiated: the server prefers the classical group.
+        assert_eq!(
+            gauge_value(&families(&tls, 0), "tlschecker_post_quantum_key_exchange"),
+            0.0
+        );
+    }
+
+    #[test]
+    fn test_pq_supported_only_through_a_non_browser_group() {
+        let mut tls = make_test_tls();
+        classical(&mut tls);
+        tls.scan = Some(scan_with_tls13(Some(vec![kex(
+            tlschecker::kex::KexMethod::MlKem,
+            "SecP256r1MLKEM768",
+        )])));
+        assert_eq!(pq_gauges(&tls), (Some(1.0), definite_no()));
+    }
+
+    #[test]
+    fn test_pq_unsupported_when_enumerated_without_pq() {
+        let mut tls = make_test_tls();
+        classical(&mut tls);
+        tls.scan = Some(scan_with_tls13(Some(vec![kex(
+            tlschecker::kex::KexMethod::Ecdhe,
+            "x25519",
+        )])));
+        assert_eq!(pq_gauges(&tls), (definite_no(), definite_no()));
+    }
+
+    #[test]
+    fn test_pq_unsupported_without_tls13() {
+        // Every post-quantum group is TLS 1.3 only, so no TLS 1.3 is a definitive 0.
+        let mut tls = make_test_tls();
+        classical(&mut tls);
+        tls.cipher.version = "TLSv1.2".to_string();
+        let mut scan = scan_with_tls13(None);
+        scan.protocols[1].supported = false;
+        tls.scan = Some(scan);
+        assert_eq!(pq_gauges(&tls), (definite_no(), definite_no()));
+        // Unless the connection itself used TLS 1.3: then the scan's TLS 1.3
+        // probes got no answer, and their "no" proves nothing.
+        tls.cipher.version = "TLSv1.3".to_string();
+        assert_eq!(pq_gauges(&tls), (None, None));
+    }
+
+    #[test]
+    fn test_pq_gauges_absent_when_not_enumerated() {
+        // "Not enumerated" must never read as "not supported".
+        let mut tls = make_test_tls();
+        classical(&mut tls);
+        tls.scan = Some(scan_with_tls13(None));
+        assert_eq!(pq_gauges(&tls), (None, None));
+        // TLS 1.3 could not be probed at all: unknown too.
+        let mut scan = scan_with_tls13(None);
+        scan.protocols[1].tested = false;
+        scan.protocols[1].supported = false;
+        tls.scan = Some(scan);
+        assert_eq!(pq_gauges(&tls), (None, None));
+    }
+
+    #[test]
+    fn test_pq_gauges_absent_when_tls13_enumeration_found_nothing() {
+        // A TLS 1.3 handshake always agrees on a group: an empty list is a
+        // failed enumeration, not proof the server lacks post-quantum groups.
+        let mut tls = make_test_tls();
+        classical(&mut tls);
+        tls.scan = Some(scan_with_tls13(Some(vec![])));
+        assert_eq!(pq_gauges(&tls), (None, None));
+    }
+
+    #[test]
+    fn test_negotiated_pq_counts_as_supported() {
+        // The connection negotiated X25519MLKEM768 but the scan missed it (a
+        // probe timed out): the gauges must not contradict the negotiated one.
+        let mut tls = make_test_tls(); // negotiated X25519MLKEM768
+        tls.scan = Some(scan_with_tls13(Some(vec![kex(
+            tlschecker::kex::KexMethod::Ecdhe,
+            "x25519",
+        )])));
+        assert_eq!(pq_gauges(&tls), (Some(1.0), Some(1.0)));
+        // A non-browser post-quantum group proves only the first gauge.
+        tls.cipher.key_exchange =
+            Some(kex(tlschecker::kex::KexMethod::MlKem, "SecP384r1MLKEM1024"));
+        assert_eq!(pq_gauges(&tls), (Some(1.0), definite_no()));
+    }
+
+    #[test]
+    fn test_pq_gauges_absent_when_the_listing_was_cut_short() {
+        // A probe got no answer partway: what was listed has no post-quantum
+        // group, but one may have been missed.
+        let mut tls = make_test_tls();
+        classical(&mut tls);
+        let mut scan =
+            scan_with_tls13(Some(vec![kex(tlschecker::kex::KexMethod::Ecdhe, "x25519")]));
+        scan.protocols[1].key_exchanges_complete = false;
+        tls.scan = Some(scan);
+        assert_eq!(pq_gauges(&tls), (None, None));
+        // The series for what was found are still exported.
+        assert!(family_names(&families(&tls, 0)).contains(&"tlschecker_key_exchange_accepted"));
+    }
+
+    #[test]
+    fn test_pq_scan_metrics_absent_without_scan() {
+        let tls = make_test_tls();
+        assert_eq!(pq_gauges(&tls), (None, None));
+        assert!(!family_names(&families(&tls, 0)).contains(&"tlschecker_key_exchange_accepted"));
+    }
+
+    #[test]
+    fn test_key_exchange_accepted_series() {
+        use tlschecker::kex::KexMethod;
+        let mut tls = make_test_tls();
+        tls.scan = Some(scan_with_tls13(Some(vec![
+            kex(KexMethod::MlKem, "X25519MLKEM768"),
+            kex(KexMethod::Ecdhe, "x25519"),
+        ])));
+        let gathered = families(&tls, 0);
+        let family = gathered
+            .iter()
+            .find(|f| f.name() == "tlschecker_key_exchange_accepted")
+            .expect("accepted key exchanges exported");
+        let mut series: Vec<(String, String, String)> = family
+            .get_metric()
+            .iter()
+            .map(|m| {
+                assert_eq!(m.get_gauge().value(), 1.0);
+                let label = |name: &str| {
+                    m.get_label()
+                        .iter()
+                        .find(|l| l.name() == name)
+                        .map(|l| l.value().to_string())
+                        .unwrap()
+                };
+                (
+                    label("protocol_version"),
+                    label("key_exchange"),
+                    label("post_quantum"),
+                )
+            })
+            .collect();
+        series.sort();
+        let expected = [
+            ("TLSv1.2", "ECDHE x25519", "false"),
+            ("TLSv1.3", "ECDHE x25519", "false"),
+            ("TLSv1.3", "X25519MLKEM768 (post-quantum)", "true"),
+        ];
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+            .collect();
+        assert_eq!(series, expected);
+
+        // Nothing enumerated: no family at all rather than an empty one.
+        let mut scan = scan_with_tls13(None);
+        scan.protocols[0].key_exchanges = None;
+        tls.scan = Some(scan);
+        assert!(!family_names(&families(&tls, 0)).contains(&"tlschecker_key_exchange_accepted"));
+    }
+
+    #[test]
+    fn test_verdict_gauge_under_require_pq() {
+        // --require-pq reaches Prometheus through the policy: a classical host is
+        // Healthy by default and a warning when post-quantum key exchange is required.
+        let mut tls = make_test_tls();
+        classical(&mut tls);
+        tls.apply_pq_check();
+        assert_eq!(gauge_value(&families(&tls, 0), "tlschecker_verdict"), 0.0);
+        let verdict = tls
+            .assess(&VerdictPolicy {
+                require_pq: true,
+                ..VerdictPolicy::default()
+            })
+            .verdict;
+        assert_eq!(
+            gauge_value(
+                &host_metric_families(&tls, verdict, 0),
+                "tlschecker_verdict"
+            ),
+            1.0
+        );
     }
 }

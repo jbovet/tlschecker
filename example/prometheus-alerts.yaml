@@ -32,17 +32,13 @@ spec:
             severity: critical
           annotations:
             summary: "TLS certificate for {{ $labels.instance }} has EXPIRED"
-            description: "{{ $labels.instance }} (issuer {{ $labels.issuer }}) presented an expired certificate ({{ $value }} days past expiry)."
+            description: "{{ $labels.instance }} presented a certificate that expired {{ printf `%.0f` $value | reReplaceAll `^-` `` }} days ago."
 
-        - alert: TLSCertExpiringSoon
-          expr: tlschecker_days_before_expired{job="tlschecker"} > 0 and tlschecker_days_before_expired{job="tlschecker"} <= 15
-          for: 1h
-          labels:
-            severity: warning
-          annotations:
-            summary: "TLS certificate for {{ $labels.instance }} expires in {{ $value }} days"
-            description: "{{ $labels.instance }} certificate expires within 15 days. Renew before it lapses."
-
+        # There is no fixed "expires within N days" rule: a fixed window fires
+        # for most of a short-lived certificate's life (a 6-day certificate is
+        # always within 15 days). The expiry windows of TLSHostCritical and
+        # TLSHostWarning follow the certificate's lifetime instead. For a
+        # days-based SLO, run with --min-validity <days> and use this rule.
         - alert: TLSCertBelowMinValidity
           expr: tlschecker_below_min_validity{job="tlschecker"} == 1
           for: 1h
@@ -59,7 +55,35 @@ spec:
             severity: critical
           annotations:
             summary: "TLS certificate for {{ $labels.instance }} is REVOKED"
-            description: "{{ $labels.instance }} (issuer {{ $labels.issuer }}) reported revoked via OCSP/CRL."
+            description: "{{ $labels.instance }} reported revoked via OCSP/CRL."
+
+        # Same rules as the CLI status and exit code (expired, revoked, not valid
+        # for the checked name, or inside the critical expiry window), including
+        # the run's --min-validity and --allow.
+        - alert: TLSHostCritical
+          expr: tlschecker_verdict{job="tlschecker"} == 2
+          for: 1h
+          labels:
+            severity: critical
+          annotations:
+            summary: "TLS host {{ $labels.instance }} is Critical"
+            description: "tlschecker rates {{ $labels.instance }} Critical: the certificate is expired, revoked, not valid for this name, or about to expire. Run tlschecker against it for the findings."
+
+        # Warning findings: the certificate is in the warning expiry window
+        # (fewer than 30 days left for a lifetime of 90 days or more, the last
+        # third of a shorter one), or the host has a weaker defect, such as an
+        # untrusted or incomplete chain, a self-signed certificate, or a weak
+        # protocol, cipher, key or key exchange. A finding you accept with
+        # --allow <finding> (e.g. --allow weak-protocol) no longer counts, so
+        # this rule fires only for findings you have not accepted.
+        - alert: TLSHostWarning
+          expr: tlschecker_verdict{job="tlschecker"} == 1
+          for: 6h
+          labels:
+            severity: warning
+          annotations:
+            summary: "TLS host {{ $labels.instance }} has warnings"
+            description: "tlschecker rates {{ $labels.instance }} Warning: its certificate expires soon for its lifetime, or the host has a weaker defect. Run tlschecker against it for the findings."
 
         - alert: TLSGradeLow
           expr: tlschecker_grade_score{job="tlschecker"} < 50
@@ -77,6 +101,11 @@ spec:
         # CronJob that stopped running while the Pushgateway keeps serving the
         # last (now stale) values. timestamp() of the metric would NOT work —
         # it advances on every scrape of the unchanged value.
+        # It is also the only signal for a single host that could not be
+        # checked when the CronJob runs with --allow-unreachable (as in
+        # k8s-cronjob.yml): such a host pushes nothing, so its old verdict
+        # stays in the gateway while the Job succeeds. It also fires for a host
+        # removed from the list, until its group is deleted from the gateway.
         - alert: TLSCheckerStale
           expr: time() - max by (instance) (push_time_seconds{job="tlschecker"}) > 129600
           for: 10m
@@ -84,7 +113,7 @@ spec:
             severity: warning
           annotations:
             summary: "tlschecker has not reported {{ $labels.instance }} in over 36h"
-            description: "No fresh push for {{ $labels.instance }}. The certificate dashboards may be showing stale data; check the CronJob."
+            description: "No fresh push for {{ $labels.instance }}: the CronJob stopped running, it could not check this host (with --allow-unreachable the Job still succeeds; see its logs), or the host was removed from the list (delete its group: DELETE /metrics/job/tlschecker/instance/{{ $labels.instance }} on the Pushgateway). The dashboards show its last pushed values."
 
         # push_failure_time_seconds > push_time_seconds means the most recent
         # Pushgateway interaction for this group was a failure.

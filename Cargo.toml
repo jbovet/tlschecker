@@ -1,9 +1,9 @@
 [package]
 name = "tlschecker"
-version = "2.0.2"
+version = "3.2.0"
 edition = "2021"
-rust-version = "1.88.0"                                                    # MSRV (required by ratatui 0.30)
-description = "Experimental TLS/SSL certificate checker from command line"
+rust-version = "1.88.0"                                                                                     # MSRV (required by ratatui 0.30)
+description = "Check TLS certificates across many hosts: expiry, revocation (OCSP/CRL), hostname and chain"
 authors = ["Jose Bovet Derpich <jose.bovet@gmail.com>"]
 license = "GPL-3.0-only"
 readme = "README.md"
@@ -13,12 +13,18 @@ repository = "https://github.com/jbovet/tlschecker"
 
 [dependencies]
 prometheus = { version = "0.14.0", features = ["process", "push"] }
-openssl = { version = "0.10.81", features = ["vendored"] }
+openssl = { version = "0.10.82", features = ["vendored"] }
+# Raw OpenSSL calls the `openssl` crate has no wrapper for: the negotiated
+# key-exchange group (`SSL_get0_group_name`, OpenSSL 3.2+; vendored is 3.6).
+# `foreign-types` provides `as_ptr()` on the `openssl` types. Both are already
+# in the tree through `openssl`; keep their versions in step with it.
+openssl-sys = "0.9.118"
+foreign-types = "0.3.2"
 # Locates the OS trust store; needed because `openssl` is vendored, so its
 # compiled-in default cert paths do not exist on macOS (and vary on Linux).
-openssl-probe = "0.2.1"
-clap = { version = "4.6.7", features = ["derive"] }
-serde_json = "1.0.151"
+openssl-probe = "0.2.2"
+clap = { version = "4.6.10", features = ["derive"] }
+serde_json = "1.0.157"
 serde = { version = "1.0.229", features = ["derive"] }
 comfy-table = "8.0.1"
 strum = "0.28.0"
@@ -28,13 +34,14 @@ url = "2.5.8"
 # (punycode) hostname conversion.
 idna = "1.1.0"
 reqwest = { version = "0.13.5", features = ["blocking", "json"] }
-toml = "1.1.6"
+toml = "1.2.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 ratatui = { version = "0.30.2", optional = true }
+clap_complete = "4.6.12"
 
 [features]
 # The interactive terminal dashboard (default output on a TTY). Library

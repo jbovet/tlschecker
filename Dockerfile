@@ -1,12 +1,12 @@
 # syntax=docker/dockerfile:1.7
-FROM rust:1.98-slim-bookworm AS build
+FROM rust:1.100.1-slim-bookworm AS build
 WORKDIR /src
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential perl pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 RUN mkdir src && printf 'fn main() {}\n' > src/main.rs
 RUN cargo build --release --locked
 
