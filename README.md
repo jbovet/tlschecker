@@ -281,7 +281,7 @@ there are none):
 | Key exchange not post-quantum (`--pq-check`) | `classical-key-exchange` | Info (Warning with `--require-pq`) | `NOT POST-QUANTUM` | yes |
 
 **Never a finding**, at any level: a revocation or CT check that came back
-`Unknown` (or was not requested), trust `Unknown` (no system CA bundle), and the
+`Unknown` (or was not requested), trust `Unknown` (no trust store), and the
 grade. An unreachable OCSP responder or a crt.sh outage says nothing bad about
 the certificate, and the grade measures configuration quality, not validity.
 
@@ -492,11 +492,13 @@ You can specify the port in three ways:
 
 ### Trust Validation
 
-TLSChecker verifies that the presented certificate chain builds to a trusted root in your operating system's trust store — the same authoritative check a browser performs. This runs automatically for every host (it is offline and adds no latency) and is reported as a `Trust:` line and, in JSON, as `certificate.trust` (`status` + `reason`):
+TLSChecker verifies that the presented certificate chain builds to a trusted root in your operating system's trust store, for a TLS server — the same authoritative check a browser performs. This runs automatically for every host (it is offline and adds no latency) and is reported as a `Trust:` line and, in JSON, as `certificate.trust` (`status` + `reason`):
 
-- **Trusted**: the chain builds to a system root CA
-- **Untrusted (reason)**: the chain does not verify — the reason is the underlying error, e.g. `self-signed certificate`, `unable to get local issuer certificate`, or `certificate has expired`
-- **Unknown**: no system trust store was available, so trust could not be determined (never reported as a problem)
+- **Trusted**: the chain builds to a trusted root CA
+- **Untrusted (reason)**: the chain does not verify — the reason is the underlying error, e.g. `self-signed certificate`, `unable to get local issuer certificate`, `certificate has expired`, or `unsuitable certificate purpose` for an intermediate or leaf whose extended key usage allows neither TLS servers nor any use, such as one limited to e-mail
+- **Unknown**: no trust store could be built, so trust could not be determined (never reported as a problem)
+
+The trusted roots are the system's CA bundle, from `SSL_CERT_FILE` or the usual places on macOS and Linux, and the directories of hashed certificates in `SSL_CERT_DIR` (see `openssl rehash`). A bundle or directory that is set but cannot be used is reported on stderr. Without either, as on Windows, the roots are Mozilla's root list, built into the binary (from the [webpki-root-certs](https://crates.io/crates/webpki-root-certs) crate, under the CDLA-Permissive-2.0 license), and on Windows also the certificates in the Windows root store that it allows for servers, so a CA installed there counts, even one that is not self-signed. Roots that Windows trusts only until a date, and those in its Disallowed store, are left out, but an intermediate in the Disallowed store is not refused. Windows downloads some roots only when its own validation needs them, so a root that Mozilla does not trust and Windows has not downloaded yet reads as untrusted.
 
 An untrusted chain adds an `UNTRUSTED` finding (Warning: shown everywhere, fails the run only with `--fail-on warning`) and caps the configuration grade at C. Because verification happens *after* inspection, expired and self-signed certificates are still fully reported rather than rejected at the handshake.
 

@@ -65,6 +65,10 @@ pub struct GradingInput {
     pub is_revoked: bool,
     /// The presented chain did not build to a trusted system root.
     pub is_untrusted: bool,
+    /// Trust could not be determined (no trust store could be built). Changes
+    /// no score, but the trust category says so rather than calling the chain
+    /// valid (#269).
+    pub trust_unknown: bool,
 }
 
 /// Score the TLS protocol version.
@@ -199,6 +203,9 @@ fn score_certificate_trust(input: &GradingInput) -> (u8, String) {
     if input.has_incomplete_chain {
         score = score.min(50);
         reasons.push("Incomplete certificate chain");
+    }
+    if input.trust_unknown {
+        reasons.push("Chain trust not verified (no trust store)");
     }
 
     let reason = if reasons.is_empty() {
@@ -383,6 +390,7 @@ mod tests {
             accepts_weak_key_exchange: false,
             is_revoked: false,
             is_untrusted: false,
+            trust_unknown: false,
         };
         overrides(&mut input);
         input
@@ -748,6 +756,15 @@ mod tests {
     }
 
     // ── score_certificate_trust edge cases ────────────────────────────
+
+    /// Trust that could not be determined changes no score, but is not called
+    /// valid (#269).
+    #[test]
+    fn test_unknown_trust_is_not_called_valid() {
+        let (score, reason) = score_certificate_trust(&make_input(|i| i.trust_unknown = true));
+        assert_eq!(score, 100);
+        assert_eq!(reason, "Chain trust not verified (no trust store)");
+    }
 
     #[test]
     fn test_trust_all_good() {

@@ -911,6 +911,7 @@ mod tests {
                 accepts_weak_key_exchange: false,
                 is_revoked: false,
                 is_untrusted: false,
+                trust_unknown: false,
             },
         ));
         let mut app = app_with_checked(tls);

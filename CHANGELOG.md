@@ -92,10 +92,35 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   on a curve given by its parameters. Such a chain is reported as untrusted,
   and its revocation status is only as good as the issuer it presents: one
   that leaves out the real issuer can still have a made-up RSA one counted.
-  Without a trust store, as in the Windows build, that holds for every chain
-  (see #269).
 - OCSP gave no result when the issuer came from the trust store rather than
   from the chain the server presented, and signed its responses itself.
+- Chain trust was never checked on Windows (#269). The Windows build found no
+  CA bundle, so trust read `unknown`, which is never a finding, and the grade
+  still called the chain valid. Without a CA bundle, tlschecker now uses
+  Mozilla's root list, built into the binary, and on Windows also the roots in
+  the Windows certificate store, so a CA installed there counts, even one
+  that is not self-signed. Roots that Windows trusts only until a date, and
+  those in its Disallowed store, are left out; a distrusted intermediate is
+  not refused. An untrusted chain is now a Warning on Windows too, as are the
+  issuers its revocation check may use. Linux images without CA certificates
+  get the built-in roots as well. A CA bundle (`SSL_CERT_FILE`) or a
+  directory of hashed certificates (`SSL_CERT_DIR`, now read too) still
+  replaces them all, and one that is set but cannot be used is now reported
+  on stderr. Windows downloads some roots only when its own validation needs
+  them, so a root that Mozilla does not trust and Windows has not downloaded
+  yet reads untrusted. When trust cannot be determined at all, the grade now
+  says so.
+- A chain through an intermediate limited to other uses, such as e-mail or
+  code signing, read as trusted, though TLS clients reject it, and so did a
+  leaf limited that way (#271). The extended key usage of the certificates
+  in the trusted path, other than the root, must now allow TLS servers, or
+  any use.
+- A chain signature that cannot be checked against the issuer's key at all,
+  such as an ECDSA signature and an RSA key, was not reported (#273). It is
+  now an invalid chain signature finding, like one that does not match, with
+  the reason. This mattered most where trust was not checked, as on Windows.
+  A signature algorithm or digest that this build does not have is not
+  reported, and neither is a root's own signature.
 
 ### Changed
 
@@ -125,6 +150,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `revocation_reach` field with that of the checked host.
   `check_revocation_status`, `check_ocsp_status` and `check_crl_status` query
   public addresses only.
+- Library only: `grading::GradingInput` has a new `trust_unknown` field.
 
 ## [3.2.1] - 2026-12-09
 
