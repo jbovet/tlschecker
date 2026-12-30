@@ -3,14 +3,21 @@ name: Integration & Coverage
 # Network integration tests hit real external hosts (google.com, *.badssl.com,
 # digicert.com), so they are kept OFF the pull-request path — a flaky responder
 # must never block a merge. They run on a weekly schedule and on demand.
-# Coverage measures the offline suite (deterministic) on push/PR.
+# Coverage measures the offline suite (deterministic) on main; pull requests
+# already run that suite in minimal.yml, so there it runs only to try out a
+# change to this file.
 on:
   push:
     branches: [ "main" ]
   pull_request:
+    paths:
+      - '.github/workflows/integration.yml'
   schedule:
     - cron: '0 6 * * 1'   # Mondays 06:00 UTC
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,9 +28,15 @@ jobs:
   network-tests:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
       - name: Run ignored (network) tests
         run: cargo test --verbose -- --ignored
 
@@ -31,18 +44,24 @@ jobs:
   # summarized in the job log. No external coverage service required.
   coverage:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: llvm-tools-preview
-      - uses: taiki-e/install-action@cargo-llvm-cov
+          persist-credentials: false
+      - name: Install Rust (stable)
+        run: |
+          rustup toolchain install stable --profile minimal --component llvm-tools-preview --no-self-update
+          rustup default stable
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-llvm-cov
       - name: Generate coverage (offline tests)
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
       - name: Coverage summary
         run: cargo llvm-cov report --summary-only >> "$GITHUB_STEP_SUMMARY"
       - name: Upload lcov report
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-lcov
           path: lcov.info
