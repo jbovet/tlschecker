@@ -27,6 +27,7 @@
 //! ```
 
 pub mod certext;
+mod crlscope;
 pub mod ct;
 mod deadline;
 mod der;
@@ -72,6 +73,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, instrument, warn};
 
+use crlscope::CrlScope;
 use memory::{Allowance, Share};
 
 /// Default timeout for TLS connection attempts (30 seconds).
@@ -1708,6 +1710,21 @@ fn crl_status_from(
     if !is_crl_fresh(crl, url) {
         return Err("CRL is stale (nextUpdate is in the past)".to_string());
     }
+    let ignored = |reason: &str| {
+        warn!("ignoring CRL from {url}: {reason}");
+        reason.to_string()
+    };
+    // Two CAs may use one key, and serial numbers are only unique within one.
+    // The name is the one in the certificate: the issuer found for it may
+    // have been matched by key identifier, which CAs that share a key share.
+    let same_ca = crl
+        .issuer_name()
+        .try_cmp(cert.issuer_name())
+        .is_ok_and(|order| order.is_eq());
+    if !same_ca {
+        return Err(ignored("CRL is from another CA"));
+    }
+    shared.scope.usable().map_err(ignored)?;
 
     match crl.get_by_cert(cert) {
         CrlStatus::Revoked(revoked) => Ok(RevocationStatus::Revoked(
@@ -1716,8 +1733,13 @@ fn crl_status_from(
                 _ => "Revoked via CRL (no reason specified)".to_string(),
             },
         )),
-        // Not listed, or removed from the CRL after a temporary hold.
-        CrlStatus::NotRevoked | CrlStatus::RemoveFromCrl(_) => Ok(RevocationStatus::Good),
+        // Not listed, or removed from the CRL after a temporary hold. Only a
+        // CRL that would list the certificate can say so; one that lists it is
+        // believed whatever it covers.
+        CrlStatus::NotRevoked | CrlStatus::RemoveFromCrl(_) => {
+            shared.scope.covers(cert, url).map_err(ignored)?;
+            Ok(RevocationStatus::Good)
+        }
     }
 }
 
@@ -1761,6 +1783,7 @@ const CRL_CACHE_MAX_ENTRIES: usize = 16;
 /// last check using it is done and the cache has dropped it.
 struct SharedCrl {
     crl: X509Crl,
+    scope: CrlScope,
     /// Held while checking the signature: OpenSSL encodes the whole CRL again
     /// for it, and the memory set aside has room for one such copy.
     verifying: Mutex<()>,
@@ -1949,6 +1972,7 @@ impl CrlCache {
             .ok_or(CRL_MEMORY_BUSY)?;
         let crl = X509Crl::from_der(&der).map_err(|_| not_a_crl())?;
         Ok(SharedCrl {
+            scope: CrlScope::of(&crl),
             crl,
             verifying: Mutex::default(),
             _memory: memory,
@@ -4258,6 +4282,540 @@ mod tests {
         builder.add_revoked(revoked.build()).unwrap();
         builder.sign(signing_key, MessageDigest::sha256()).unwrap();
         builder.build().unwrap()
+    }
+
+    /// Which certificates a CRL can answer for (#261).
+    mod crl_scope {
+        use super::*;
+        use crate::crlscope::CrlScope;
+        use crate::memory::tests::tlv;
+        use openssl::x509::extension::{BasicConstraints, SubjectKeyIdentifier};
+
+        /// A self-signed certificate for `name` with an existing key.
+        fn ca_with_key(name: &str, key: &PKey<Private>) -> X509 {
+            let mut builder = X509NameBuilder::new().unwrap();
+            builder
+                .append_entry_by_nid(openssl::nid::Nid::COMMONNAME, name)
+                .unwrap();
+            let name = builder.build();
+            let mut builder = X509Builder::new().unwrap();
+            builder.set_version(2).unwrap();
+            builder.set_subject_name(&name).unwrap();
+            builder.set_issuer_name(&name).unwrap();
+            builder.set_pubkey(key).unwrap();
+            builder
+                .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            builder
+                .set_not_after(&Asn1Time::days_from_now(365).unwrap())
+                .unwrap();
+            let constraints = BasicConstraints::new().critical().ca().build().unwrap();
+            builder.append_extension(constraints).unwrap();
+            let key_id = SubjectKeyIdentifier::new()
+                .build(&builder.x509v3_context(None, None))
+                .unwrap();
+            builder.append_extension(key_id).unwrap();
+            builder.sign(key, MessageDigest::sha256()).unwrap();
+            builder.build()
+        }
+
+        /// The CRL extensions the scope tests use, by OID.
+        const ISSUING_DISTRIBUTION_POINT: &str = "2.5.29.28";
+        const DELTA_CRL_INDICATOR: &str = "2.5.29.27";
+
+        /// An issuing distribution point naming `url`, followed by `fields`.
+        fn idp_der(url: Option<&str>, fields: &[u8]) -> Vec<u8> {
+            let mut content = Vec::new();
+            if let Some(url) = url {
+                content.extend(tlv(0xa0, &tlv(0xa0, &tlv(0x86, url.as_bytes()))));
+            }
+            content.extend(fields);
+            tlv(0x30, &content)
+        }
+
+        /// A current CRL of `issuer` with `extensions` (OID, critical, value)
+        /// that lists `revoked`, if given.
+        fn make_scoped_crl(
+            issuer: &X509,
+            key: &PKey<Private>,
+            extensions: &[(&str, bool, Vec<u8>)],
+            revoked: Option<&X509>,
+        ) -> openssl::x509::X509Crl {
+            // The builder wants at least one entry.
+            let other = BigNum::from_u32(1024).unwrap().to_asn1_integer().unwrap();
+            let serial = revoked.map_or(other.as_ref(), |cert| cert.serial_number());
+            make_crl_with_entry(issuer, key, extensions, entry(serial))
+        }
+
+        fn entry(serial: &openssl::asn1::Asn1IntegerRef) -> openssl::x509::X509Revoked {
+            let mut entry = openssl::x509::X509RevokedBuilder::new().unwrap();
+            entry.set_serial_number(serial).unwrap();
+            entry
+                .set_revocation_date(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            entry.build()
+        }
+
+        fn make_crl_with_entry(
+            issuer: &X509,
+            key: &PKey<Private>,
+            extensions: &[(&str, bool, Vec<u8>)],
+            entry: openssl::x509::X509Revoked,
+        ) -> openssl::x509::X509Crl {
+            use openssl::x509::extension::AuthorityKeyIdentifier;
+            use openssl::x509::{CrlNumber, X509CrlBuilder};
+
+            let mut builder = X509CrlBuilder::new().unwrap();
+            builder.set_issuer_name(issuer.subject_name()).unwrap();
+            builder
+                .set_last_update(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            builder
+                .set_next_update(&Asn1Time::days_from_now(7).unwrap())
+                .unwrap();
+            let dummy = X509Builder::new().unwrap();
+            let ctx = dummy.x509v3_context(Some(issuer.as_ref()), None);
+            let aki = AuthorityKeyIdentifier::new().issuer(true).build(&ctx);
+            builder.append_extension(aki.unwrap()).unwrap();
+            let number = CrlNumber::new(BigNum::from_u32(1).unwrap()).unwrap();
+            builder.append_extension(number.build().unwrap()).unwrap();
+            for (oid, critical, value) in extensions {
+                builder
+                    .append_extension(extension(oid, *critical, value))
+                    .unwrap();
+            }
+            builder.add_revoked(entry).unwrap();
+            builder.sign(key, MessageDigest::sha256()).unwrap();
+            builder.build().unwrap()
+        }
+
+        fn extension(oid: &str, critical: bool, value: &[u8]) -> openssl::x509::X509Extension {
+            use openssl::asn1::{Asn1Object, Asn1OctetString};
+            let oid = Asn1Object::from_str(oid).unwrap();
+            let value = Asn1OctetString::new_from_bytes(value).unwrap();
+            openssl::x509::X509Extension::new_from_der(&oid, critical, &value).unwrap()
+        }
+
+        /// Answers one request on `listener` with `body`.
+        fn serve(listener: std::net::TcpListener, body: Vec<u8>) {
+            use std::io::{Read, Write};
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+            });
+        }
+
+        fn listener() -> (std::net::TcpListener, String) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/1.crl", listener.local_addr().unwrap());
+            (listener, url)
+        }
+
+        fn check(leaf: &X509, chain: &[X509]) -> Result<RevocationStatus, String> {
+            crate::crl_revocation(
+                leaf,
+                chain,
+                &crate::RevocationLimits::new(crate::Reach::Loopback),
+            )
+        }
+
+        /// A certificate with a key identifier, which `find_issuer_cert`
+        /// matches before names.
+        fn leaf_with_key_id(ca: &X509, ca_key: &PKey<Private>, url: &str) -> X509 {
+            use openssl::x509::extension::AuthorityKeyIdentifier;
+            let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_nid(openssl::nid::Nid::COMMONNAME, "key-id.example")
+                .unwrap();
+            let mut builder = X509Builder::new().unwrap();
+            builder.set_version(2).unwrap();
+            let serial = BigNum::from_u32(4242).unwrap().to_asn1_integer().unwrap();
+            builder.set_serial_number(&serial).unwrap();
+            builder.set_subject_name(&name.build()).unwrap();
+            builder.set_issuer_name(ca.subject_name()).unwrap();
+            builder.set_pubkey(&key).unwrap();
+            builder
+                .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            builder
+                .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+                .unwrap();
+            let aki = AuthorityKeyIdentifier::new()
+                .keyid(true)
+                .build(&builder.x509v3_context(Some(ca), None))
+                .unwrap();
+            builder.append_extension(aki).unwrap();
+            builder
+                .append_extension(extension("2.5.29.31", false, &crl_dp_der(&[url])))
+                .unwrap();
+            builder.sign(ca_key, MessageDigest::sha256()).unwrap();
+            builder.build()
+        }
+
+        /// CAs that share a key share its identifier too, so the issuer found
+        /// for a certificate can be the other one: the CRL must be from the CA
+        /// the certificate names.
+        #[test]
+        fn test_a_crl_is_from_the_ca_the_certificate_names() {
+            let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+            let one = ca_with_key("CA one", &key);
+            let two = ca_with_key("CA two", &key);
+
+            let (served, url) = listener();
+            let leaf = leaf_with_key_id(&one, &key, &url);
+            serve(
+                served,
+                make_scoped_crl(&two, &key, &[], None).to_der().unwrap(),
+            );
+            let status = check(&leaf, &[leaf.clone(), two.clone()]);
+            assert!(
+                status
+                    .as_ref()
+                    .is_err_and(|e| e.ends_with("CRL is from another CA")),
+                "{status:?}"
+            );
+
+            let (served, url) = listener();
+            let leaf = leaf_with_key_id(&one, &key, &url);
+            serve(
+                served,
+                make_scoped_crl(&one, &key, &[], Some(&leaf))
+                    .to_der()
+                    .unwrap(),
+            );
+            let status = check(&leaf, &[leaf.clone(), two, one]);
+            assert!(
+                matches!(status, Ok(RevocationStatus::Revoked(_))),
+                "{status:?}"
+            );
+        }
+
+        /// RFC 5280 §6.3.3: a distribution point with `reasons` gives a CRL
+        /// for those reasons only, and one with `cRLIssuer` a CRL of another
+        /// issuer. The next one is asked.
+        #[test]
+        fn test_a_distribution_point_for_some_reasons_is_not_the_whole_answer() {
+            let (ca, key) = make_test_ca("Reasons CA");
+            let point = |url: &str, field: &[u8]| {
+                tlv(
+                    0x30,
+                    &[
+                        tlv(0xa0, &tlv(0xa0, &tlv(0x86, url.as_bytes()))),
+                        field.to_vec(),
+                    ]
+                    .concat(),
+                )
+            };
+            let reasons = tlv(0x81, &[5, 0xe0]);
+            let crl_issuer = tlv(0xa2, &tlv(0x86, b"http://other.test/"));
+            for field in [reasons, crl_issuer] {
+                let ((first, a), (second, b)) = (listener(), listener());
+                let points = tlv(0x30, &[point(&a, &field), point(&b, &field)].concat());
+                let leaf = make_test_leaf_with_extension(&ca, &key, "2.5.29.31", &points);
+                serve(
+                    first,
+                    make_scoped_crl(&ca, &key, &[], None).to_der().unwrap(),
+                );
+                serve(
+                    second,
+                    make_scoped_crl(&ca, &key, &[], Some(&leaf))
+                        .to_der()
+                        .unwrap(),
+                );
+                let status = check(&leaf, &[leaf.clone(), ca.clone()]);
+                assert!(
+                    matches!(status, Ok(RevocationStatus::Revoked(_))),
+                    "{status:?}"
+                );
+
+                let scope = CrlScope::of(&make_scoped_crl(&ca, &key, &[], None));
+                assert_eq!(
+                    scope.covers(&leaf, &a),
+                    Err("the certificate's distribution point covers only some revocation reasons, or names another issuer of its CRLs")
+                );
+            }
+        }
+
+        /// Many names on both sides: each certificate and CRL brings its own.
+        #[test]
+        fn test_many_names_take_no_time_to_compare() {
+            let (ca, key) = make_test_ca("Many names CA");
+            const URL: &str = "http://ca.test/many.crl";
+            let empty = tlv(0xa4, &tlv(0x30, &[]));
+            let names = [tlv(0x86, URL.as_bytes()), empty.repeat(2000)].concat();
+            let points = tlv(0x30, &tlv(0x30, &tlv(0xa0, &tlv(0xa0, &names))));
+            let leaf = make_test_leaf_with_extension(&ca, &key, "2.5.29.31", &points);
+            let other: Vec<u8> = (0..10_000)
+                .flat_map(|i: u32| {
+                    let cn = tlv(0x0c, format!("n{i}").as_bytes());
+                    let attribute = tlv(0x30, &[tlv(6, &[0x55, 4, 3]), cn].concat());
+                    tlv(0xa4, &tlv(0x30, &tlv(0x31, &attribute)))
+                })
+                .collect();
+            let idp = tlv(0x30, &tlv(0xa0, &tlv(0xa0, &other)));
+            let crl = make_scoped_crl(&ca, &key, &[(ISSUING_DISTRIBUTION_POINT, true, idp)], None);
+            let started = std::time::Instant::now();
+            let scope = CrlScope::of(&crl);
+            assert!(scope.covers(&leaf, URL).is_err());
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "{:?}",
+                started.elapsed()
+            );
+        }
+
+        /// Checks `cert` against `crl`, served at the URL the certificate names.
+        /// `crl` builds it from the certificate and that URL.
+        fn status_from_crl(
+            ca: &X509,
+            ca_key: &PKey<Private>,
+            crl: impl FnOnce(&X509, &str) -> openssl::x509::X509Crl,
+        ) -> Result<RevocationStatus, String> {
+            use std::io::{Read, Write};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/1.crl", listener.local_addr().unwrap());
+            let leaf = make_test_leaf_with_crl_dp(ca, ca_key, &url);
+            let body = crl(&leaf, &url).to_der().unwrap();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+            });
+            crate::crl_revocation(
+                &leaf,
+                &[leaf.clone(), ca.clone()],
+                &crate::RevocationLimits::new(crate::Reach::Loopback),
+            )
+        }
+
+        #[test]
+        fn test_a_crl_for_other_certificates_does_not_mean_not_revoked() {
+            // Every one of these is current and signed by the certificate's own
+            // CA, so whoever can alter the plain-HTTP download can serve it in
+            // place of the CRL that lists the certificate (#261).
+            let (ca, key) = make_test_ca("Scoped CRL CA");
+            let idp = |url: Option<&str>, fields: &[u8]| {
+                vec![(ISSUING_DISTRIBUTION_POINT, true, idp_der(url, fields))]
+            };
+            let cases = [
+                (
+                    "it is for another distribution point",
+                    idp(Some("http://127.0.0.1/2.crl"), &[]),
+                ),
+                ("only CA certificates", idp(None, &tlv(0x82, &[0xff]))),
+                ("attribute certificates", idp(None, &tlv(0x85, &[0xff]))),
+                ("some revocation reasons", idp(None, &tlv(0x83, &[1, 0x40]))),
+                ("other issuers", idp(None, &tlv(0x84, &[0xff]))),
+                (
+                    "changes since another CRL",
+                    vec![(DELTA_CRL_INDICATOR, true, vec![2, 1, 1])],
+                ),
+                (
+                    "critical extension",
+                    vec![("1.3.6.1.4.1.99999.1", true, vec![5, 0])],
+                ),
+            ];
+            for (reason, extensions) in cases {
+                let status = status_from_crl(&ca, &key, |_, _| {
+                    make_scoped_crl(&ca, &key, &extensions, None)
+                });
+                assert!(
+                    status.as_ref().is_err_and(|e| e.contains(reason)),
+                    "{reason}: {status:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn test_a_crl_for_this_certificate_means_not_revoked() {
+            let (ca, key) = make_test_ca("Matching CRL CA");
+            type Fields = fn(&str) -> Vec<u8>;
+            let cases: [(&str, Fields); 5] = [
+                ("names the certificate's URL", |url| idp_der(Some(url), &[])),
+                ("covers only end-entity certificates", |url| {
+                    idp_der(Some(url), &tlv(0x81, &[0xff]))
+                }),
+                ("names no distribution point", |_| {
+                    idp_der(None, &tlv(0x81, &[0xff]))
+                }),
+                ("says that it is not limited", |url| {
+                    let fields = [0x81, 0x82, 0x84, 0x85].map(|tag| tlv(tag, &[0]));
+                    idp_der(Some(url), &fields.concat())
+                }),
+                ("has the certificate's URL among others", |url| {
+                    let names = [tlv(0x86, b"ldap://ca.example/1"), tlv(0x86, url.as_bytes())];
+                    tlv(0x30, &tlv(0xa0, &tlv(0xa0, &names.concat())))
+                }),
+            ];
+            for (case, idp) in cases {
+                let status = status_from_crl(&ca, &key, |_, url| {
+                    let idp = (ISSUING_DISTRIBUTION_POINT, true, idp(url));
+                    make_scoped_crl(&ca, &key, &[idp], None)
+                });
+                assert_eq!(status, Ok(RevocationStatus::Good), "a CRL that {case}");
+            }
+            let plain = status_from_crl(&ca, &key, |_, _| make_scoped_crl(&ca, &key, &[], None));
+            assert_eq!(plain, Ok(RevocationStatus::Good));
+        }
+
+        #[test]
+        fn test_a_listed_certificate_is_revoked_whatever_the_crl_covers() {
+            let (ca, key) = make_test_ca("Listing CRL CA");
+            let elsewhere = idp_der(Some("http://127.0.0.1/2.crl"), &[]);
+            for extension in [
+                (ISSUING_DISTRIBUTION_POINT, true, elsewhere),
+                (DELTA_CRL_INDICATOR, true, vec![2, 1, 1]),
+            ] {
+                let status = status_from_crl(&ca, &key, |leaf, _| {
+                    make_scoped_crl(&ca, &key, std::slice::from_ref(&extension), Some(leaf))
+                });
+                assert!(
+                    matches!(status, Ok(RevocationStatus::Revoked(_))),
+                    "{status:?}"
+                );
+            }
+            // Unless something in it that we cannot read may say otherwise, or
+            // its serial numbers are not those of certificates.
+            for extension in [
+                ("1.3.6.1.4.1.99999.1", true, vec![5, 0]),
+                (
+                    ISSUING_DISTRIBUTION_POINT,
+                    true,
+                    idp_der(None, &tlv(0x85, &[0xff])),
+                ),
+            ] {
+                let status = status_from_crl(&ca, &key, |leaf, _| {
+                    make_scoped_crl(&ca, &key, std::slice::from_ref(&extension), Some(leaf))
+                });
+                assert!(status.is_err(), "{status:?}");
+            }
+        }
+
+        #[test]
+        fn test_unreadable_scopes_and_unknown_extensions() {
+            let (ca, key) = make_test_ca("Odd CRL CA");
+            let usable = |extensions: &[(&str, bool, Vec<u8>)]| {
+                CrlScope::of(&make_scoped_crl(&ca, &key, extensions, None))
+                    .usable()
+                    .is_ok()
+            };
+            let idp = |value: &[u8]| (ISSUING_DISTRIBUTION_POINT, true, value.to_vec());
+            assert!(usable(&[("1.3.6.1.4.1.99999.1", false, vec![5, 0])]));
+            assert!(usable(&[idp(&[0x30, 0])]));
+            for malformed in [
+                &[][..],
+                &[0x30],
+                &[4, 0],
+                &[0x30, 0, 0],
+                &[0x30, 2, 0x86, 0],
+            ] {
+                assert!(!usable(&[idp(malformed)]), "{malformed:?}");
+            }
+            // One that says two things is as unclear.
+            assert!(!usable(&[idp(&[0x30, 0]), idp(&[0x30, 0])]));
+        }
+
+        #[test]
+        fn test_critical_extension_of_an_entry() {
+            use foreign_types::ForeignTypeRef;
+            let (ca, key) = make_test_ca("Entry extension CA");
+            let usable = |oid: &str, critical: bool| {
+                let entry = entry(&BigNum::from_u32(7).unwrap().to_asn1_integer().unwrap());
+                let extension = extension(oid, critical, &[10, 1, 1]);
+                // SAFETY: both are alive, and OpenSSL adds a copy.
+                let added = unsafe {
+                    openssl_sys::X509_REVOKED_add_ext(entry.as_ptr(), extension.as_ptr(), -1)
+                };
+                assert_eq!(added, 1);
+                let crl = make_crl_with_entry(&ca, &key, &[], entry);
+                CrlScope::of(&crl).usable().is_ok()
+            };
+            // The reason code is understood, critical or not.
+            assert!(usable("2.5.29.21", true));
+            assert!(usable("1.3.6.1.4.1.99999.1", false));
+            assert!(!usable("1.3.6.1.4.1.99999.1", true));
+        }
+
+        #[test]
+        fn test_ca_certificates_and_directory_names() {
+            const URL: &str = "http://ca.test/1.crl";
+            let (ca, key) = make_test_ca("Name CRL CA");
+            let name = ca.subject_name().to_der().unwrap();
+            let point = tlv(0xa0, &tlv(0xa0, &tlv(0xa4, &name)));
+            let names = [tlv(0x86, URL.as_bytes()), tlv(0xa4, &name)].concat();
+            let crl_points = tlv(0x30, &tlv(0x30, &tlv(0xa0, &tlv(0xa0, &names))));
+            let leaf = make_test_leaf_with_extension(&ca, &key, "2.5.29.31", &crl_points);
+            let covers = |idp: Vec<u8>, cert: &X509| {
+                let idp = (ISSUING_DISTRIBUTION_POINT, true, idp);
+                CrlScope::of(&make_scoped_crl(&ca, &key, &[idp], None))
+                    .covers(cert, URL)
+                    .is_ok()
+            };
+            assert!(covers(tlv(0x30, &point), &leaf));
+            // The same name in another string type, PrintableString.
+            let mut printable = name.clone();
+            let at = printable.iter().position(|b| *b == 0x0c).unwrap();
+            printable[at] = 0x13;
+            let printable = tlv(0xa0, &tlv(0xa0, &tlv(0xa4, &printable)));
+            assert!(covers(tlv(0x30, &printable), &leaf));
+            assert!(!covers(idp_der(Some("http://127.0.0.1/"), &[]), &leaf));
+
+            let mut builder = X509Builder::new().unwrap();
+            builder.set_version(2).unwrap();
+            builder.set_issuer_name(ca.subject_name()).unwrap();
+            builder.set_pubkey(&key).unwrap();
+            builder
+                .append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+                .unwrap();
+            builder
+                .append_extension(extension("2.5.29.31", false, &crl_points))
+                .unwrap();
+            builder.sign(&key, MessageDigest::sha256()).unwrap();
+            let intermediate = builder.build();
+            for (field, for_ca) in [(0x81, false), (0x82, true)] {
+                let idp = idp_der(None, &tlv(field, &[0xff]));
+                assert_eq!(covers(idp.clone(), &intermediate), for_ca);
+                assert_eq!(covers(idp, &leaf), !for_ca);
+            }
+        }
+
+        #[test]
+        fn test_the_next_url_is_tried_after_a_crl_for_other_certificates() {
+            let (ca, key) = make_test_ca("Two URL CA");
+            let elsewhere = idp_der(Some("http://127.0.0.1/2.crl"), &[]);
+            let idp = (ISSUING_DISTRIBUTION_POINT, true, elsewhere);
+            let wrong = make_scoped_crl(&ca, &key, &[idp], None);
+            let right = make_scoped_crl(&ca, &key, &[], None);
+            let [wrong, right] = [wrong, right]
+                .map(|crl| spawn_http_server(200, crl.to_der().unwrap(), true, Duration::ZERO).0);
+            let points = crl_dp_der(&[&wrong, &right]);
+            let leaf = make_test_leaf_with_extension(&ca, &key, "2.5.29.31", &points);
+            let status = crate::crl_revocation(
+                &leaf,
+                &[leaf.clone(), ca],
+                &crate::RevocationLimits::new(crate::Reach::Loopback),
+            );
+            assert_eq!(status, Ok(RevocationStatus::Good));
+        }
+
+        #[test]
+        fn test_a_crl_of_another_ca_with_the_same_key_is_refused() {
+            let (ca, key) = make_test_ca("CA of the certificate");
+            let other_name = ca_with_key("Another CA", &key);
+            let status = status_from_crl(&ca, &key, |_, _| {
+                make_scoped_crl(&other_name, &key, &[], None)
+            });
+            assert!(status.is_err(), "{status:?}");
+        }
     }
 
     #[test]
