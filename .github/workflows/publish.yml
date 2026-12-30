@@ -182,14 +182,20 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
 
-  # The image for Docker Hub: x.y.z, x.y, x and sha-<commit>, plus `latest`,
-  # which metadata-action adds unless the tag is a pre-release. A pull request
-  # builds it for one platform and pushes nothing: arm64 is emulated, which
-  # takes most of an hour.
-  docker:
-    name: Docker image
+  # The Docker image, each platform on a runner of its own kind: emulating
+  # arm64 took most of an hour. A tag pushes them without a name; the next job
+  # names them. A pull request builds both and pushes nothing.
+  image:
+    name: Docker image (${{ matrix.arch }})
     needs: [ checks, build ]
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-latest
+          - arch: arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -199,13 +205,7 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: josebovet/tlschecker
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=sha
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+          tags: type=semver,pattern={{version}} # only for the version label
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Login to Docker Hub
@@ -214,14 +214,69 @@ jobs:
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
-      - name: Build and push
+      - name: Build, and push on a tag
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: ${{ startsWith(github.ref, 'refs/tags/') && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
-          push: ${{ startsWith(github.ref, 'refs/tags/') }}
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: linux/${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=josebovet/tlschecker,push-by-digest=true,name-canonical=true,push=${{ startsWith(github.ref, 'refs/tags/') }}
+      - name: Note the digest
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir digests
+          touch "digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          name: digest-${{ matrix.arch }}
+          path: digests/*
+          if-no-files-found: error
+          overwrite: true # so that the job can be run again
+
+  # Names the two images as one: x.y.z, x.y, x and sha-<commit>, plus `latest`,
+  # which metadata-action adds unless the tag is a pre-release.
+  docker:
+    name: Publish the Docker image
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: digest-*
+          path: digests
+          merge-multiple: true
+      - name: Docker meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: josebovet/tlschecker
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Create the image tags
+        env:
+          IMAGE: josebovet/tlschecker
+        run: |
+          mapfile -t tags < <(jq -r '.tags[] | "--tag", .' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          digests=(digests/*)
+          if [ "${#digests[@]}" -ne 2 ]; then
+            echo "::error::expected the digests of 2 platforms, found ${#digests[@]}"
+            exit 1
+          fi
+          docker buildx imagetools create "${tags[@]}" "${digests[@]/#digests\//$IMAGE@sha256:}"
 
   # Commits Formula/tlschecker.rb to <owner>/homebrew-tap, so
   # `brew install jbovet/tap/tlschecker` follows each release. Pushing needs
