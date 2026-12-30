@@ -553,6 +553,7 @@ Example with a revoked certificate:
 - Downloads and checks the CA's published list of revoked certificates
 - More widely supported than OCSP
 - Lists may be larger and less frequently updated
+- A certificate missing from a CRL counts as not revoked only if the CRL covers it. CRLs made for other certificates, or listing only recent changes or some revocation reasons, give `Unknown` unless they list the certificate
 
 Note: Revocation checking requires network connections to OCSP responders and CRL distribution points, which adds some latency to the checks.
 

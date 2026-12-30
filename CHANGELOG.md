@@ -53,6 +53,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reads `unknown` unless you pass the new `--allow-internal-urls`. Internal
   services at global addresses cannot be told from public ones, so they are
   not protected.
+- A revoked certificate could read `good` from a CRL that does not cover it
+  (#261). CAs sign all their CRLs with the same key, so whoever can alter the
+  plain-HTTP download could serve one that is valid but made for other
+  certificates. A certificate missing from a CRL now counts as not revoked
+  only if the CRL covers it: it must be for the certificate's distribution
+  point and kind, complete, and from the CA the certificate names. Otherwise
+  the next distribution point is tried, and the status is `unknown`, with the
+  reason, if none covers it. A certificate that the CRL lists is still
+  reported as revoked. Distribution points split by revocation reason, or
+  pointing to another CA's CRLs, never give `good` on their own.
 
 ### Changed
 
