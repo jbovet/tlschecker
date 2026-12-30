@@ -28,12 +28,15 @@
 
 pub mod certext;
 pub mod ct;
+mod deadline;
 mod der;
 pub mod grading;
 pub mod kex;
 pub mod probe;
 pub mod sct;
 pub mod verdict;
+
+pub use deadline::DeadlineStream;
 
 /// Formats a Unix timestamp (seconds) as an RFC 3339 UTC string, e.g.
 /// `2026-10-25T19:19:58Z`, without a date/time dependency. Pairs with the
@@ -1947,12 +1950,13 @@ impl TLS {
     }
 
     /// Establishes a TLS connection and inspects the presented certificate,
-    /// bounding the connect phase by `timeout`.
+    /// bounding the connection and its TLS handshake by `timeout`.
     ///
-    /// `timeout` is the budget for connecting (shared across every address the
-    /// hostname resolves to — see [`connect_first_available`]) and is also
-    /// applied as the socket read timeout, so a server that accepts the TCP
-    /// connection but never completes the handshake cannot block indefinitely.
+    /// `timeout` is one budget for both: connecting (shared across every
+    /// address the hostname resolves to — see [`connect_first_available`]) and
+    /// the whole handshake, however slowly the server answers, so a server
+    /// that accepts the TCP connection but never completes the handshake
+    /// cannot block the check.
     ///
     /// A server that rejects the handshake at the protocol level (e.g. it only
     /// speaks TLS 1.0, which OpenSSL's default security level refuses) is
@@ -2435,7 +2439,8 @@ const LEGACY_GROUPS: &str = "?X25519MLKEM768:?X25519:?secp256r1:?X448:?secp384r1
 ?SecP256r1MLKEM768:?SecP384r1MLKEM1024:?MLKEM512:?MLKEM768:?MLKEM1024:\
 ?ffdhe2048:?ffdhe3072:?ffdhe4096:?ffdhe6144:?ffdhe8192";
 
-/// Connects to `addrs` and completes the inspecting handshake with `host`.
+/// Connects to `addrs` and completes the inspecting handshake with `host`,
+/// both within `timeout`.
 ///
 /// Peer verification is disabled on purpose (see [`TLS::from_with_timeout`]).
 /// With `legacy`, OpenSSL's security level is lowered to 0 so protocol
@@ -2448,7 +2453,7 @@ fn inspecting_handshake(
     addrs: &[SocketAddr],
     timeout: Duration,
     legacy: bool,
-) -> Result<openssl::ssl::SslStream<TcpStream>, TLSError> {
+) -> Result<openssl::ssl::SslStream<DeadlineStream>, TLSError> {
     use openssl::ssl::{Ssl, SslContext, SslMethod, SslVerifyMode};
 
     let mut context = SslContext::builder(SslMethod::tls())?;
@@ -2471,9 +2476,9 @@ fn inspecting_handshake(
     let mut connector = Ssl::new(&context)?;
     connector.set_hostname(host)?;
 
+    let deadline = Instant::now() + timeout;
     let tcp_stream = connect_first_available(addrs, timeout)?;
-    tcp_stream.set_read_timeout(Some(timeout))?;
-    Ok(connector.connect(tcp_stream)?)
+    Ok(connector.connect(DeadlineStream::new(tcp_stream, deadline))?)
 }
 
 /// Whether a handshake failed because the server rejected it at the TLS
@@ -2814,7 +2819,7 @@ pub enum TLSError {
     #[error("OpenSSL error: {0}")]
     OpenSSL(#[from] ErrorStack),
     #[error("TLS Handshake error: {0}")]
-    Handshake(#[from] HandshakeError<std::net::TcpStream>),
+    Handshake(#[from] HandshakeError<DeadlineStream>),
     #[error("Certificate error: {0}")]
     Certificate(String),
     #[error("Unknown error: {0}")]
@@ -5857,6 +5862,7 @@ mod tests {
     #[test]
     fn test_analyze_scan_flags_weaknesses() {
         let scan = crate::probe::TlsScan {
+            timed_out: false,
             protocols: vec![
                 proto(ProtoVersion::Ssl3, true, &[]),
                 proto(ProtoVersion::Tls1_0, false, &[]),
@@ -5929,6 +5935,7 @@ mod tests {
         v13.key_exchanges = Some(tls13);
         v13.key_exchanges_complete = true;
         crate::probe::TlsScan {
+            timed_out: false,
             protocols: vec![v12, v13],
         }
     }
@@ -6120,6 +6127,7 @@ mod tests {
     #[test]
     fn test_analyze_scan_clean_server_no_warnings() {
         let scan = crate::probe::TlsScan {
+            timed_out: false,
             protocols: vec![
                 proto(ProtoVersion::Ssl3, false, &[]),
                 proto(ProtoVersion::Tls1_0, false, &[]),
@@ -6138,6 +6146,7 @@ mod tests {
         assert!(tls.grade.as_ref().unwrap().score > 50);
 
         let scan = crate::probe::TlsScan {
+            timed_out: false,
             protocols: vec![
                 proto(ProtoVersion::Ssl3, true, &[]), // obsolete -> cap at C (69)
                 proto(ProtoVersion::Tls1_2, true, &["ECDHE-RSA-AES256-GCM-SHA384"]),
@@ -6164,6 +6173,7 @@ mod tests {
     fn test_apply_scan_weak_cipher_caps_grade() {
         let mut tls = make_test_tls_with_grade();
         let scan = crate::probe::TlsScan {
+            timed_out: false,
             protocols: vec![proto(
                 ProtoVersion::Tls1_2,
                 true,
@@ -6676,6 +6686,7 @@ mod tests {
     fn test_apply_scan_leaves_grade_none_when_not_graded() {
         let mut tls = make_test_tls(); // grade: None
         let scan = crate::probe::TlsScan {
+            timed_out: false,
             protocols: vec![proto(ProtoVersion::Ssl3, true, &[])],
         };
         tls.apply_scan(scan);

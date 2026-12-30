@@ -22,13 +22,15 @@
 //! reported as untested rather than unsupported.
 
 use std::io::{Read, Write};
+use std::net::SocketAddr;
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use openssl::ssl::{HandshakeError, Ssl, SslContext, SslMethod, SslVerifyMode, SslVersion};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use tracing::instrument;
+use tracing::{instrument, warn};
 
+use crate::deadline::DeadlineStream;
 use crate::kex::{self, KexMethod, KeyExchange};
 use crate::TLSError;
 
@@ -103,6 +105,13 @@ impl<'de> Deserialize<'de> for ProtoVersion {
 /// A caller-supplied timeout narrows this (see [`scan_tls_with_timeout`]) but
 /// never raises it.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Upper bound on a whole scan. A scan takes seconds against a server that
+/// answers and a few minutes against one that drops every offer it does not
+/// accept, each costing [`PROBE_TIMEOUT`]; without a bound, a server that
+/// stalls each of its hundred-odd handshakes would hold up a run for far
+/// longer.
+const SCAN_BUDGET: Duration = Duration::from_secs(300);
 
 /// Candidate cipher suites for TLS 1.2 and below, including a few deliberately
 /// weak suites (3DES, RC4) so the scan surfaces them when a server still
@@ -217,6 +226,13 @@ const VERSIONS: &[(SslVersion, ProtoVersion)] = &[
 pub struct TlsScan {
     /// One entry per probed protocol version (oldest first).
     pub protocols: Vec<ProtocolSupport>,
+    /// Whether the scan ran out of time (5 minutes per host) and stopped
+    /// early. What it found holds, but versions it did not get to are
+    /// `tested: false`, and the ciphers and key exchanges of the last version
+    /// it tested may be missing some. `false` in scans serialized before it
+    /// existed.
+    #[serde(default)]
+    pub timed_out: bool,
 }
 
 impl TlsScan {
@@ -273,6 +289,7 @@ impl TlsScan {
     ///         }]),
     ///         key_exchanges_complete: true,
     ///     }],
+    ///     timed_out: false,
     /// };
     /// assert_eq!(scan.post_quantum_supported(), Some(true));
     /// // Not X25519MLKEM768: `Some(false)`, or `None` on a build whose
@@ -327,9 +344,10 @@ impl TlsScan {
 pub struct ProtocolSupport {
     /// The probed protocol version (serializes/displays as e.g. "TLSv1.2").
     pub version: ProtoVersion,
-    /// Whether this version could be probed at all. `false` means the linked
+    /// Whether this version was probed at all. `false` means the linked
     /// OpenSSL cannot offer it (SSLv3 is compiled out of the vendored build),
-    /// so `supported: false` says nothing about the server.
+    /// or the scan ran out of time first ([`TlsScan::timed_out`]), so
+    /// `supported: false` says nothing about the server.
     #[serde(default = "tested_by_default")]
     pub tested: bool,
     /// Whether the server accepted a handshake at this version.
@@ -476,48 +494,60 @@ fn received_alert<S>(error: &HandshakeError<S>) -> bool {
     })
 }
 
+/// The server a scan probes, and how long the probes may take.
+struct Target<'a> {
+    host: &'a str,
+    addr: SocketAddr,
+    /// Time for one probe: connecting and the handshake.
+    timeout: Duration,
+    /// When the scan must stop. Probes are cut short there, and none starts
+    /// after it.
+    deadline: Instant,
+}
+
+impl Target<'_> {
+    /// Whether the scan has used up its time.
+    fn out_of_time(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+}
+
 /// Attempts a single handshake restricted to one protocol version, offering
 /// what `offer` names.
 ///
 /// Returns what was negotiated, or `None` if the version / ciphers / groups
 /// could not be set or the handshake failed for any reason.
-fn try_handshake(
-    host: &str,
-    addr: std::net::SocketAddr,
-    version: SslVersion,
-    offer: Offer,
-    timeout: Duration,
-) -> Option<Accepted> {
-    handshake_outcome(host, addr, version, offer, timeout).ok()
+fn try_handshake(target: &Target, version: SslVersion, offer: Offer) -> Option<Accepted> {
+    handshake_outcome(target, version, offer).ok()
 }
 
 /// [`try_handshake`], saying why a handshake failed: only a TLS alert from
 /// the server is a [`Failure::Refused`].
 fn handshake_outcome(
-    host: &str,
-    addr: std::net::SocketAddr,
+    target: &Target,
     version: SslVersion,
     offer: Offer,
-    timeout: Duration,
 ) -> Result<Accepted, Failure> {
     use Failure::Inconclusive;
     let ctx = probe_context(version, offer).ok_or(Inconclusive)?;
     let mut ssl = Ssl::new(&ctx).map_err(|_| Inconclusive)?;
-    ssl.set_hostname(host).map_err(|_| Inconclusive)?;
+    ssl.set_hostname(target.host).map_err(|_| Inconclusive)?;
 
-    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|_| Inconclusive)?;
-    tcp.set_read_timeout(Some(timeout))
-        .map_err(|_| Inconclusive)?;
-    tcp.set_write_timeout(Some(timeout))
-        .map_err(|_| Inconclusive)?;
+    let now = Instant::now();
+    let deadline = target.deadline.min(now + target.timeout);
+    let remaining = deadline.saturating_duration_since(now);
+    // Fails at once when no time is left: a zero timeout is an error.
+    let tcp = TcpStream::connect_timeout(&target.addr, remaining).map_err(|_| Inconclusive)?;
 
-    let stream = ssl.connect(tcp).map_err(|e| {
-        if received_alert(&e) {
-            Failure::Refused
-        } else {
-            Inconclusive
-        }
-    })?;
+    let stream = ssl
+        .connect(DeadlineStream::new(tcp, deadline))
+        .map_err(|e| {
+            if received_alert(&e) {
+                Failure::Refused
+            } else {
+                Inconclusive
+            }
+        })?;
     let ssl = stream.ssl();
     let cipher = ssl.current_cipher().ok_or(Inconclusive)?.name().to_string();
     let key_exchange = kex::negotiated(ssl, ssl.version_str(), &cipher);
@@ -622,12 +652,7 @@ fn optional_groups(groups: &[&str]) -> String {
 /// when this OpenSSL cannot name the negotiated group (before 3.2), which the
 /// elimination needs, or when it refuses the candidate list (no `?` prefix):
 /// "not enumerated", never "none accepted".
-fn scan_key_exchanges(
-    host: &str,
-    addr: std::net::SocketAddr,
-    version: SslVersion,
-    timeout: Duration,
-) -> Option<Enumeration> {
+fn scan_key_exchanges(target: &Target, version: SslVersion) -> Option<Enumeration> {
     let candidates = if version == SslVersion::TLS1_3 {
         TLS13_GROUPS
     } else if version == SslVersion::TLS1_2 {
@@ -648,7 +673,7 @@ fn scan_key_exchanges(
     // A handshake that succeeds without a nameable key exchange cannot be
     // used either: inconclusive, like no answer.
     let handshake = |offer: Offer| {
-        handshake_outcome(host, addr, version, offer, timeout)?
+        handshake_outcome(target, version, offer)?
             .key_exchange
             .ok_or(Failure::Inconclusive)
     };
@@ -731,7 +756,8 @@ pub fn scan_tls(host: &str, port: Option<u16>) -> Result<TlsScan, TLSError> {
 /// hundred handshakes, so a long connect budget that is reasonable for a single
 /// check would make a scan of a black-holed host take minutes. Lowering the
 /// timeout below the cap does take effect, which is how `--connect-timeout` speeds up
-/// scans of hosts known to be fast.
+/// scans of hosts known to be fast. The whole scan stops after 5 minutes,
+/// keeping what it found until then ([`TlsScan::timed_out`]).
 #[instrument]
 pub fn scan_tls_with_timeout(
     host: &str,
@@ -758,14 +784,31 @@ pub fn scan_tls_with_timeout(
     let addrs = crate::resolve_addrs(host, port)?;
     let addr = crate::connect_first_available(&addrs, timeout)?.peer_addr()?;
 
+    let scan = scan_target(&Target {
+        host,
+        addr,
+        timeout,
+        deadline: Instant::now() + SCAN_BUDGET,
+    });
+    if scan.timed_out {
+        warn!(
+            "Scan of {host}:{port} stopped after {} seconds: its results are incomplete",
+            SCAN_BUDGET.as_secs()
+        );
+    }
+    Ok(scan)
+}
+
+/// Probes `target` until everything is known or its time is up.
+fn scan_target(target: &Target) -> TlsScan {
     let mut protocols = Vec::with_capacity(VERSIONS.len());
     for &(ssl_version, version) in VERSIONS {
         // A version this build cannot offer is untested, not unsupported, and
-        // costs no connection.
-        let tested = can_offer(ssl_version);
+        // costs no connection. Neither does one the scan has no time left for.
+        let mut tested = !target.out_of_time() && can_offer(ssl_version);
         // Is this version accepted at all (with a default cipher selection)?
         let mut supported =
-            tested && try_handshake(host, addr, ssl_version, Offer::default(), timeout).is_some();
+            tested && try_handshake(target, ssl_version, Offer::default()).is_some();
         // At TLS 1.3, a server can take only groups outside OpenSSL's default
         // offer (SecP384r1MLKEM1024, a pure ML-KEM group, a brainpool curve):
         // retry with every candidate group, as the inspecting handshake does,
@@ -779,9 +822,13 @@ pub fn scan_tls_with_timeout(
                     groups: Some(all),
                     ..Offer::default()
                 };
-                supported = try_handshake(host, addr, ssl_version, offer, timeout).is_some();
+                supported = try_handshake(target, ssl_version, offer).is_some();
                 groups = supported.then_some(all);
             }
+        }
+        // Time ran out during the probe, so its failure proves nothing.
+        if !supported && target.out_of_time() {
+            tested = false;
         }
 
         let mut ciphers = Vec::new();
@@ -793,7 +840,7 @@ pub fn scan_tls_with_timeout(
                         groups,
                         ..Offer::default()
                     };
-                    if let Some(a) = try_handshake(host, addr, ssl_version, offer, timeout) {
+                    if let Some(a) = try_handshake(target, ssl_version, offer) {
                         if !ciphers.contains(&a.cipher) {
                             ciphers.push(a.cipher);
                         }
@@ -805,7 +852,7 @@ pub fn scan_tls_with_timeout(
                         cipher_list: Some(cipher),
                         ..Offer::default()
                     };
-                    if let Some(a) = try_handshake(host, addr, ssl_version, offer, timeout) {
+                    if let Some(a) = try_handshake(target, ssl_version, offer) {
                         if !ciphers.contains(&a.cipher) {
                             ciphers.push(a.cipher);
                         }
@@ -815,7 +862,7 @@ pub fn scan_tls_with_timeout(
         }
 
         let listing = if supported {
-            scan_key_exchanges(host, addr, ssl_version, timeout)
+            scan_key_exchanges(target, ssl_version)
         } else {
             None
         };
@@ -831,7 +878,10 @@ pub fn scan_tls_with_timeout(
         });
     }
 
-    Ok(TlsScan { protocols })
+    TlsScan {
+        protocols,
+        timed_out: target.out_of_time(),
+    }
 }
 
 #[cfg(test)]
@@ -1006,6 +1056,7 @@ mod tests {
             key_exchanges_complete: true,
         };
         TlsScan {
+            timed_out: false,
             protocols: vec![
                 entry(
                     ProtoVersion::Tls1_2,
@@ -1336,6 +1387,71 @@ mod tests {
             ]
         );
         assert_eq!(scanned(port, ProtoVersion::Tls1_3), None);
+    }
+
+    #[test]
+    #[cfg(ossl350)]
+    fn test_scan_out_of_time_keeps_what_it_found() {
+        // Takes TLS 1.2 only, answers the first six probes (TLS 1.0, 1.1 and
+        // 1.2, then three ciphers) and stalls every later one.
+        let (cert, key) = crate::kex::tests::server_identity();
+        let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+        acceptor.set_private_key(&key).unwrap();
+        acceptor.set_certificate(&cert).unwrap();
+        acceptor
+            .set_min_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        acceptor
+            .set_max_proto_version(Some(SslVersion::TLS1_2))
+            .unwrap();
+        let acceptor = acceptor.build();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().flatten().enumerate() {
+                if n < 6 {
+                    let _ = acceptor.accept(stream);
+                } else {
+                    let lasting = Duration::from_secs(20);
+                    std::thread::spawn(move || crate::deadline::tests::drip(stream, lasting));
+                }
+            }
+        });
+
+        let start = Instant::now();
+        let scan = scan_target(&Target {
+            host: "localhost",
+            addr,
+            timeout: Duration::from_secs(10),
+            deadline: start + Duration::from_secs(2),
+        });
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(scan.timed_out);
+        let [_, tls10, tls11, tls12, tls13] = &scan.protocols[..] else {
+            panic!("one entry per version: {scan:?}");
+        };
+        for refused in [tls10, tls11] {
+            assert!(refused.tested && !refused.supported, "{refused:?}");
+        }
+        assert!(tls12.supported);
+        assert!(!tls12.ciphers.is_empty());
+        assert!(!tls12.key_exchanges_complete);
+        // Not reached: not tested, rather than not supported.
+        assert!(!tls13.tested && !tls13.supported, "{tls13:?}");
+        assert_eq!(scan.post_quantum_supported(), None);
+    }
+
+    #[test]
+    fn test_scan_out_of_time_during_a_first_probe_does_not_judge_the_version() {
+        let port = crate::deadline::tests::spawn_dripping_server(Duration::from_secs(5));
+        let scan = scan_target(&Target {
+            host: "localhost",
+            addr: ([127, 0, 0, 1], port).into(),
+            timeout: Duration::from_secs(10),
+            deadline: Instant::now() + Duration::from_millis(300),
+        });
+        assert!(scan.timed_out);
+        assert!(scan.protocols.iter().all(|p| !p.tested), "{scan:?}");
     }
 
     #[test]

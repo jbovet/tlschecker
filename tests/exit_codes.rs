@@ -792,3 +792,47 @@ fn test_completions_print_a_script() {
     assert!(script.contains("_tlschecker"), "{script}");
     assert!(script.contains("--hosts-file"), "{script}");
 }
+
+// ── A slow server cannot hold up the run (#259) ─────────────────────────
+
+/// A server that sends one byte of a TLS record at a time for 8 seconds:
+/// each read succeeds, but the handshake never gets anywhere.
+fn dripping_host() -> String {
+    use std::io::Write;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut bytes = &[22, 3, 3, 0x40, 0][..];
+                for _ in 0..160 {
+                    if stream.write_all(bytes).is_err() {
+                        break;
+                    }
+                    bytes = &[0];
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+        }
+    });
+    addr.to_string()
+}
+
+#[test]
+fn test_a_slow_host_does_not_withhold_the_other_results() {
+    let slow = dripping_host();
+    let start = std::time::Instant::now();
+    let output = tlschecker(&["-o", "text", "--connect-timeout", "1", &slow, &valid_host()]);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        start.elapsed()
+    );
+    assert_exit(&output, 3);
+    assert!(stdout(&output).contains("Hostname: 127.0.0.1"));
+    assert!(
+        stderr(&output).contains(&format!("error: {slow}: timed out")),
+        "{}",
+        stderr(&output)
+    );
+}

@@ -673,6 +673,7 @@ mod tests {
         use tlschecker::kex::KexMethod;
         use tlschecker::probe::{ProtoVersion, ProtocolSupport, TlsScan};
         TlsScan {
+            timed_out: false,
             protocols: vec![
                 ProtocolSupport {
                     version: ProtoVersion::Tls1_2,

@@ -523,6 +523,9 @@ impl From<&tlschecker::grading::TLSGrade> for Grade {
 
 #[derive(Serialize)]
 struct Scan {
+    /// The scan ran out of time: versions it did not reach are untested, and
+    /// the last tested one may be missing ciphers or key exchanges.
+    timed_out: bool,
     protocols: Vec<ScanProtocol>,
 }
 
@@ -530,8 +533,9 @@ struct Scan {
 struct ScanProtocol {
     /// e.g. `TLSv1.2`.
     version: &'static str,
-    /// `false` when the linked OpenSSL cannot offer this version at all, so
-    /// `supported: false` says nothing about the server.
+    /// `false` when the linked OpenSSL cannot offer this version at all or the
+    /// scan ran out of time, so `supported: false` says nothing about the
+    /// server.
     tested: bool,
     supported: bool,
     ciphers: Vec<String>,
@@ -547,6 +551,7 @@ struct ScanProtocol {
 impl From<&tlschecker::probe::TlsScan> for Scan {
     fn from(scan: &tlschecker::probe::TlsScan) -> Self {
         Scan {
+            timed_out: scan.timed_out,
             protocols: scan
                 .protocols
                 .iter()

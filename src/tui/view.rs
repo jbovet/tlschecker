@@ -752,10 +752,15 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
             }
 
             if let Some(scan) = &tls.scan {
-                lines.push(section("Protocol & Cipher Scan"));
+                lines.push(section(if scan.timed_out {
+                    "Protocol & Cipher Scan (ran out of time, may be incomplete)"
+                } else {
+                    "Protocol & Cipher Scan"
+                }));
                 for proto in &scan.protocols {
                     if !proto.tested {
-                        // This build's OpenSSL cannot offer it (e.g. SSLv3).
+                        // This build's OpenSSL cannot offer it (e.g. SSLv3),
+                        // or the scan ran out of time first.
                         lines.push(kv(proto.version.label(), "not tested"));
                     } else if proto.supported {
                         lines.push(kv(proto.version.label(), "supported"));
@@ -1354,6 +1359,7 @@ mod tests {
     fn test_explorer_shows_full_certificate_report() {
         let mut tls = make_test_tls();
         tls.scan = Some(tlschecker::probe::TlsScan {
+            timed_out: false,
             protocols: vec![tlschecker::probe::ProtocolSupport {
                 version: tlschecker::probe::ProtoVersion::Tls1_3,
                 tested: true,
@@ -1416,6 +1422,17 @@ mod tests {
         let content = render_sized(&app, 110, 80);
         assert!(
             content.contains(&format!("  {:<22}may be incomplete", "TLSv1.3")),
+            "{content}"
+        );
+        assert!(!content.contains("ran out of time"));
+
+        // So does a whole scan that ran out of time.
+        if let HostOutcome::Checked(tls) = app.slots[0].as_mut().unwrap() {
+            tls.scan.as_mut().unwrap().timed_out = true;
+        }
+        let content = render_sized(&app, 110, 80);
+        assert!(
+            content.contains("Protocol & Cipher Scan (ran out of time, may be incomplete)"),
             "{content}"
         );
     }

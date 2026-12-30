@@ -6,6 +6,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- A server that sends its handshake a byte at a time can no longer hold up a
+  run. `--connect-timeout` now bounds the whole connection and TLS handshake;
+  the handshake used to be bounded only between reads, so one slow host could
+  withhold the report, the metrics and the exit code of every other (#259).
+- The same applies to each `--scan` connection, and a scan now stops after 5
+  minutes per host (#265). It keeps what it found and says that it may be
+  incomplete: in text, in the dashboard, on stderr and in the new JSON key
+  `scan.timed_out`. Versions it did not get to are `not tested`.
+
+### Breaking
+
+- Library only (the command line is not affected): `TLSError::Handshake` holds
+  a `HandshakeError<DeadlineStream>` instead of a `HandshakeError<TcpStream>`,
+  and `probe::TlsScan` has a new `timed_out` field.
+
 ## [3.2.1] - 2026-12-09
 
 Revocation checking works again over OCSP. From 2.0.2 to 3.2.0 every OCSP

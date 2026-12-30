@@ -426,6 +426,9 @@ in input order — including hosts that could not be checked:
   TLS 1.2 DHE and RSA key transport), `bits` of the server's ephemeral key
   (`null` when unreadable, as for hybrid groups), and `post_quantum` /
   `forward_secrecy`. The whole object is `null` when it could not be determined.
+- **`scan.timed_out`** (`--scan`) is `true` when the scan reached its 5-minute
+  limit: what it lists is accepted, but some may be missing, and a version it
+  did not get to has `tested: false`.
 - **`scan.protocols[].key_exchanges`** (`--scan`) lists the key exchanges the
   server accepted at that version, as objects of the same shape; `null` when
   they were not enumerated (only TLS 1.2 and 1.3 are, when supported).
@@ -592,15 +595,15 @@ To try the export locally, [`example/monitoring/`](example/monitoring/) starts a
 
 ### Connection Timeout
 
-Each host gets 30 seconds to connect by default. Use `--connect-timeout` to change that budget (1–3600 seconds):
+Each host gets 30 seconds to connect and complete the TLS handshake by default. Use `--connect-timeout` to change that budget (1–3600 seconds):
 
 ```sh
 ➜ tlschecker --connect-timeout 5 example.com internal.example.com
 ```
 
-The value is the budget for the **connect phase of one host** — shared across every address the hostname resolves to — and is also applied as the socket read timeout during the handshake. Because each check occupies a worker thread, lowering it keeps a large host list moving when some hosts are unreachable; raise it for slow links.
+The value is one budget for **connecting to a host** — shared across every address the hostname resolves to — **and its TLS handshake**, however slowly the server answers. (A server that rejects the handshake is tried once more with legacy protocols enabled, with a budget of its own.) Because each check occupies a worker thread, lowering it keeps a large host list moving when some hosts are unreachable; raise it for slow links.
 
-It is deliberately named for what it bounds: it does **not** cap the whole check. `--check-revocation` (OCSP and each CRL distribution point) and `--ct-check` keep their own separate timeouts, and `--scan` caps its per-handshake wait at 10 seconds regardless of this setting, since a scan performs on the order of a hundred connections. Note that lowering the timeout can make `--scan` report a protocol as unsupported when the probe merely timed out.
+It is deliberately named for what it bounds: it does **not** cap the whole check. `--check-revocation` (OCSP and each CRL distribution point) and `--ct-check` keep their own separate timeouts, and `--scan`, which performs on the order of a hundred connections, gives each at most 10 seconds regardless of this setting and stops after 5 minutes per host (see [*TLS Protocol & Cipher Scanning*](#tls-protocol--cipher-scanning)). Note that lowering the timeout can make `--scan` report a protocol as unsupported when the probe merely timed out.
 
 ### Concurrency
 
@@ -653,6 +656,8 @@ Supported Key Exchanges:
 The key exchanges are every group the server takes at TLS 1.3 (post-quantum, elliptic-curve and finite-field), and at TLS 1.2 every elliptic curve (including the legacy ones under 224 bits), then DHE with the size of the server's group and RSA key transport. Each group is found by offering all of them, noting the one the server picks and offering the rest again, so the cost is one handshake per accepted group, plus one. DHE is probed offering no finite-field group, as an older client would, so a server that negotiates `ffdhe2048` with modern clients still shows the group it gives the rest. A TLS 1.2 server with only an ECDSA certificate needs its certificate's curve kept on offer; if it also imposes its own curve order, its TLS 1.2 list can be incomplete. A group the linked OpenSSL cannot offer is never listed, and listing needs OpenSSL 3.2 or later (the vendored build is 3.6).
 
 Because this performs many short handshakes (one per version/cipher), it is slower than a normal check. Results are included in `text`, `json` and the dashboard's explorer.
+
+A scan stops after 5 minutes, so a server that stalls every connection cannot hold up the run. What it found until then is still reported and graded, marked `(may be incomplete: the scan ran out of time)` (`scan.timed_out` in JSON); versions it did not get to read `not tested`, not `not supported`.
 
 `--scan` implies `--grade` (the scan is surfaced through the grade, including in the summary table). Scan results feed the analysis: supporting an obsolete/deprecated protocol or accepting a weak cipher or a weak key exchange produces security warnings (see below) and lowers the grade. This makes the grade reflect the server's *full* posture rather than only the single negotiated connection (e.g. a server that negotiates TLS 1.3 but still allows TLS 1.0 will no longer score an A).
 
