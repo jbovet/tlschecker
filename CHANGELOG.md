@@ -63,6 +63,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reason, if none covers it. A certificate that the CRL lists is still
   reported as revoked. Distribution points split by revocation reason, or
   pointing to another CA's CRLs, never give `good` on their own.
+- An OCSP response or CRL that does not say when the next one is due
+  (`nextUpdate`) was accepted at any age, so an old "good" could be replayed
+  for a certificate revoked since (#276). Such an OCSP response now counts for
+  a day after it was made, and then the CRL is checked; such a CRL counts for
+  7 days, the longest a CA may go without issuing a new one. The same applies
+  to an OCSP answer that puts the certificate on hold, which can be lifted.
+  Answers that have the field are not affected, and neither are revocations.
 
 ### Changed
 

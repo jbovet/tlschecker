@@ -548,6 +548,7 @@ Example with a revoked certificate:
 - Real-time check with the certificate authority
 - Faster and more up-to-date than CRLs
 - May not be supported by all certificate authorities
+- A response that does not say when it expires counts for one day only, and a CRL that does not say so for seven days
 
 **CRL (Certificate Revocation List)**:
 - Downloads and checks the CA's published list of revoked certificates
