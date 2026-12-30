@@ -15,7 +15,7 @@ RUN cargo build --release --locked && strip target/release/tlschecker
 
 # By number, not codename: Renovate cannot tell which release a codename is.
 # The build stage must not use a newer Debian than this one (glibc).
-FROM debian:12-slim AS runtime
+FROM debian:13-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
