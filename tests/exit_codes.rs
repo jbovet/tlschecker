@@ -992,3 +992,170 @@ fn test_a_slow_host_does_not_withhold_the_other_results() {
         stderr(&output)
     );
 }
+
+// ── #270: a revoked intermediate ──
+
+/// A DER TLV with a short or two-byte length, enough for these tests.
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let len = content.len();
+    let mut out = vec![tag];
+    match len {
+        0..=0x7f => out.push(len as u8),
+        0x80..=0xff => out.extend([0x81, len as u8]),
+        _ => out.extend([0x82, (len >> 8) as u8, len as u8]),
+    }
+    out.extend(content);
+    out
+}
+
+/// Serves `body` to every HTTP request on a loopback port, and returns the
+/// URL.
+fn spawn_http(body: Vec<u8>) -> String {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/ca.crl", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+        }
+    });
+    url
+}
+
+/// Serves a leaf valid for 127.0.0.1, with its intermediate and their root.
+/// The root's CRL, which the intermediate names, lists the intermediate when
+/// `revoked`.
+fn chain_host(revoked: bool) -> String {
+    use openssl::asn1::{Asn1Object, Asn1OctetString};
+    use openssl::x509::extension::{AuthorityKeyIdentifier, BasicConstraints};
+    use openssl::x509::{CrlNumber, X509CrlBuilder, X509Extension, X509RevokedBuilder};
+
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let new_key = || PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    let name = |cn: &str| {
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", cn).unwrap();
+        name.build()
+    };
+    let now = now();
+    let (root_key, intermediate_key, leaf_key) = (new_key(), new_key(), new_key());
+
+    let cert = |subject: &str, issuer: &str, key: &PKey<Private>| {
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name(subject)).unwrap();
+        builder.set_issuer_name(&name(issuer)).unwrap();
+        builder.set_pubkey(key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::from_unix((now - DAY) as _).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::from_unix((now + 300 * DAY) as _).unwrap())
+            .unwrap();
+        builder
+    };
+    let ca = || BasicConstraints::new().critical().ca().build().unwrap();
+
+    let mut root = cert("chain root", "chain root", &root_key);
+    root.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+        .unwrap();
+    root.append_extension(ca()).unwrap();
+    root.sign(&root_key, MessageDigest::sha256()).unwrap();
+    let root = root.build();
+
+    // The root's CRL, which lists the intermediate's serial when `revoked`.
+    let serial = BigNum::from_u32(7).unwrap().to_asn1_integer().unwrap();
+    let mut crl = X509CrlBuilder::new().unwrap();
+    crl.set_issuer_name(root.subject_name()).unwrap();
+    crl.set_last_update(&Asn1Time::from_unix((now - DAY) as _).unwrap())
+        .unwrap();
+    crl.set_next_update(&Asn1Time::from_unix((now + DAY) as _).unwrap())
+        .unwrap();
+    let context = X509Builder::new().unwrap();
+    let key_id = AuthorityKeyIdentifier::new()
+        .issuer(true)
+        .build(&context.x509v3_context(Some(&root), None))
+        .unwrap();
+    crl.append_extension(key_id).unwrap();
+    let number = CrlNumber::new(BigNum::from_u32(1).unwrap()).unwrap();
+    crl.append_extension(number.build().unwrap()).unwrap();
+    let mut entry = X509RevokedBuilder::new().unwrap();
+    let listed = BigNum::from_u32(if revoked { 7 } else { 8 }).unwrap();
+    entry
+        .set_serial_number(&listed.to_asn1_integer().unwrap())
+        .unwrap();
+    entry
+        .set_revocation_date(&Asn1Time::from_unix((now - DAY) as _).unwrap())
+        .unwrap();
+    crl.add_revoked(entry.build()).unwrap();
+    crl.sign(&root_key, MessageDigest::sha256()).unwrap();
+    let url = spawn_http(crl.build().unwrap().to_der().unwrap());
+
+    let mut intermediate = cert("chain intermediate", "chain root", &intermediate_key);
+    intermediate.set_serial_number(&serial).unwrap();
+    intermediate.append_extension(ca()).unwrap();
+    let points = tlv(
+        0x30,
+        &tlv(0x30, &tlv(0xa0, &tlv(0xa0, &tlv(0x86, url.as_bytes())))),
+    );
+    let points = X509Extension::new_from_der(
+        &Asn1Object::from_str("2.5.29.31").unwrap(),
+        false,
+        &Asn1OctetString::new_from_bytes(&points).unwrap(),
+    )
+    .unwrap();
+    intermediate.append_extension(points).unwrap();
+    intermediate
+        .sign(&root_key, MessageDigest::sha256())
+        .unwrap();
+
+    let mut leaf = cert("chain leaf", "chain intermediate", &leaf_key);
+    leaf.set_serial_number(&BigNum::from_u32(9).unwrap().to_asn1_integer().unwrap())
+        .unwrap();
+    let san = SubjectAlternativeName::new()
+        .ip("127.0.0.1")
+        .build(&leaf.x509v3_context(None, None))
+        .unwrap();
+    leaf.append_extension(san).unwrap();
+    leaf.sign(&intermediate_key, MessageDigest::sha256())
+        .unwrap();
+
+    let intermediate = intermediate.build();
+    let port = spawn_server_with((leaf.build(), leaf_key), |acceptor| {
+        acceptor.add_extra_chain_cert(intermediate).unwrap();
+        acceptor.add_extra_chain_cert(root).unwrap();
+    });
+    format!("127.0.0.1:{port}")
+}
+
+#[test]
+fn test_a_revoked_intermediate_fails_the_run() {
+    let output = check(&["--check-revocation", &chain_host(true)]);
+    assert_exit(&output, 1);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let result = &json["results"][0];
+    let finding = &result["status"]["findings"][0];
+    assert_eq!(finding["code"], "intermediate-revoked", "{result}");
+    assert_eq!(finding["severity"], "critical");
+    let chain = &result["certificate"]["chain"];
+    assert_eq!(chain[1]["revocation"]["status"], "revoked", "{chain}");
+    assert_eq!(chain[2]["revocation"]["status"], "not_checked");
+    assert!(
+        stderr(&output).contains("INTERMEDIATE REVOKED"),
+        "{}",
+        stderr(&output)
+    );
+
+    // Not revoked, or not checked: the run passes.
+    let output = check(&["--check-revocation", &chain_host(false)]);
+    assert_exit(&output, 0);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let chain = &json["results"][0]["certificate"]["chain"];
+    assert_eq!(chain[1]["revocation"]["status"], "good", "{chain}");
+    assert_exit(&check(&[&chain_host(true)]), 0);
+}

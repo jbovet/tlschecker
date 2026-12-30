@@ -8,6 +8,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- `--check-revocation` now checks the intermediate certificates too (#270).
+  Each one is checked against its own issuer, one at a time from the leaf up,
+  and from its CRL first, which is downloaded once for every host that
+  presents it. A trusted chain has only the intermediates in its path to the
+  trusted root checked, alongside the leaf; a chain that is not trusted, the
+  issuer that the revocation check takes at each level, after the leaf. No
+  request for them starts more than 20 seconds after the first is checked.
+  Each status is listed with its certificate in the chain: in text output, in
+  the dashboard's explorer and in JSON as the new key
+  `certificate.chain[].revocation`. The dashboard's `r` checks them too.
 - Certificate names, SANs and URLs were printed with their control characters
   intact, so a checked host could forge report lines about other hosts, send
   escape sequences to the terminal, or issue workflow commands in a CI log.
@@ -98,6 +108,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
+- With `--check-revocation`, a host presenting a revoked intermediate
+  certificate is now Critical, with the new finding `intermediate-revoked`, so
+  the run exits 1 (#270). Only the leaf used to be checked, and such a host was
+  reported as not revoked and Healthy. This is listed here because a new
+  Critical finding is a breaking change, but it ships in 3.x as a security fix.
+  The finding cannot be allowed with `--allow`, like `revoked`.
+- Library only: `Chain` has new `revocation_status` and `revocation_detail`
+  fields, and the dashboard's on-demand result holds one status per
+  certificate.
 - Library only (the command line is not affected): `TLSError::Handshake` holds
   a `HandshakeError<DeadlineStream>` instead of a `HandshakeError<TcpStream>`,
   and `probe::TlsScan` has a new `timed_out` field.

@@ -16,7 +16,8 @@ use tlschecker::{SecurityWarning, TLS};
 
 use super::state::{unverified_checks, App, ExportPrompt, FlashKind, OnDemand, Screen, Verdict};
 use crate::{
-    ct_label, key_exchange_text, revocation_label, warning_label, HostOutcome, StatusLabel, Tone,
+    ct_label, key_exchange_text, revocation_label, revocation_label_of, warning_label, HostOutcome,
+    StatusLabel, Tone,
 };
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -734,6 +735,14 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                     ));
                     lines.push(kv("  Signature", link.signature_algorithm.clone()));
                     lines.push(kv("  Key", link.key_label()));
+                    // Only intermediates have one: the leaf's is above.
+                    if link.revocation_status != tlschecker::RevocationStatus::NotChecked {
+                        let label = revocation_label_of(
+                            &link.revocation_status,
+                            link.revocation_detail.as_deref(),
+                        );
+                        lines.push(kv_status("  Revocation", &label));
+                    }
                 }
             }
 

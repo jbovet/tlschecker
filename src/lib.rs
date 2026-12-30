@@ -234,6 +234,16 @@ pub struct Chain {
     /// Public key size in bits; 0 when the key could not be read.
     #[serde(default)]
     pub key_bits: u32,
+    /// Revocation status of an intermediate, once checked (#270). It stays
+    /// `NotChecked` for the leaf, whose status is
+    /// [`CertificateInfo::revocation_status`], and for a self-signed root,
+    /// which is not checked: clients use their own copy of a trust anchor.
+    #[serde(default)]
+    pub revocation_status: RevocationStatus,
+    /// Why [`revocation_status`](Self::revocation_status) is `Unknown`, as
+    /// [`CertificateInfo::revocation_detail`] says it for the leaf.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_detail: Option<String>,
 }
 
 impl Chain {
@@ -1019,6 +1029,8 @@ fn chain_entry(cert: &X509Ref) -> Chain {
         signature_algorithm: cert.signature_algorithm().object().to_string(),
         key_algorithm,
         key_bits,
+        revocation_status: RevocationStatus::NotChecked,
+        revocation_detail: None,
     }
 }
 
@@ -1314,7 +1326,15 @@ fn build_grading_input(
         // A weak *negotiated* key exchange caps the grade through
         // `key_exchange`; this adds the ones the server merely accepts.
         accepts_weak_key_exchange: scan.map(scan_accepts_weak_key_exchange).unwrap_or(false),
-        is_revoked: matches!(certificate.revocation_status, RevocationStatus::Revoked(_)),
+        is_revoked: std::iter::once(&certificate.revocation_status)
+            .chain(
+                certificate
+                    .chain
+                    .iter()
+                    .flatten()
+                    .map(|c| &c.revocation_status),
+            )
+            .any(|status| matches!(status, RevocationStatus::Revoked(_))),
         is_untrusted: matches!(certificate.trust, TrustStatus::Untrusted { .. }),
     }
 }
@@ -1370,6 +1390,170 @@ pub fn check_revocation_from_pem(pem: &str, reach: Reach) -> (RevocationStatus, 
     }
 }
 
+/// Checks revocation for every certificate of a chain given as PEM, leaf
+/// first, as [`check_revocation_from_pem`] does for the leaf alone (#270).
+///
+/// Returns a status per certificate, in the same order, each with why it is
+/// `Unknown`. The intermediates checked are those in the path that trust
+/// validation built, when the leaf is trusted, since clients that trust it
+/// need no other; otherwise, from the leaf up, the issuer that the revocation
+/// checks take for each, one per level. The others are `NotChecked`, as are a
+/// self-signed root, since clients use their own copy of a trust anchor, and
+/// another copy of the leaf. The intermediates are checked one at a time, from
+/// the leaf up, with no request starting more than 20 seconds after the first
+/// is checked, and at most [`MAX_INTERMEDIATES_CHECKED`] of them: alongside
+/// the leaf when its chain is trusted, after it otherwise.
+/// [`TLS::apply_chain_revocation`] records the result.
+pub fn check_chain_revocation_from_pem(
+    pem: &str,
+    reach: Reach,
+) -> Vec<(RevocationStatus, Option<String>)> {
+    match X509::stack_from_pem(pem.as_bytes()) {
+        Ok(chain) if !chain.is_empty() => chain_revocation(system_trust_store(), &chain, reach),
+        _ => vec![(
+            RevocationStatus::Unknown,
+            Some("no certificate chain was kept for this result".to_string()),
+        )],
+    }
+}
+
+/// How many intermediates [`check_chain_revocation_from_pem`] checks at most.
+/// Real chains have one to three.
+pub const MAX_INTERMEDIATES_CHECKED: usize = 8;
+
+fn chain_revocation(
+    store: Option<&openssl::x509::store::X509Store>,
+    chain: &[X509],
+    reach: Reach,
+) -> Vec<(RevocationStatus, Option<String>)> {
+    let ders: Vec<Option<Vec<u8>>> = chain.iter().map(|cert| cert.to_der().ok()).collect();
+    // The certificates a client may rely on, from the leaf up, each with its
+    // issuer when the trusted path names it: those of the trusted path, found
+    // through any certificate placed in front of an issuer, or else those the
+    // revocation checks themselves take as issuers. Not a certificate the
+    // server sent beyond the trust anchor, such as a cross-signed copy of the
+    // root, nor a copy of an issuer that a client could use instead.
+    let search = store.map(|store| trusted_path(store, &chain[0], chain));
+    let trusted = matches!(search, Some(PathSearch::Found(_)));
+    let mut cut = false;
+    let in_order: Vec<(usize, Option<X509>)> = match &search {
+        Some(PathSearch::Found(path)) => (1..path.len())
+            .filter_map(|k| {
+                let der = path[k].to_der().ok();
+                let i = (1..chain.len()).find(|&i| ders[i].is_some() && ders[i] == der)?;
+                Some((i, path.get(k + 1).cloned()))
+            })
+            .collect(),
+        _ => {
+            let (walk, walk_cut) = issuer_walk(chain);
+            cut = walk_cut;
+            walk.into_iter().map(|i| (i, None)).collect()
+        }
+    };
+    let leaf_anchor = anchor_after(search.as_ref(), &chain[0], chain);
+    let to_check: Vec<(usize, Option<X509>)> = in_order
+        .into_iter()
+        .filter(|&(i, _)| ders[i] != ders[0] && !is_self_signed_certificate(&chain[i]))
+        .collect();
+    let checked = to_check.len().min(MAX_INTERMEDIATES_CHECKED);
+
+    // One at a time, in that order, and none asking after `INTERMEDIATES_TIME`:
+    // with a chain that is not trusted, whoever sent it chose every URL, and
+    // its CRLs share one allowance with the other such hosts' (see
+    // `memory::Downloads`), which one host must not take up.
+    let check_intermediates = || {
+        let by = Instant::now() + INTERMEDIATES_TIME;
+        to_check[..checked]
+            .iter()
+            .map(|(i, issuer)| {
+                if Instant::now() >= by {
+                    let reason = "not checked: no time was left after the other intermediates";
+                    return (RevocationStatus::Unknown, Some(reason.to_string()));
+                }
+                let cert = &chain[*i];
+                let anchor = match issuer {
+                    Some(issuer) => {
+                        let issuer = issuer.clone();
+                        Anchor::known(cert, chain, Ok(RevocationAnchor { issuer, trusted }))
+                    }
+                    None => Anchor::new(cert, chain),
+                };
+                intermediate_revocation(&anchor, &RevocationLimits::new(reach).ending_by(by))
+            })
+            .collect::<Vec<_>>()
+    };
+    let leaf = || {
+        let anchor = Anchor::known(&chain[0], chain, leaf_anchor.clone());
+        leaf_revocation(&anchor, &RevocationLimits::new(reach))
+    };
+    let (leaf, intermediates) = if trusted && checked > 0 {
+        // Those of a trusted chain are a trusted CA's, alongside the leaf's.
+        std::thread::scope(|scope| {
+            let running = std::thread::Builder::new()
+                .name("intermediates".to_string())
+                .spawn_scoped(scope, check_intermediates);
+            let leaf = leaf();
+            let intermediates = match running {
+                Ok(thread) => thread.join().unwrap_or_else(|_| {
+                    let reason = "internal error while checking".to_string();
+                    vec![(RevocationStatus::Unknown, Some(reason)); checked]
+                }),
+                // The system has no thread to spare: after the leaf, then.
+                Err(_) => check_intermediates(),
+            };
+            (leaf, intermediates)
+        })
+    } else {
+        (leaf(), check_intermediates())
+    };
+
+    let past = || {
+        let reason = format!(
+            "not checked: the chain has more than {MAX_INTERMEDIATES_CHECKED} intermediates"
+        );
+        (RevocationStatus::Unknown, Some(reason))
+    };
+    std::iter::once(leaf)
+        .chain((1..chain.len()).map(|i| {
+            let slot = to_check
+                .iter()
+                .position(|&(j, _)| ders[i].is_some() && ders[j] == ders[i]);
+            match slot {
+                Some(slot) => intermediates.get(slot).cloned().unwrap_or_else(past),
+                // Beyond a walk cut short, the path is not known.
+                None if cut && ders[i] != ders[0] && !is_self_signed_certificate(&chain[i]) => {
+                    past()
+                }
+                None => (RevocationStatus::NotChecked, None),
+            }
+        }))
+        .collect()
+}
+
+/// How long after the first intermediate's check the last may start: as long
+/// as one certificate's OCSP or CRL requests may.
+const INTERMEDIATES_TIME: Duration = Duration::from_secs(20);
+
+/// The revocation status of an intermediate: from its CRL first, unlike a
+/// leaf's, because that is downloaded once for every host whose chain has the
+/// intermediate (see [`CrlCache`]), where OCSP would be asked again for each.
+/// CAs must publish CRLs for the CAs they issue, and those are small.
+fn intermediate_revocation(
+    anchor: &Anchor,
+    limits: &RevocationLimits,
+) -> (RevocationStatus, Option<String>) {
+    match crl_revocation_for(anchor, limits) {
+        Ok(status) => (status, None),
+        Err(crl) => match ocsp_revocation_for(anchor, limits) {
+            Ok(status) => (status, None),
+            Err(ocsp) => (
+                RevocationStatus::Unknown,
+                Some(format!("CRL: {crl}; OCSP: {ocsp}")),
+            ),
+        },
+    }
+}
+
 /// OCSP first (typically more up to date), then CRL when OCSP is
 /// inconclusive. Returns the status and, when it is `Unknown`, why both
 /// mechanisms failed — e.g. `OCSP: http://ocsp.example: request failed: …;
@@ -1379,10 +1563,18 @@ fn revocation_status_with_detail(
     chain: &[X509],
     reach: Reach,
 ) -> (RevocationStatus, Option<String>) {
-    let limits = RevocationLimits::new(reach);
-    match ocsp_revocation(cert, chain, &limits) {
+    leaf_revocation(&Anchor::new(cert, chain), &RevocationLimits::new(reach))
+}
+
+/// [`revocation_status_with_detail`] of `anchor.cert`, with its issuer from
+/// `anchor`: OCSP first, made for the certificate, then the CRL.
+fn leaf_revocation(
+    anchor: &Anchor,
+    limits: &RevocationLimits,
+) -> (RevocationStatus, Option<String>) {
+    match ocsp_revocation_for(anchor, limits) {
         Ok(status) => (status, None),
-        Err(ocsp) => match crl_revocation(cert, chain, &limits) {
+        Err(ocsp) => match crl_revocation_for(anchor, limits) {
             Ok(status) => (status, None),
             Err(crl) => (
                 RevocationStatus::Unknown,
@@ -1411,6 +1603,9 @@ struct RevocationLimits {
     /// Nor does it count, once, if a request fails for lack of memory, which
     /// is not the certificate's doing.
     time: Duration,
+    /// A time after which no request starts either, shared by certificates
+    /// checked one after another, such as the intermediates of a chain.
+    by: Option<Instant>,
 }
 
 impl RevocationLimits {
@@ -1420,6 +1615,15 @@ impl RevocationLimits {
             request: Duration::from_secs(10),
             urls: 4,
             time: Duration::from_secs(20),
+            by: None,
+        }
+    }
+
+    /// The same limits, with no request starting after `by` either.
+    fn ending_by(self, by: Instant) -> Self {
+        RevocationLimits {
+            by: Some(by),
+            ..self
         }
     }
 
@@ -1434,6 +1638,9 @@ impl RevocationLimits {
             reqwest::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
         };
         let mut deadline = Instant::now() + self.time;
+        if let Some(by) = self.by {
+            deadline = deadline.min(by);
+        }
         let mut lacked_memory = false;
         let mut failures = Vec::new();
         let mut queried = 0;
@@ -1556,6 +1763,7 @@ extern "C" {
 
 /// The certificate whose key must have signed what OCSP responders and CRLs say
 /// about a certificate's revocation.
+#[derive(Clone)]
 struct RevocationAnchor {
     issuer: X509,
     /// Whether the certificate is from a CA the system trusts, or there is no
@@ -1570,6 +1778,40 @@ struct RevocationAnchor {
 /// and ECDSA allow (#274).
 fn revocation_anchor(cert: &X509, chain: &[X509]) -> Result<RevocationAnchor, String> {
     revocation_anchor_with(system_trust_store(), cert, chain)
+}
+
+/// The issuer a certificate's OCSP responses and CRLs must be signed by
+/// ([`revocation_anchor`]), worked out when one of them first needs it and
+/// kept for the other, or given when a trusted path already names it (#270).
+struct Anchor<'a> {
+    cert: &'a X509,
+    chain: &'a [X509],
+    found: std::cell::OnceCell<Result<RevocationAnchor, String>>,
+}
+
+impl<'a> Anchor<'a> {
+    fn new(cert: &'a X509, chain: &'a [X509]) -> Self {
+        Anchor {
+            cert,
+            chain,
+            found: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn known(cert: &'a X509, chain: &'a [X509], anchor: Result<RevocationAnchor, String>) -> Self {
+        Anchor {
+            cert,
+            chain,
+            found: anchor.into(),
+        }
+    }
+
+    fn get(&self) -> Result<&RevocationAnchor, String> {
+        let found = self
+            .found
+            .get_or_init(|| revocation_anchor(self.cert, self.chain));
+        found.as_ref().map_err(String::clone)
+    }
 }
 
 /// What [`trusted_path`] found.
@@ -1610,6 +1852,11 @@ fn trusted_path(
     cert: &X509,
     chain: &[X509],
 ) -> PathSearch {
+    #[cfg(test)]
+    tests::SEARCHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(cert.to_der().unwrap_or_default());
     if let (TrustStatus::Trusted, path) = verify_path(store, cert, chain) {
         return PathSearch::Found(path);
     }
@@ -1677,12 +1924,53 @@ fn issuers_among(
     Some(issuers)
 }
 
+/// The presented certificates from `chain[0]` up, each the issuer that
+/// [`revocation_issuer`] takes for the one before: the path the revocation
+/// checks of a chain that is not trusted follow, one certificate per level,
+/// so that a copy of an issuer that a client could use instead is not checked
+/// as well. It ends at a self-signed certificate, at one without such an
+/// issuer, or once it is longer than [`MAX_INTERMEDIATES_CHECKED`], since
+/// each level checks every candidate's signature; `true` with it when it was
+/// cut short there.
+fn issuer_walk(chain: &[X509]) -> (Vec<usize>, bool) {
+    let ders: Vec<Option<Vec<u8>>> = chain.iter().map(|c| c.to_der().ok()).collect();
+    let mut walk: Vec<usize> = Vec::new();
+    let mut subject = &chain[0];
+    while walk.len() <= MAX_INTERMEDIATES_CHECKED && !is_self_signed_certificate(subject) {
+        let Ok(issuer) = revocation_issuer(subject, chain) else {
+            break;
+        };
+        let Some(i) = chain.iter().position(|cert| std::ptr::eq(cert, issuer)) else {
+            break;
+        };
+        // A copy of a certificate already in the walk would make a loop.
+        if ders[i] == ders[0] || walk.iter().any(|&j| ders[j] == ders[i]) {
+            break;
+        }
+        walk.push(i);
+        subject = &chain[i];
+    }
+    let cut = walk.len() > MAX_INTERMEDIATES_CHECKED && !is_self_signed_certificate(subject);
+    (walk, cut)
+}
+
 fn revocation_anchor_with(
     store: Option<&openssl::x509::store::X509Store>,
     cert: &X509,
     chain: &[X509],
 ) -> Result<RevocationAnchor, String> {
-    match store.map(|store| trusted_path(store, cert, chain)) {
+    let search = store.map(|store| trusted_path(store, cert, chain));
+    anchor_after(search.as_ref(), cert, chain)
+}
+
+/// The anchor of `cert` once `search`, its [`trusted_path`] (`None` without a
+/// trust store), has run.
+fn anchor_after(
+    search: Option<&PathSearch>,
+    cert: &X509,
+    chain: &[X509],
+) -> Result<RevocationAnchor, String> {
+    match search {
         // The path starts at the certificate; one that is itself trusted is
         // its own issuer.
         Some(PathSearch::Found(path)) => {
@@ -1710,7 +1998,7 @@ fn revocation_anchor_with(
     let issuer = revocation_issuer(cert, chain)?.clone();
     Ok(RevocationAnchor {
         issuer,
-        trusted: store.is_none(),
+        trusted: search.is_none(),
     })
 }
 
@@ -1724,16 +2012,24 @@ fn ocsp_revocation(
     chain: &[X509],
     limits: &RevocationLimits,
 ) -> Result<RevocationStatus, String> {
+    ocsp_revocation_for(&Anchor::new(cert, chain), limits)
+}
+
+/// [`ocsp_revocation`] of `anchor.cert`, with its issuer from `anchor`.
+fn ocsp_revocation_for(
+    anchor: &Anchor,
+    limits: &RevocationLimits,
+) -> Result<RevocationStatus, String> {
     use openssl::hash::MessageDigest;
     use openssl::ocsp::{OcspCertId, OcspRequest};
+    let (cert, chain) = (anchor.cert, anchor.chain);
 
     // Without a responder there is nothing to ask, whatever the issuer.
     let responders = match cert.ocsp_responders() {
         Ok(responders) if !responders.is_empty() => responders,
         _ => return Err("certificate lists no OCSP responder".to_string()),
     };
-    let anchor = revocation_anchor(cert, chain)?;
-    let issuer = &anchor.issuer;
+    let issuer = &anchor.get()?.issuer;
     let request = OcspCertId::from_cert(MessageDigest::sha1(), cert, issuer)
         .and_then(|id| {
             let mut request = OcspRequest::new()?;
@@ -1916,13 +2212,22 @@ fn crl_revocation(
     chain: &[X509],
     limits: &RevocationLimits,
 ) -> Result<RevocationStatus, String> {
+    crl_revocation_for(&Anchor::new(cert, chain), limits)
+}
+
+/// [`crl_revocation`] of `anchor.cert`, with its issuer from `anchor`.
+fn crl_revocation_for(
+    anchor: &Anchor,
+    limits: &RevocationLimits,
+) -> Result<RevocationStatus, String> {
+    let cert = anchor.cert;
     // Same helper the reported `crl_urls` come from, so what we display is
     // what we fetch.
     let urls = crl_urls(cert);
     if urls.is_empty() {
         return Err("certificate lists no CRL distribution point".to_string());
     }
-    let anchor = revocation_anchor(cert, chain)?;
+    let anchor = anchor.get()?;
     let issuer = &anchor.issuer;
 
     // A server can present any certificate, but not one from a trusted CA
@@ -2775,14 +3080,50 @@ impl TLS {
         self.apply_ct_with_reason(ct, None);
     }
 
-    /// Checks revocation over OCSP and CRLs, within
+    /// Checks the revocation of the leaf and of the intermediates the host
+    /// presented, over OCSP and CRLs, within
     /// [`revocation_reach`](Self::revocation_reach), and records the result.
     pub fn check_revocation(&mut self) {
         let certificate = &self.certificate;
-        let (status, detail) = check_revocation_from_pem(&certificate.pem, self.revocation_reach);
-        if let Some(detail) = &detail {
-            let host = &certificate.hostname;
-            warn!("Revocation status of {host} could not be determined: {detail}");
+        let results = check_chain_revocation_from_pem(&certificate.pem, self.revocation_reach);
+        let host = &certificate.hostname;
+        let mut reported = Vec::new();
+        for (i, (_, detail)) in results.iter().enumerate() {
+            let Some(detail) = detail else { continue };
+            if i == 0 {
+                warn!("Revocation status of {host} could not be determined: {detail}");
+                continue;
+            }
+            let name = certificate
+                .chain
+                .as_ref()
+                .and_then(|chain| chain.get(i))
+                .map_or("", |entry| entry.subject.as_str());
+            if !reported.contains(&(name, detail)) {
+                warn!(
+                    "Revocation status of intermediate '{name}' presented by {host} \
+                     could not be determined: {detail}"
+                );
+                reported.push((name, detail));
+            }
+        }
+        self.apply_chain_revocation(results);
+    }
+
+    /// Records revocation results for the presented chain, leaf first, as
+    /// [`check_chain_revocation_from_pem`] returns them, and recomputes the
+    /// grade, which a revoked certificate caps at F. The intermediates' are
+    /// recorded only when there is one result for each presented certificate.
+    pub fn apply_chain_revocation(&mut self, results: Vec<(RevocationStatus, Option<String>)>) {
+        let mut results = results.into_iter();
+        let (status, detail) = results.next().unwrap_or((RevocationStatus::Unknown, None));
+        if let Some(chain) = &mut self.certificate.chain {
+            if results.len() + 1 == chain.len() {
+                for (entry, (status, detail)) in chain.iter_mut().skip(1).zip(results) {
+                    entry.revocation_status = status;
+                    entry.revocation_detail = detail;
+                }
+            }
         }
         self.apply_revocation(status, detail);
     }
@@ -3400,6 +3741,10 @@ pub fn is_self_signed_certificate(cert: &X509) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The certificates [`crate::trusted_path`] was asked about, in every
+    /// test: each test tells its own apart by their encoding.
+    pub(crate) static SEARCHED: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
     use crate::grading;
     use crate::probe::ProtoVersion;
     use crate::{
@@ -3671,6 +4016,8 @@ mod tests {
                     signature_algorithm: "sha256WithRSAEncryption".to_string(),
                     key_algorithm: "RSA".to_string(),
                     key_bits: 2048,
+                    revocation_status: RevocationStatus::NotChecked,
+                    revocation_detail: None,
                 }]),
                 revocation_status: RevocationStatus::NotChecked,
                 revocation_detail: None,
@@ -4698,6 +5045,428 @@ mod tests {
                 chain,
                 &crate::RevocationLimits::new(crate::Reach::Loopback),
             )
+        }
+
+        /// A certificate for `cn` issued by `issuer`, a CA when `ca`, whose CRL
+        /// is at `url`.
+        fn issued(
+            cn: &str,
+            ca: bool,
+            issuer: (&X509, &PKey<Private>),
+            url: Option<&str>,
+        ) -> (X509, PKey<Private>) {
+            let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+            (issued_with(cn, ca, &key, issuer, url, None), key)
+        }
+
+        /// `issued` for `key`, with `ocsp` as its OCSP responder when given.
+        fn issued_with(
+            cn: &str,
+            ca: bool,
+            key: &PKey<Private>,
+            (issuer, issuer_key): (&X509, &PKey<Private>),
+            url: Option<&str>,
+            ocsp: Option<&str>,
+        ) -> X509 {
+            use openssl::asn1::{Asn1Object, Asn1OctetString};
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_nid(openssl::nid::Nid::COMMONNAME, cn)
+                .unwrap();
+            let mut serial = BigNum::new().unwrap();
+            serial.rand(64, MsbOption::MAYBE_ZERO, false).unwrap();
+            let mut builder = X509Builder::new().unwrap();
+            builder.set_version(2).unwrap();
+            builder
+                .set_serial_number(&serial.to_asn1_integer().unwrap())
+                .unwrap();
+            builder.set_subject_name(&name.build()).unwrap();
+            builder.set_issuer_name(issuer.subject_name()).unwrap();
+            builder.set_pubkey(key).unwrap();
+            builder
+                .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            builder
+                .set_not_after(&Asn1Time::days_from_now(30).unwrap())
+                .unwrap();
+            if ca {
+                let constraints = BasicConstraints::new().critical().ca().build().unwrap();
+                builder.append_extension(constraints).unwrap();
+            }
+            if let Some(url) = url {
+                let obj = Asn1Object::from_str("2.5.29.31").unwrap();
+                let value = Asn1OctetString::new_from_bytes(&crl_dp_der(&[url])).unwrap();
+                let points = openssl::x509::X509Extension::new_from_der(&obj, false, &value);
+                builder.append_extension(points.unwrap()).unwrap();
+            }
+            if let Some(ocsp) = ocsp {
+                let obj = Asn1Object::from_str("1.3.6.1.5.5.7.1.1").unwrap();
+                let value = Asn1OctetString::new_from_bytes(&ocsp_aia_der(&[ocsp])).unwrap();
+                let access = openssl::x509::X509Extension::new_from_der(&obj, false, &value);
+                builder.append_extension(access.unwrap()).unwrap();
+            }
+            builder.sign(issuer_key, MessageDigest::sha256()).unwrap();
+            builder.build()
+        }
+
+        fn pem(chain: &[&X509]) -> String {
+            chain
+                .iter()
+                .map(|cert| String::from_utf8(cert.to_pem().unwrap()).unwrap())
+                .collect()
+        }
+
+        /// The intermediate is checked against its CRL, from its issuer, at the
+        /// same time as the leaf; a copy of it is checked once, and the root
+        /// not at all (#270).
+        #[test]
+        fn test_a_revoked_intermediate_is_found_with_the_leaf() {
+            let (root, root_key) = make_test_ca("Chain Root");
+            let (root_listener, root_url) = listener();
+            let (middle, middle_key) = issued(
+                "Chain Intermediate",
+                true,
+                (&root, &root_key),
+                Some(&root_url),
+            );
+            let (middle_listener, middle_url) = listener();
+            let (leaf, _) = issued(
+                "chain.example",
+                false,
+                (&middle, &middle_key),
+                Some(&middle_url),
+            );
+            let lists_middle = make_scoped_crl(&root, &root_key, &[], Some(&middle));
+            serve(root_listener, lists_middle.to_der().unwrap());
+            let lists_other = make_scoped_crl(&middle, &middle_key, &[], None);
+            serve(middle_listener, lists_other.to_der().unwrap());
+
+            let pem = pem(&[&leaf, &middle, &middle, &root]);
+            let results = crate::check_chain_revocation_from_pem(&pem, crate::Reach::Loopback);
+            assert_eq!(results.len(), 4);
+            assert_eq!(results[0], (RevocationStatus::Good, None));
+            assert!(
+                matches!(results[1], (RevocationStatus::Revoked(_), None)),
+                "{results:?}"
+            );
+            assert_eq!(results[2], results[1]);
+            assert_eq!(results[3], (RevocationStatus::NotChecked, None));
+        }
+
+        /// With a trusted path, a certificate outside it is not checked: a
+        /// client that trusts the leaf does not rely on it.
+        #[test]
+        fn test_only_the_trusted_path_is_checked() {
+            let (root, root_key) = make_test_ca("Path Root");
+            let (root_listener, root_url) = listener();
+            let (middle, middle_key) = issued(
+                "Path Intermediate",
+                true,
+                (&root, &root_key),
+                Some(&root_url),
+            );
+            let (other, _) = issued("Other CA", true, (&root, &root_key), None);
+            let (leaf, _) = issued("path.example", false, (&middle, &middle_key), None);
+            let lists_middle = make_scoped_crl(&root, &root_key, &[], Some(&middle));
+            serve(root_listener, lists_middle.to_der().unwrap());
+
+            let chain = [leaf, other, middle, root.clone()];
+            let mut store = openssl::x509::store::X509StoreBuilder::new().unwrap();
+            store.add_cert(root).unwrap();
+            let store = store.build();
+            let results = crate::chain_revocation(Some(&store), &chain, crate::Reach::Loopback);
+            assert!(
+                matches!(results[2], (RevocationStatus::Revoked(_), None)),
+                "{results:?}"
+            );
+            assert_eq!(results[1], (RevocationStatus::NotChecked, None));
+            assert_eq!(results[3], (RevocationStatus::NotChecked, None));
+        }
+
+        /// Past `MAX_INTERMEDIATES_CHECKED`, the rest of a chain is not
+        /// checked.
+        #[test]
+        fn test_intermediates_past_the_limit_are_not_checked() {
+            let (root, root_key) = make_test_ca("Long Chain Root");
+            let mut issuer = (root, root_key);
+            let mut above = Vec::new();
+            for i in 0..crate::MAX_INTERMEDIATES_CHECKED + 2 {
+                let next = issued(
+                    &format!("Long Chain CA {i}"),
+                    true,
+                    (&issuer.0, &issuer.1),
+                    None,
+                );
+                above.push(next.0.clone());
+                issuer = next;
+            }
+            let (leaf, _) = issued("long.example", false, (&issuer.0, &issuer.1), None);
+            // Presented from the leaf up, as servers do.
+            let chain: Vec<&X509> = std::iter::once(&leaf).chain(above.iter().rev()).collect();
+            let results =
+                crate::check_chain_revocation_from_pem(&pem(&chain), crate::Reach::Loopback);
+            let none = "CRL: certificate lists no CRL distribution point; \
+                        OCSP: certificate lists no OCSP responder";
+            let past = "not checked: the chain has more than 8 intermediates";
+            for (i, (status, detail)) in results.iter().enumerate().skip(1) {
+                assert_eq!(status, &RevocationStatus::Unknown);
+                let expected = if i <= crate::MAX_INTERMEDIATES_CHECKED {
+                    none
+                } else {
+                    past
+                };
+                assert_eq!(detail.as_deref(), Some(expected), "certificate {i}");
+            }
+            assert_eq!(results.len(), crate::MAX_INTERMEDIATES_CHECKED + 3);
+        }
+
+        /// Certificates with the intermediate's name in front of it, more
+        /// than are checked, neither break the trusted path nor push the
+        /// intermediate out of the check: they signed nothing presented.
+        #[test]
+        fn test_decoys_do_not_hide_a_revoked_intermediate() {
+            for trusted in [true, false] {
+                let (root, root_key) = make_test_ca("Decoy Root");
+                let (other, other_key) = make_test_ca("Decoy Other");
+                let (root_listener, root_url) = listener();
+                let (middle, middle_key) = issued(
+                    "Decoy Intermediate",
+                    true,
+                    (&root, &root_key),
+                    Some(&root_url),
+                );
+                let (leaf, _) = issued("decoy.example", false, (&middle, &middle_key), None);
+                let lists_middle = make_scoped_crl(&root, &root_key, &[], Some(&middle));
+                serve(root_listener, lists_middle.to_der().unwrap());
+
+                let mut chain = vec![leaf];
+                chain.extend(
+                    (0..crate::MAX_INTERMEDIATES_CHECKED + 1)
+                        .map(|_| issued("Decoy Intermediate", true, (&other, &other_key), None).0),
+                );
+                chain.push(middle);
+                chain.push(root.clone());
+                let mut store = openssl::x509::store::X509StoreBuilder::new().unwrap();
+                store.add_cert(root).unwrap();
+                let store = store.build();
+                let store = trusted.then_some(&store);
+                let results = crate::chain_revocation(store, &chain, crate::Reach::Loopback);
+                let middle = chain.len() - 2;
+                assert!(
+                    matches!(results[middle], (RevocationStatus::Revoked(_), None)),
+                    "trusted: {trusted}: {results:?}"
+                );
+                for decoy in &results[1..middle] {
+                    assert_eq!(decoy, &(RevocationStatus::NotChecked, None));
+                }
+            }
+        }
+
+        /// The intermediates of a chain that is not trusted are checked after
+        /// the leaf, so one host holds one download at a time.
+        #[test]
+        fn test_intermediates_of_an_untrusted_chain_wait_for_the_leaf() {
+            use std::io::{Read, Write};
+            use std::sync::{Arc, Mutex};
+            let (root, root_key) = make_test_ca("Order Root");
+            let (root_listener, root_url) = listener();
+            let (middle, middle_key) = issued(
+                "Order Intermediate",
+                true,
+                (&root, &root_key),
+                Some(&root_url),
+            );
+            let (middle_listener, middle_url) = listener();
+            let (leaf, _) = issued(
+                "order.example",
+                false,
+                (&middle, &middle_key),
+                Some(&middle_url),
+            );
+            let events = Arc::new(Mutex::new(Vec::new()));
+            for (listener, crl, name) in [
+                (
+                    middle_listener,
+                    make_scoped_crl(&middle, &middle_key, &[], None),
+                    "leaf",
+                ),
+                (
+                    root_listener,
+                    make_scoped_crl(&root, &root_key, &[], None),
+                    "intermediate",
+                ),
+            ] {
+                let events = Arc::clone(&events);
+                std::thread::spawn(move || {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    events.lock().unwrap().push(format!("{name} asked"));
+                    let _ = stream.read(&mut [0; 4096]);
+                    std::thread::sleep(Duration::from_millis(300));
+                    let body = crl.to_der().unwrap();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    events.lock().unwrap().push(format!("{name} answered"));
+                    let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+                });
+            }
+            let chain = [leaf, middle, root];
+            let results = crate::chain_revocation(None, &chain, crate::Reach::Loopback);
+            assert_eq!(results[0], (RevocationStatus::Good, None));
+            assert_eq!(results[1], (RevocationStatus::Good, None));
+            assert_eq!(
+                *events.lock().unwrap(),
+                [
+                    "leaf asked",
+                    "leaf answered",
+                    "intermediate asked",
+                    "intermediate answered"
+                ]
+            );
+        }
+
+        /// More certificates named as the leaf's issuer than the path search
+        /// checks do not leave a revoked intermediate unchecked: the issuer
+        /// the revocation checks take is checked.
+        #[test]
+        fn test_a_revoked_intermediate_behind_more_decoys_than_the_search_checks() {
+            let (root, root_key) = make_test_ca("Many Root");
+            let (other, other_key) = make_test_ca("Many Other");
+            let (root_listener, root_url) = listener();
+            let (middle, middle_key) = issued(
+                "Many Intermediate",
+                true,
+                (&root, &root_key),
+                Some(&root_url),
+            );
+            let (leaf, _) = issued("many.example", false, (&middle, &middle_key), None);
+            let lists_middle = make_scoped_crl(&root, &root_key, &[], Some(&middle));
+            serve(root_listener, lists_middle.to_der().unwrap());
+            // An RSA key like the real issuer's, or OpenSSL would pass over them.
+            let decoy_key = PKey::from_rsa(Rsa::generate(1024).unwrap()).unwrap();
+
+            let mut chain = vec![leaf];
+            chain.extend((0..=crate::MAX_SIGNATURES_CHECKED).map(|_| {
+                let issuer = (&other, &other_key);
+                issued_with("Many Intermediate", true, &decoy_key, issuer, None, None)
+            }));
+            chain.push(middle);
+            chain.push(root.clone());
+            let store = make_store(&[&root]);
+            let results = crate::chain_revocation(Some(&store), &chain, crate::Reach::Loopback);
+            let middle = chain.len() - 2;
+            assert!(
+                matches!(results[middle], (RevocationStatus::Revoked(_), None)),
+                "{:?}",
+                &results[middle..]
+            );
+            for decoy in &results[1..middle] {
+                assert_eq!(decoy, &(RevocationStatus::NotChecked, None));
+            }
+        }
+
+        /// Without a trusted path, a cross-signed copy of the issuer, with its
+        /// name and key, is not checked as well: a client may build the chain
+        /// through the one the revocation checks take, so a revoked copy beside
+        /// it does not make the host critical.
+        #[test]
+        fn test_a_cross_signed_copy_of_the_issuer_is_not_checked_too() {
+            let (root_a, root_a_key) = make_test_ca("Cross Root A");
+            let (root_b, root_b_key) = make_test_ca("Cross Root B");
+            let (a_listener, a_url) = listener();
+            let (b_listener, b_url) = listener();
+            let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+            let by_a = (&root_a, &root_a_key);
+            let middle = issued_with("Cross Intermediate", true, &key, by_a, Some(&a_url), None);
+            let by_b = (&root_b, &root_b_key);
+            let copy = issued_with("Cross Intermediate", true, &key, by_b, Some(&b_url), None);
+            let (leaf, _) = issued("cross.example", false, (&middle, &key), None);
+            let lists_none = make_scoped_crl(&root_a, &root_a_key, &[], None);
+            serve(a_listener, lists_none.to_der().unwrap());
+            let lists_copy = make_scoped_crl(&root_b, &root_b_key, &[], Some(&copy));
+            serve(b_listener, lists_copy.to_der().unwrap());
+
+            let chain = [leaf, middle, copy, root_a, root_b];
+            let results = crate::chain_revocation(None, &chain, crate::Reach::Loopback);
+            assert_eq!(results[1], (RevocationStatus::Good, None));
+            assert_eq!(results[2], (RevocationStatus::NotChecked, None));
+        }
+
+        /// Each certificate's issuer is found once for its OCSP and CRL checks
+        /// together, and those a trusted path names are not searched again.
+        #[test]
+        fn test_each_issuer_is_found_once() {
+            for trusted in [true, false] {
+                let (root, root_key) = make_test_ca("Once Root");
+                let (other, _) = make_test_ca("Once Other");
+                let rsa = || PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+                let (upper_key, lower_key, leaf_key) = (rsa(), rsa(), rsa());
+                // Not HTTP, so asking costs nothing once the issuer is found.
+                let url = Some("ldap://once.invalid/");
+                let by_root = (&root, &root_key);
+                let upper = issued_with("Once Upper", true, &upper_key, by_root, url, url);
+                let by_upper = (&upper, &upper_key);
+                let lower = issued_with("Once Lower", true, &lower_key, by_upper, url, url);
+                let by_lower = (&lower, &lower_key);
+                let leaf = issued_with("once.example", false, &leaf_key, by_lower, url, url);
+                let store = make_store(&[if trusted { &root } else { &other }]);
+                let chain = [leaf, lower, upper, root.clone()];
+                crate::chain_revocation(Some(&store), &chain, crate::Reach::Loopback);
+
+                let searched = crate::tests::SEARCHED.lock().unwrap();
+                let count = |cert: &X509| {
+                    let der = cert.to_der().unwrap();
+                    searched.iter().filter(|searched| **searched == der).count()
+                };
+                let counts: Vec<usize> = chain[..3].iter().map(count).collect();
+                let expected = if trusted { [1, 0, 0] } else { [1, 1, 1] };
+                assert_eq!(counts, expected, "trusted: {trusted}");
+            }
+        }
+
+        /// What `check_revocation` finds is recorded on each chain entry, and a
+        /// revoked intermediate makes the host critical with an F.
+        #[test]
+        fn test_chain_revocation_is_recorded_and_assessed() {
+            let mut tls = make_test_tls();
+            tls.grade = Some(grading::calculate_grade(&crate::build_grading_input(
+                &tls.cipher,
+                &tls.certificate,
+                None,
+            )));
+            let leaf = tls.certificate.chain.as_ref().unwrap()[0].clone();
+            let mut middle = leaf.clone();
+            middle.subject = "Test Intermediate".to_string();
+            tls.certificate.chain = Some(vec![leaf, middle]);
+
+            // Results that do not match the chain leave it alone.
+            let revoked = RevocationStatus::Revoked("Revoked at now".to_string());
+            let mut mismatched = tls.clone();
+            mismatched.apply_chain_revocation(vec![(RevocationStatus::Good, None)]);
+            assert_eq!(
+                mismatched.certificate.revocation_status,
+                RevocationStatus::Good
+            );
+            assert_eq!(
+                mismatched.certificate.chain.as_ref().unwrap()[1].revocation_status,
+                RevocationStatus::NotChecked
+            );
+
+            tls.apply_chain_revocation(vec![
+                (RevocationStatus::Good, None),
+                (revoked.clone(), None),
+            ]);
+            let chain = tls.certificate.chain.as_ref().unwrap();
+            assert_eq!(chain[0].revocation_status, RevocationStatus::NotChecked);
+            assert_eq!(chain[1].revocation_status, revoked);
+            assert_eq!(tls.certificate.revocation_status, RevocationStatus::Good);
+            assert_eq!(tls.grade.as_ref().unwrap().grade, "F");
+            let assessment = tls.assess(&crate::verdict::VerdictPolicy::default());
+            assert_eq!(assessment.verdict, crate::verdict::Verdict::Critical);
+            assert_eq!(
+                assessment.findings[0].code,
+                crate::verdict::FindingCode::IntermediateRevoked
+            );
         }
 
         /// A certificate with a key identifier, which `find_issuer_cert`
@@ -8614,6 +9383,20 @@ mod tests {
         let reason = crate::ocsp_revocation(&leaf, &[leaf.clone(), ca_cert], &limits).unwrap_err();
         assert!(reason.contains("is this machine"), "{reason}");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// The intermediates of a chain share one deadline: none asks after it.
+    #[test]
+    fn test_no_request_starts_after_a_shared_deadline() {
+        let limits = crate::RevocationLimits::new(crate::Reach::Loopback)
+            .ending_by(std::time::Instant::now());
+        let mut queried = 0;
+        let result = limits.first_answer(&["http://a/".to_string()], |_| {
+            queried += 1;
+            Err("refused".to_string())
+        });
+        assert_eq!(queried, 0);
+        assert_eq!(result, Err("1 more not tried (out of time)".to_string()));
     }
 
     #[test]

@@ -480,7 +480,16 @@ pub(crate) struct StatusLabel<'a> {
 /// library's reason with its leading "Revoked " dropped, since the text
 /// already says so; for `Unknown` it is why the check failed.
 pub(crate) fn revocation_label(cert: &tlschecker::CertificateInfo) -> StatusLabel<'_> {
-    match &cert.revocation_status {
+    revocation_label_of(&cert.revocation_status, cert.revocation_detail.as_deref())
+}
+
+/// [`revocation_label`] for any certificate of the chain, given its status and
+/// why it is unknown.
+pub(crate) fn revocation_label_of<'a>(
+    status: &'a RevocationStatus,
+    detail: Option<&'a str>,
+) -> StatusLabel<'a> {
+    match status {
         RevocationStatus::Good => StatusLabel {
             text: "Not revoked",
             detail: None,
@@ -493,7 +502,7 @@ pub(crate) fn revocation_label(cert: &tlschecker::CertificateInfo) -> StatusLabe
         },
         RevocationStatus::Unknown => StatusLabel {
             text: "Unknown",
-            detail: cert.revocation_detail.as_deref(),
+            detail,
             tone: Tone::Unverified,
         },
         RevocationStatus::NotChecked => StatusLabel {
@@ -852,6 +861,20 @@ impl Formatter for TextFormat {
                     writeln!(output, "\tIssuer: {:?}", c.issuer).unwrap();
                     writeln!(output, "\tSignature algorithm: {:?}", c.signature_algorithm).unwrap();
                     writeln!(output, "\tKey: {:?}", c.key_label()).unwrap();
+                    // Only intermediates have one: the leaf's is above.
+                    if c.revocation_status != RevocationStatus::NotChecked {
+                        let label = revocation_label_of(
+                            &c.revocation_status,
+                            c.revocation_detail.as_deref(),
+                        );
+                        match label.detail {
+                            Some(detail) => {
+                                writeln!(output, "\tRevocation: {} ({})", label.text, detail)
+                            }
+                            None => writeln!(output, "\tRevocation: {}", label.text),
+                        }
+                        .unwrap();
+                    }
                 }
             }
         }
@@ -2637,6 +2660,8 @@ pub(crate) mod tests {
                     signature_algorithm: "sha256WithRSAEncryption".to_string(),
                     key_algorithm: "RSA".to_string(),
                     key_bits: 2048,
+                    revocation_status: RevocationStatus::NotChecked,
+                    revocation_detail: None,
                 }]),
                 revocation_status: RevocationStatus::NotChecked,
                 revocation_detail: None,
@@ -2743,6 +2768,44 @@ pub(crate) mod tests {
         );
         assert_eq!(chain[1]["key"]["bits"], 1024);
         assert!(chain[2]["key"].is_null() && chain[2].get("key").is_some());
+    }
+
+    /// Each intermediate's revocation, once checked, in the chain listing and
+    /// the JSON; the leaf's entry repeats the certificate's.
+    #[test]
+    fn test_chain_revocation_in_text_and_json() {
+        let mut tls = make_test_tls();
+        let leaf = tls.certificate.chain.as_ref().unwrap()[0].clone();
+        let mut middle = leaf.clone();
+        middle.subject = "Test Intermediate".to_string();
+        let mut root = leaf.clone();
+        root.subject = "Test CA Root".to_string();
+        tls.certificate.chain = Some(vec![leaf, middle, root]);
+        tls.apply_chain_revocation(vec![
+            (RevocationStatus::Good, None),
+            (
+                RevocationStatus::Revoked("Revoked at now".to_string()),
+                None,
+            ),
+            (RevocationStatus::NotChecked, None),
+        ]);
+
+        let text = TextFormat.format(&reports(vec![tls.clone()]));
+        let chain = &text[text.find("Additional Certificates").unwrap()..];
+        assert_eq!(chain.matches("\tRevocation: ").count(), 1, "{chain}");
+        assert!(chain.contains("\tKey: \"RSA 2048-bit\"\n\tRevocation: Revoked (at now)\n"));
+        assert!(text.contains("INTERMEDIATE REVOKED"), "{text}");
+
+        let v: serde_json::Value =
+            serde_json::from_str(&JsonFormat.format(&reports(vec![tls]))).unwrap();
+        let r = &v["results"][0];
+        let chain = &r["certificate"]["chain"];
+        assert_eq!(chain[0]["revocation"]["status"], "good");
+        assert_eq!(chain[1]["revocation"]["status"], "revoked");
+        assert_eq!(chain[1]["revocation"]["reason"], "Revoked at now");
+        assert_eq!(chain[2]["revocation"]["status"], "not_checked");
+        assert_eq!(r["status"]["verdict"], "critical");
+        assert_eq!(r["status"]["findings"][0]["code"], "intermediate-revoked");
     }
 
     #[test]
