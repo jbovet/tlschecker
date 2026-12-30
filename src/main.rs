@@ -18,6 +18,7 @@ use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Attribute, Cell, CellAlignment, Color, ContentArrangement, Table};
 
 use tlschecker::verdict::{Assessment, Finding, FindingCode, Verdict, VerdictPolicy};
+use tlschecker::Reach;
 use tlschecker::RevocationStatus;
 use tlschecker::TrustStatus;
 use tlschecker::TLS;
@@ -138,6 +139,15 @@ struct Args {
         value_parser = parse_allowed_finding
     )]
     allow: Vec<FindingCode>,
+
+    /// With --check-revocation, query OCSP and CRL servers at internal
+    /// addresses for any host. By default a certificate may lead to them only
+    /// if its host was checked at a private address, such as 10.0.0.0/8; a
+    /// global IPv6 address is not one. Loopback addresses are queried only for
+    /// hosts checked at one. Link-local addresses and known cloud metadata
+    /// services are never queried.
+    #[arg(long)]
+    allow_internal_urls: bool,
 
     /// Do not fail (exit 3) when a host cannot be reached (DNS, connection,
     /// handshake). The run still exits 3 if no host could be checked at all or
@@ -1264,10 +1274,17 @@ fn check_host(host_port: &HostPort, opts: CheckOptions) -> Result<TLS, TLSError>
     let mut cert = TLS::from_with_timeout(
         &host_port.host,
         host_port.port,
-        opts.check_revocation,
+        // Below, once it is known how far it may reach.
+        false,
         opts.calculate_grade,
         opts.connect_timeout,
     )?;
+    if opts.allow_internal_urls {
+        cert.revocation_reach = cert.revocation_reach.max(Reach::Internal);
+    }
+    if opts.check_revocation {
+        cert.check_revocation();
+    }
 
     if opts.do_scan {
         if let Ok(scan) = tlschecker::probe::scan_tls_with_timeout(
@@ -1300,6 +1317,8 @@ fn check_host(host_port: &HostPort, opts: CheckOptions) -> Result<TLS, TLSError>
 #[derive(Clone, Copy)]
 struct CheckOptions {
     check_revocation: bool,
+    /// See `--allow-internal-urls`.
+    allow_internal_urls: bool,
     calculate_grade: bool,
     do_scan: bool,
     do_ct: bool,
@@ -1605,6 +1624,7 @@ fn run(cli: Args) -> Result<RunStatus> {
         connect_timeout,
         concurrency,
         check_revocation: final_config.check_revocation,
+        allow_internal_urls: cli.allow_internal_urls,
         // `--scan` implies `--grade` (the scan is surfaced via the grade), and
         // the dashboard always grades: its detail pane shows the breakdown and
         // grading is offline and cheap.
@@ -1974,6 +1994,7 @@ pub(crate) mod tests {
     fn test_check_options() -> CheckOptions {
         CheckOptions {
             check_revocation: false,
+            allow_internal_urls: false,
             calculate_grade: false,
             do_scan: false,
             do_ct: false,
@@ -2643,6 +2664,7 @@ pub(crate) mod tests {
             scan: None,
             ct: None,
             ct_detail: None,
+            revocation_reach: Reach::default(),
         }
     }
 
