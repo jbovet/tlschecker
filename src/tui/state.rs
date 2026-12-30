@@ -10,7 +10,7 @@ use std::io::{ErrorKind, Write};
 
 use tlschecker::ct::CtStatus;
 use tlschecker::verdict::VerdictPolicy;
-use tlschecker::{RevocationStatus, TLSError, TLS};
+use tlschecker::{Reach, RevocationStatus, TLSError, TLS};
 
 use crate::HostOutcome;
 
@@ -143,7 +143,11 @@ impl OnDemand {
 #[derive(Debug, PartialEq, Eq)]
 pub enum OnDemandJob {
     /// Revocation for the chain the check kept — no new TLS connection.
-    Revocation { index: usize, pem: String },
+    Revocation {
+        index: usize,
+        pem: String,
+        reach: Reach,
+    },
     /// crt.sh lookup by the leaf's SHA-256 fingerprint.
     Ct { index: usize, sha256: String },
 }
@@ -160,8 +164,8 @@ impl OnDemandJob {
     /// UI thread.
     pub fn run(self) -> (usize, OnDemandResult) {
         match self {
-            OnDemandJob::Revocation { index, pem } => {
-                let (status, detail) = tlschecker::check_revocation_from_pem(&pem);
+            OnDemandJob::Revocation { index, pem, reach } => {
+                let (status, detail) = tlschecker::check_revocation_from_pem(&pem, reach);
                 (index, OnDemandResult::Revocation(status, detail))
             }
             OnDemandJob::Ct { index, sha256 } => (
@@ -322,6 +326,7 @@ impl App {
             OnDemand::Revocation => OnDemandJob::Revocation {
                 index,
                 pem: tls.certificate.pem.clone(),
+                reach: tls.revocation_reach,
             },
             OnDemand::Ct => OnDemandJob::Ct {
                 index,
@@ -820,7 +825,10 @@ mod tests {
 
     #[test]
     fn test_begin_check_builds_jobs_and_refuses_duplicates() {
-        let tls = make_test_tls();
+        let mut tls = make_test_tls();
+        // What the check of the host found, or `--allow-internal-urls` set.
+        let reach = Reach::Internal;
+        tls.revocation_reach = reach;
         let (pem, sha256) = (
             tls.certificate.pem.clone(),
             tls.certificate.cert_sha256.clone(),
@@ -829,7 +837,11 @@ mod tests {
 
         assert_eq!(
             app.begin_check(OnDemand::Revocation),
-            Some(OnDemandJob::Revocation { index: 0, pem })
+            Some(OnDemandJob::Revocation {
+                index: 0,
+                pem,
+                reach
+            })
         );
         assert_eq!(
             app.begin_check(OnDemand::Ct),

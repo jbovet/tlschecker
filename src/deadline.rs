@@ -1,7 +1,7 @@
 //! A TCP stream with an overall time limit.
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{IpAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 /// A [`TcpStream`] whose reads and writes fail with
@@ -15,12 +15,24 @@ use std::time::{Duration, Instant};
 pub struct DeadlineStream {
     stream: TcpStream,
     deadline: Instant,
+    peer: Option<IpAddr>,
 }
 
 impl DeadlineStream {
     /// Limits `stream`, which must be in blocking mode, to `deadline`.
     pub(crate) fn new(stream: TcpStream, deadline: Instant) -> Self {
-        DeadlineStream { stream, deadline }
+        // Now, because a closed socket no longer tells.
+        let peer = stream.peer_addr().ok().map(|addr| addr.ip());
+        DeadlineStream {
+            stream,
+            deadline,
+            peer,
+        }
+    }
+
+    /// The address the stream is connected to.
+    pub(crate) fn peer(&self) -> Option<IpAddr> {
+        self.peer
     }
 
     /// The time left, which is never zero: a socket timeout cannot be.

@@ -553,6 +553,14 @@ The URLs come from the certificate, so what they can cost is limited:
 - Up to 4 OCSP responders and 4 CRL distribution points are queried per certificate, and for each kind no request starts after 20 seconds. URLs that are not HTTP (private CAs often list an LDAP one) are skipped and do not count.
 - A CRL is refused above 16 MiB, or when parsing it could take more than 128 MiB of memory; an OCSP response is refused above 32 KiB. All checks share the memory for CRLs larger than 512 KiB and for parsed ones, so when many hosts have large, different CRLs, they may wait for each other.
 
+They are also limited in where they lead, so that a public host cannot make tlschecker send requests to private services that the machine running it can reach:
+
+- A certificate may lead to internal addresses (private networks, and the addresses of the machine itself) only if the host that presented it was checked at a private address, and to loopback addresses only if the host was checked at one. A private CA that serves its CRLs internally therefore needs no option for hosts at private addresses.
+- If the CA has internal OCSP or CRL servers but a host was not checked at a private address, pass `--allow-internal-urls`. Internal hosts can be in this case, too: global IPv6 addresses do not count as private, nor do public IPv4 ranges that a company uses internally, nor `100.64.0.0/10` and `198.18.0.0/15`, which some VPN and proxy clients use as stand-ins for public hosts. The option applies to every host of the run, and does not open loopback addresses.
+- For the same reason, internal services at global IPv6 addresses or in a public IPv4 range cannot be told from public ones: any certificate may lead to them.
+- Link-local and reserved addresses, and the known metadata services of cloud providers, are never queried.
+- Redirects follow the same rules. Behind an HTTP proxy, the proxy resolves host names, so it is the one that has to refuse internal ones.
+
 A check that hits a limit reads `Unknown`, with the reason, like any other that could not be completed.
 
 #### Prometheus Integration with Revocation Metrics

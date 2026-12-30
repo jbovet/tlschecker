@@ -10,6 +10,7 @@ use reqwest::{Client, RequestBuilder};
 use tokio::time::{timeout_at, Instant};
 
 use crate::error_chain;
+use crate::reach::Reach;
 
 /// How much of a response is downloaded before it needs a part of the memory
 /// that downloads share, so that most CRLs never wait for others.
@@ -21,8 +22,9 @@ const MIN_RATE: usize = 256 * 1024;
 /// How long a larger response may stall, or lag behind [`MIN_RATE`].
 const MAX_STALL: Duration = Duration::from_secs(5);
 
-/// Sends a request and returns the body of a successful response of at most
-/// `limit` bytes, or why there is none.
+/// Sends a request to `url` and returns the body of a successful response of
+/// at most `limit` bytes, or why there is none. It connects only to addresses
+/// within `reach`.
 ///
 /// The first [`FREE_BYTES`] must arrive within `time`. If there are more,
 /// `set_aside` is called with the size of the whole body, and returns for how
@@ -30,21 +32,20 @@ const MAX_STALL: Duration = Duration::from_secs(5);
 /// server drops a client that stops reading. The rest then has as long as it
 /// takes at [`MIN_RATE`], and not longer than that.
 pub(crate) fn fetch(
-    request: impl FnOnce(&Client) -> RequestBuilder,
+    url: &str,
+    reach: Reach,
+    request: impl FnOnce(&Client, &str) -> RequestBuilder,
     time: Duration,
     limit: usize,
     set_aside: impl FnOnce(usize) -> Result<Duration, String>,
 ) -> Result<Vec<u8>, String> {
-    let set_up = |e: &dyn std::error::Error| format!("could not set up: {}", error_chain(e));
-    // HTTP/2 connections buffer more than `FREE_BYTES`, which nothing here
-    // would count.
-    let client = Client::builder().http1_only();
-    let client = client.build().map_err(|e| set_up(&e))?;
+    let client = reach.client(url)?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| set_up(&e))?;
-    let body = runtime.block_on(download(request(&client), time, limit, set_aside));
+        .map_err(|e| format!("could not set up the request: {}", error_chain(&e)))?;
+    let request = request(&client, url);
+    let body = runtime.block_on(download(request, time, limit, set_aside));
     // Dropping it would wait for a DNS lookup that is still running, which
     // can take much longer than `time`.
     runtime.shutdown_background();
@@ -148,6 +149,16 @@ mod tests {
         url
     }
 
+    fn get(
+        url: &str,
+        time: Duration,
+        limit: usize,
+        set_aside: impl FnOnce(usize) -> Result<Duration, String>,
+    ) -> Result<Vec<u8>, String> {
+        let request = |client: &Client, url: &str| client.get(url);
+        fetch(url, Reach::Loopback, request, time, limit, set_aside)
+    }
+
     #[test]
     fn test_a_large_body_may_take_longer_if_it_keeps_coming() {
         let size = 2 * 1024 * 1024;
@@ -160,21 +171,16 @@ mod tests {
         // Too little for the whole body, which takes 700 ms. The time spent
         // waiting for memory does not count either.
         let time = Duration::from_millis(450);
-        let body = fetch(
-            |c| c.get(&url),
-            time,
-            size,
-            |asked| {
-                assert_eq!(asked, size);
-                std::thread::sleep(Duration::from_millis(500));
-                Ok(Duration::from_secs(60))
-            },
-        );
+        let body = get(&url, time, size, |asked| {
+            assert_eq!(asked, size);
+            std::thread::sleep(Duration::from_millis(500));
+            Ok(Duration::from_secs(60))
+        });
         assert_eq!(body.map(|body| body.len()), Ok(size));
 
         // Though not longer than the memory can be kept.
         let kept = |_| Ok(Duration::from_millis(200));
-        let body = fetch(|c| c.get(&url), time, size, kept);
+        let body = get(&url, time, size, kept);
         assert_eq!(
             body,
             Err("could not read the response: timed out".to_string())
@@ -189,12 +195,9 @@ mod tests {
             std::thread::sleep(Duration::from_secs(20));
         });
         let start = Instant::now();
-        let body = fetch(
-            |c| c.get(&url),
-            Duration::from_secs(1),
-            size,
-            |_| Ok(Duration::from_secs(60)),
-        );
+        let body = get(&url, Duration::from_secs(1), size, |_| {
+            Ok(Duration::from_secs(60))
+        });
         assert_eq!(
             body,
             Err("could not read the response: timed out".to_string())
@@ -209,18 +212,82 @@ mod tests {
             let _ = stream.write_all(&vec![0; size]);
         });
         let start = Instant::now();
-        let body = fetch(
-            |c| c.get(&url),
-            Duration::from_secs(5),
-            size,
-            |_| {
-                // Stands for the lookup, which runs like this.
-                tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(10)));
-                std::thread::sleep(Duration::from_millis(100));
-                Err("busy".to_string())
-            },
-        );
+        let body = get(&url, Duration::from_secs(5), size, |_| {
+            // Stands for the lookup, which runs like this.
+            tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(10)));
+            std::thread::sleep(Duration::from_millis(100));
+            Err("busy".to_string())
+        });
         assert_eq!(body, Err("busy".to_string()));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn test_only_addresses_within_reach_are_contacted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        // Redirects every request to the URL after its first slash, counting
+        // the requests it gets.
+        let hits = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let counter = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut request = [0; 4096];
+                let n = stream.read(&mut request).unwrap_or(0);
+                counter.fetch_add(1, Ordering::SeqCst);
+                let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                let path = request.split(' ').nth(1).unwrap_or("/");
+                let _ = match &path[1..] {
+                    "" => write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"),
+                    to => write!(
+                        stream,
+                        "HTTP/1.1 307 X\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n"
+                    ),
+                };
+            }
+        });
+        let request = |url: &str, reach| {
+            hits.store(0, Ordering::SeqCst);
+            let post = |client: &Client, url: &str| client.post(url).body("x");
+            let result = fetch(url, reach, post, Duration::from_secs(5), 100, |_| {
+                Ok(Duration::ZERO)
+            });
+            (result, hits.load(Ordering::SeqCst))
+        };
+
+        for host in ["127.0.0.1", "localhost", "LOCALHOST."] {
+            let url = format!("http://{host}:{port}/");
+            // By address or by name, this machine is out of reach of others.
+            for reach in [Reach::Public, Reach::Internal] {
+                let (result, hits) = request(&url, reach);
+                let reason = result.unwrap_err();
+                assert!(reason.contains("is this machine"), "{url}: {reason}");
+                assert_eq!(hits, 0, "{url}");
+            }
+            assert_eq!(
+                request(&url, Reach::Loopback),
+                (Ok(b"ok".to_vec()), 1),
+                "{url}"
+            );
+            // A redirect is followed to an address within reach...
+            let redirected = format!("http://127.0.0.1:{port}/{url}");
+            let expected = (Ok(b"ok".to_vec()), 2);
+            assert_eq!(
+                request(&redirected, Reach::Loopback),
+                expected,
+                "{redirected}"
+            );
+        }
+        // ...and not to any other.
+        let url = format!("http://127.0.0.1:{port}/http://169.254.169.254/latest/");
+        let (result, hits) = request(&url, Reach::Loopback);
+        let reason = result.unwrap_err();
+        assert!(
+            reason.contains("169.254.169.254 is a link-local"),
+            "{reason}"
+        );
+        assert_eq!(hits, 1);
     }
 }

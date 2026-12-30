@@ -421,6 +421,7 @@ mod tests {
             scan: None,
             ct: None,
             ct_detail: None,
+            revocation_reach: Default::default(),
         }
     }
 
