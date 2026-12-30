@@ -21,12 +21,15 @@
 //!   checked (`"outcome": "error"` with an `error` object and `null`
 //!   `status`/`connection`/`certificate`).
 //! - Timestamps are RFC 3339 UTC strings, with the Unix seconds alongside.
+//! - Text from a certificate is exact once parsed; characters that could act
+//!   on a terminal are written as `\uXXXX` ([`crate::escape`]).
 
 use serde::Serialize;
 use tlschecker::ct::CtStatus;
 use tlschecker::verdict::{FindingCode, Severity, Verdict};
 use tlschecker::{rfc3339_from_unix, Chain, RevocationStatus, TrustStatus, TLS};
 
+use crate::escape::escape_json;
 use crate::{display_target, parse_host_port, HostFailure, HostReport};
 
 /// Version of the JSON schema produced by [`render`].
@@ -45,7 +48,8 @@ pub(crate) fn render(reports: &[HostReport], failures: &[HostFailure]) -> String
         schema_version: SCHEMA_VERSION,
         results: results.into_iter().map(|(_, entry)| entry).collect(),
     };
-    serde_json::to_string_pretty(&output).expect("JSON output is always serializable")
+    let json = serde_json::to_string_pretty(&output).expect("JSON output is always serializable");
+    escape_json(json)
 }
 
 /// The bare host: an IPv6 literal can arrive bracketed (`parse_host_port`

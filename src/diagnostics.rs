@@ -9,6 +9,9 @@
 //! - **Colour:** only when stderr is a terminal and `NO_COLOR` is unset or
 //!   empty (<https://no-color.org>), so piped stderr and CI logs never carry
 //!   escape codes.
+//! - **One line per event:** control characters in a message are escaped
+//!   ([`crate::escape`]), so a certificate name or URL quoted in it cannot
+//!   forge another line. Our own multi-line messages opt out ([`MULTILINE`]).
 //! - **Level:** warnings and errors by default; `-q` shows errors only, `-v`
 //!   adds tlschecker's info (e.g. the raw error behind a hint), `-vv` its
 //!   debug — third-party crates stay at warnings. A non-empty `RUST_LOG`
@@ -28,6 +31,14 @@ use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
+
+use crate::escape::escape;
+
+/// Target for messages laid out over several lines on purpose (a config error
+/// quotes the offending line). Line breaks and tabs are kept, everything else
+/// is still escaped. Any value the message quotes must have been escaped
+/// already, or its line breaks would be kept too.
+pub(crate) const MULTILINE: &str = "tlschecker::usage";
 
 /// Installs the global subscriber. Called once, after argument parsing, so
 /// `-v` / `-q` can choose the level.
@@ -126,7 +137,18 @@ where
         if self.show_target {
             write!(writer, "[{}] ", event.metadata().target())?;
         }
-        ctx.field_format().format_fields(writer.by_ref(), event)?;
+        // Without colour, so every control character here is the message's.
+        let mut message = String::new();
+        ctx.field_format()
+            .format_fields(Writer::new(&mut message), event)?;
+        if event.metadata().target() == MULTILINE {
+            for part in message.replace("\r\n", "\n").split_inclusive(['\n', '\t']) {
+                let text = part.trim_end_matches(['\n', '\t']);
+                write!(writer, "{}{}", escape(text), &part[text.len()..])?;
+            }
+        } else {
+            writer.write_str(&escape(&message))?;
+        }
         writeln!(writer)
     }
 }
@@ -259,6 +281,74 @@ mod tests {
         assert!(!q.would_enable("tlschecker", &Level::WARN));
         assert!(!q.would_enable("reqwest", &Level::WARN));
         assert!(q.would_enable("reqwest", &Level::ERROR));
+    }
+
+    /// What `log` writes to stderr through [`CliFormat`].
+    fn logged(ansi: bool, log: impl FnOnce()) -> String {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(move || writer.clone())
+                .with_ansi(ansi)
+                .event_format(CliFormat {
+                    ansi,
+                    show_target: false,
+                }),
+        );
+        tracing::subscriber::with_default(subscriber, log);
+        let bytes = buffer.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn test_a_message_cannot_forge_a_line() {
+        // As the library logs a responder URL taken from the certificate.
+        let url = "http://x/\r\nerror: bank.example: expired\u{9b}2K\u{202e}";
+        let log = || tracing::warn!("ignoring response from {url}");
+        assert_eq!(
+            logged(false, log),
+            "warning: ignoring response from \
+             http://x/\\r\\nerror: bank.example: expired\\u{9b}2K\\u{202e}\n"
+        );
+        // On a terminal only the label is coloured.
+        assert_eq!(
+            logged(true, log),
+            "\x1b[1;33mwarning\x1b[0m: ignoring response from \
+             http://x/\\r\\nerror: bank.example: expired\\u{9b}2K\\u{202e}\n"
+        );
+    }
+
+    #[test]
+    fn test_multiline_target_keeps_its_layout_only() {
+        // A config error quoting a tab-indented line of a CRLF file.
+        let log =
+            || tracing::error!(target: MULTILINE, "2 | \tx = =\r\n  | \t\t^\n\n run\r\u{1b}[2A");
+        // tracing-subscriber spells ESC itself, before we see it.
+        assert_eq!(
+            logged(false, log),
+            "error: 2 | \tx = =\n  | \t\t^\n\n run\\r\\x1b[2A\n"
+        );
+    }
+
+    #[test]
+    fn test_multiline_target_follows_our_own_level() {
+        assert!(default_filter(0, true).would_enable(MULTILINE, &Level::ERROR));
+        assert!(default_filter(1, false).would_enable(MULTILINE, &Level::INFO));
     }
 
     #[test]

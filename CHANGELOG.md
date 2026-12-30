@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- Certificate names, SANs and URLs were printed with their control characters
+  intact, so a checked host could forge report lines about other hosts, send
+  escape sequences to the terminal, or issue workflow commands in a CI log.
+  They are now escaped (`\n`, `\u{1b}`), together with Unicode bidirectional
+  controls, invisible characters and the `##` that starts a CI command in the
+  middle of a line, in text and summary output (#258) and on stderr (#267).
+  JSON writes them as `\uXXXX` (#275); the parsed values are unchanged. The
+  exit code, the JSON verdicts and the dashboard's terminal were not affected.
+- An issuer name can no longer imitate extra columns in the summary table, or
+  widen every row: it is cut at 64 characters there. Text and JSON output have
+  the full name.
+- A value in the configuration file can no longer start a line of its own in
+  the error that rejects it.
+
 ## [3.2.1] - 2026-12-09
 
 Revocation checking works again over OCSP. From 2.0.2 to 3.2.0 every OCSP

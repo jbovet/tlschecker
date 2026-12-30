@@ -435,6 +435,10 @@ in input order — including hosts that could not be checked:
   exchange may be missing; `null` with `key_exchanges`. TLS 1.2 behind an
   ECDSA-only certificate is always `false`: the certificate's curve must stay
   on offer, so the listing cannot end on a refusal.
+- **Certificate text is exact** once parsed. In the raw document, control,
+  bidirectional and invisible characters, and the first `#` of a `##`, are
+  written as `\uXXXX`, so it is safe to view in a terminal or a CI log. (`jq`
+  writes some of them back as they are.)
 - **Stability:** from `schema_version` 1 on, changes are additive (new keys).
   Renaming, removing or retyping a key bumps the version.
 
@@ -808,6 +812,13 @@ informational messages, `-vv` for debug output, or `-q` to show errors only.
 overrides both. Colours are used only when stderr is a terminal and
 [`NO_COLOR`](https://no-color.org) is not set. In JSON output, the same
 explanation is `error.hint` next to the raw `error.message`.
+
+Names and URLs in a certificate are whatever the server's operator put there.
+Text, summary and stderr output show control, bidirectional and invisible
+characters in them escaped (`\n`, `\u{1b}`), and `##` as `\u{23}#`, so a
+certificate cannot add lines to a report, send escape sequences to your
+terminal or run a CI workflow command. The summary table cuts issuer names at
+64 characters.
 
 ### Configuration File Support
 

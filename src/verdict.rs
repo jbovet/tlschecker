@@ -86,7 +86,8 @@
 //! let assessment = tls.assess(&VerdictPolicy::default());
 //! if assessment.verdict == Verdict::Critical {
 //!     for finding in &assessment.findings {
-//!         println!("{}: {}", finding.code.label(), finding.message);
+//!         // `{:?}`: the message can quote the server's certificate.
+//!         println!("{}: {:?}", finding.code.label(), finding.message);
 //!     }
 //! }
 //! # Ok::<(), tlschecker::TLSError>(())
@@ -332,7 +333,9 @@ pub struct Finding {
     /// Accepted via [`VerdictPolicy::allow`]: still reported, but it no
     /// longer affects the verdict.
     pub allowed: bool,
-    /// Human-readable detail.
+    /// Human-readable detail. It can quote names from the certificate exactly
+    /// as the server sent them, control characters included: escape it (e.g.
+    /// with `{:?}`) before printing it to a terminal or a log.
     pub message: String,
 }
 

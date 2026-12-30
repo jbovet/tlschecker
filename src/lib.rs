@@ -165,6 +165,10 @@ pub enum SecurityWarning {
 impl SecurityWarning {
     /// The human-readable detail every variant carries.
     ///
+    /// It can quote names from the certificate exactly as the server sent
+    /// them, control characters included: escape it (e.g. with `{:?}`) before
+    /// printing it to a terminal or a log.
+    ///
     /// The variant's display label and severity come from
     /// [`verdict::classify`] / [`verdict::FindingCode::label`].
     pub fn message(&self) -> &str {
@@ -289,6 +293,10 @@ pub struct Cipher {
 /// Contains all extracted metadata from a TLS certificate including
 /// validity dates, subject/issuer information, revocation status,
 /// and the certificate chain.
+///
+/// Names, SANs and URLs are kept exactly as the server sent them. They are
+/// untrusted and can hold line breaks and terminal escape sequences: escape
+/// them (e.g. with `{:?}`) before printing them to a terminal or a log.
 #[derive(Serialize, Deserialize, Clone)]
 pub struct CertificateInfo {
     /// The hostname that was checked
