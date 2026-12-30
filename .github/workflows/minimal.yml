@@ -28,12 +28,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Not `stable`: clippy 1.101 rejects code that is on main. Once that is
-      # fixed this can go back to stable, and rustdoc can be checked too.
-      - name: Install Rust (1.100.1)
+      - name: Install Rust (stable)
         run: |
-          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy --no-self-update
-          rustup default 1.100.1
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -44,6 +42,10 @@ jobs:
       # What a library consumer who skips the dashboard compiles.
       - name: clippy (library without the tui feature)
         run: cargo clippy --locked --lib --tests --no-default-features -- -D warnings
+      - name: rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps
 
   # The offline suite on every system a release ships a binary for, so an
   # assumption that holds on only one of them fails the pull request instead

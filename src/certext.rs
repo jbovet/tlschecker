@@ -2,7 +2,7 @@
 //!
 //! The crate exposes `pathlen()`, `subject_key_id()`, etc., but not Key Usage,
 //! Extended Key Usage, or the Certificate Policies OIDs. Those are parsed here
-//! by walking the certificate DER with the shared [`crate::der`] primitives,
+//! by walking the certificate DER with the shared `der` primitives,
 //! the same structural approach as [`crate::sct`]. Everything is **best-effort
 //! and never panics** — malformed or absent structures yield `None`/empty.
 

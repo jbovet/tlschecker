@@ -2086,7 +2086,7 @@ impl TLS {
     /// bounding the connection and its TLS handshake by `timeout`.
     ///
     /// `timeout` is one budget for both: connecting (shared across every
-    /// address the hostname resolves to — see [`connect_first_available`]) and
+    /// address the hostname resolves to, which are tried in turn) and
     /// the whole handshake, however slowly the server answers, so a server
     /// that accepts the TCP connection but never completes the handshake
     /// cannot block the check.
