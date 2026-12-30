@@ -261,6 +261,7 @@ there are none):
 |---|---|---|---|---|
 | Certificate expired | `expired` | Critical | `EXPIRED` | no |
 | Certificate revoked (OCSP/CRL) | `revoked` | Critical | `REVOKED` | no |
+| Intermediate revoked (`--check-revocation`) | `intermediate-revoked` | Critical | `INTERMEDIATE REVOKED` | no |
 | Inside the critical expiry window | `expires-soon` | Critical | `EXPIRES SOON` | no |
 | Inside the warning expiry window | `expires-soon` | Warning | `EXPIRES SOON` | no |
 | Not valid for the checked name | `hostname-mismatch` | Critical | `HOSTNAME MISMATCH` | yes |
@@ -325,7 +326,8 @@ findings that caused it, the counts, and the flag that changes the outcome.
   the run. `never` reports only; hosts that could not be checked still exit 3.
 - `--allow <finding>` — accept one finding (comma-separated or repeated). It is
   still reported, marked `allowed`, but no longer affects the status or the exit
-  code. `expired`, `revoked` and `expires-soon` cannot be allowed: use
+  code. `expired`, `revoked`, `intermediate-revoked` and `expires-soon` cannot
+  be allowed: use
   `--fail-on never` to report them without failing, or `--min-validity` to tune
   the window.
 - `--allow-unreachable` — do not exit 3 for hosts that cannot be reached, as
@@ -391,7 +393,9 @@ in input order — including hosts that could not be checked:
         "urls": { "ocsp": [], "ca_issuers": [], "crl": [] },
         "chain": [ { "subject": "example.com", "issuer": "Example CA",
                      "not_before": "…", "not_after": "…",
-                     "key": { "algorithm": "RSA", "bits": 2048 }, "…": "…" } ],
+                     "key": { "algorithm": "RSA", "bits": 2048 },
+                     "revocation": { "status": "not_checked", "reason": null, "detail": null },
+                     "…": "…" } ],
         "…": "…"
       },
       "grade": null,
@@ -428,7 +432,9 @@ in input order — including hosts that could not be checked:
 - **Timestamps** are RFC 3339 UTC strings with the Unix seconds alongside;
   `chain` lists every certificate the server presented, leaf first, each with
   its own `key` (`null` if it could not be read), so a `weak-key` finding on an
-  intermediate can be traced to its entry.
+  intermediate can be traced to its entry, and its own `revocation`: the
+  leaf's repeats `certificate.revocation`, and a certificate that is not
+  checked, such as a root, is `not_checked`.
 - **`connection.key_exchange`** is the negotiated key exchange (see
   [*Post-quantum key exchange*](#post-quantum-key-exchange)): `method`
   (`ml_kem`, `ecdhe`, `dhe` or `rsa`), `group` as OpenSSL names it (`null` for
@@ -530,6 +536,7 @@ When you enable revocation checking, TLSChecker will:
 1. First check certificate status via OCSP, which provides real-time revocation information
 2. If OCSP doesn't provide a definitive answer, fall back to CRL checking
 3. Report the certificate as revoked if either method indicates revocation
+4. Check the intermediate certificates too, one at a time from the leaf up, CRL first: a CA's CRL is small, and it is downloaded once for every host whose chain has that intermediate. A revoked intermediate makes the host Critical (`intermediate-revoked`). When the chain is trusted, only the intermediates in the path to the trusted root are checked, alongside the leaf, as clients that trust it rely on no other; the root itself, and anything the server sent beyond it, such as a cross-signed copy of the root, is not checked. Otherwise, after the leaf, the issuer that the revocation check takes for each certificate is checked, one per level. Requests for the intermediates start at most 20 seconds after the first one is checked.
 
 An OCSP response or a CRL counts only if it is signed by the certificate's issuer. For a certificate from a trusted CA, that is the issuer in the path to the trusted root; otherwise, the one in the chain the server presented, if it is a CA, so the status of a certificate whose chain is not trusted is only as reliable as that chain.
 
@@ -537,7 +544,9 @@ The revocation status is shown the same way in every output (summary, text, and 
 - **Not revoked**: confirmed by OCSP or CRL
 - **Revoked**: the certificate has been revoked, with how or when when available, e.g. `Revoked (via CRL)`
 - **Unknown**: the status could not be determined. The reason — each OCSP responder and CRL distribution point that failed — is shown in `text` output, in JSON as `certificate.revocation.detail`, and in the dashboard's *Not verified* block
-- **Not checked**: revocation was not requested (the default without the flag; in the dashboard, press `r` to check the selected host)
+- **Not checked**: revocation was not requested (the default without the flag; in the dashboard, press `r` to check the selected host), or, for a certificate in the chain, it is not one that clients rely on: the root, a copy of the leaf, or a certificate outside the path checked (see step 4 above)
+
+Each intermediate's status is listed with it in the chain, in `text` output, in the dashboard's certificate explorer and in JSON as `certificate.chain[].revocation`.
 
 Example with a revoked certificate:
 ```sh

@@ -155,7 +155,8 @@ pub enum OnDemandJob {
 /// The outcome of an [`OnDemandJob`], applied with [`App::finish_check`].
 #[derive(Debug)]
 pub enum OnDemandResult {
-    Revocation(RevocationStatus, Option<String>),
+    /// One result per presented certificate, leaf first.
+    Revocation(Vec<(RevocationStatus, Option<String>)>),
     Ct(Result<CtStatus, TLSError>),
 }
 
@@ -165,8 +166,8 @@ impl OnDemandJob {
     pub fn run(self) -> (usize, OnDemandResult) {
         match self {
             OnDemandJob::Revocation { index, pem, reach } => {
-                let (status, detail) = tlschecker::check_revocation_from_pem(&pem, reach);
-                (index, OnDemandResult::Revocation(status, detail))
+                let results = tlschecker::check_chain_revocation_from_pem(&pem, reach);
+                (index, OnDemandResult::Revocation(results))
             }
             OnDemandJob::Ct { index, sha256 } => (
                 index,
@@ -182,7 +183,7 @@ impl OnDemandJob {
         match kind {
             OnDemand::Revocation => (
                 index,
-                OnDemandResult::Revocation(RevocationStatus::Unknown, Some(reason)),
+                OnDemandResult::Revocation(vec![(RevocationStatus::Unknown, Some(reason))]),
             ),
             OnDemand::Ct => (index, OnDemandResult::Ct(Err(TLSError::Unknown(reason)))),
         }
@@ -346,7 +347,7 @@ impl App {
         self.running.remove(&(index, kind));
         if let Some(Some(HostOutcome::Checked(tls))) = self.slots.get_mut(index) {
             match result {
-                OnDemandResult::Revocation(status, detail) => tls.apply_revocation(status, detail),
+                OnDemandResult::Revocation(results) => tls.apply_chain_revocation(results),
                 OnDemandResult::Ct(lookup) => tls.apply_ct_lookup(lookup),
             }
             let label = self.labels.get(index).map(String::as_str).unwrap_or("");
@@ -917,7 +918,10 @@ mod tests {
 
         app.finish_check(
             0,
-            OnDemandResult::Revocation(RevocationStatus::Revoked("Revoked via CRL".into()), None),
+            OnDemandResult::Revocation(vec![(
+                RevocationStatus::Revoked("Revoked via CRL".into()),
+                None,
+            )]),
         );
 
         assert!(!app.is_running(0, OnDemand::Revocation));
@@ -980,11 +984,16 @@ mod tests {
     fn test_failed_job_result_is_unknown_with_reason() {
         let (index, result) = OnDemandJob::failed(3, OnDemand::Revocation, "boom");
         assert_eq!(index, 3);
-        assert!(matches!(
-            result,
-            OnDemandResult::Revocation(RevocationStatus::Unknown, Some(ref r))
-                if r == "internal error while checking: boom"
-        ));
+        let OnDemandResult::Revocation(results) = result else {
+            panic!("a revocation result");
+        };
+        assert_eq!(
+            results,
+            vec![(
+                RevocationStatus::Unknown,
+                Some("internal error while checking: boom".to_string())
+            )]
+        );
     }
 
     fn mismatch_tls() -> TLS {

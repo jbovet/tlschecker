@@ -337,12 +337,20 @@ mod tests {
             .expect("the worker reports back");
 
         assert_eq!(index, 7);
-        assert!(matches!(
-            result,
-            OnDemandResult::Revocation(tlschecker::RevocationStatus::Unknown, Some(ref d))
-                if d == "OCSP: certificate lists no OCSP responder; \
-                         CRL: certificate lists no CRL distribution point"
-        ));
+        let OnDemandResult::Revocation(results) = result else {
+            panic!("a revocation result");
+        };
+        assert_eq!(
+            results,
+            vec![(
+                tlschecker::RevocationStatus::Unknown,
+                Some(
+                    "OCSP: certificate lists no OCSP responder; \
+                     CRL: certificate lists no CRL distribution point"
+                        .to_string()
+                )
+            )]
+        );
     }
 
     #[test]
