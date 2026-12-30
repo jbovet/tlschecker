@@ -34,6 +34,9 @@ url = "2.5.8"
 # (punycode) hostname conversion.
 idna = "1.1.0"
 reqwest = { version = "0.13.5", features = ["blocking", "json"] }
+# Already in the dependency tree via `reqwest`; used directly to control the
+# timing of OCSP and CRL downloads.
+tokio = { version = "1.54.1", features = ["net", "rt", "time"] }
 toml = "1.2.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"

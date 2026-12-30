@@ -547,6 +547,14 @@ Example with a revoked certificate:
 
 Note: Revocation checking requires network connections to OCSP responders and CRL distribution points, which adds some latency to the checks.
 
+The URLs come from the certificate, so what they can cost is limited:
+
+- Each request gets 10 seconds, response included. A CRL larger than 512 KiB may take longer, as long as it keeps arriving at 2 Mbit/s or more.
+- Up to 4 OCSP responders and 4 CRL distribution points are queried per certificate, and for each kind no request starts after 20 seconds. URLs that are not HTTP (private CAs often list an LDAP one) are skipped and do not count.
+- A CRL is refused above 16 MiB, or when parsing it could take more than 128 MiB of memory; an OCSP response is refused above 32 KiB.
+
+A check that hits a limit reads `Unknown`, with the reason, like any other that could not be completed.
+
 #### Prometheus Integration with Revocation Metrics
 
 When using Prometheus integration, the revocation status is included in the metrics:
@@ -619,7 +627,7 @@ Hosts are checked 32 at a time by default. Use `--concurrency` to change that (1
 
 A check spends its time waiting on the network, not the CPU, so the default does not depend on the machine's cores: a container limited to a single CPU checks as many hosts at once as a large server. Raise it for large host lists; lower it to go easy on a shared network or on many hosts behind a single address.
 
-With `--check-revocation`, hosts whose certificates name the same CRL distribution point share one download of it, and a download is refused above 32 MiB (256 KiB for an OCSP response), so checking many hosts at once does not multiply memory use.
+With `--check-revocation`, hosts whose certificates name the same CRL distribution point share one download of it, and all checks share one memory allowance for CRLs (192 MiB with the default `--concurrency`, downloads included), so checking many hosts at once does not multiply memory use.
 
 Hostnames that resolve to several addresses (an A and a AAAA record, or a pool of load-balanced servers) are tried **in resolution order until one accepts**, so a host that is up on one of its addresses is not reported as unreachable just because the first address it resolves to is not. This matters most on IPv4-only networks whose resolver still returns AAAA records.
 

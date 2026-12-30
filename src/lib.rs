@@ -30,8 +30,10 @@ pub mod certext;
 pub mod ct;
 mod deadline;
 mod der;
+mod fetch;
 pub mod grading;
 pub mod kex;
+mod memory;
 pub mod probe;
 pub mod sct;
 pub mod verdict;
@@ -55,7 +57,7 @@ pub fn rfc3339_from_unix(secs: i64) -> String {
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use openssl::asn1::{Asn1Time, Asn1TimeRef};
@@ -67,6 +69,8 @@ use openssl::x509::{CrlStatus, ReasonCode, X509Crl, X509NameEntries, X509Ref, X5
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, instrument, warn};
+
+use memory::{Allowance, Share};
 
 /// Default timeout for TLS connection attempts (30 seconds).
 ///
@@ -1298,7 +1302,8 @@ fn build_grading_input(
 /// If the OCSP response is not valid, it returns Unknown.
 #[instrument(skip(cert, chain))]
 pub fn check_ocsp_status(cert: &X509, chain: &[X509]) -> Result<RevocationStatus, TLSError> {
-    Ok(ocsp_revocation(cert, chain).unwrap_or(RevocationStatus::Unknown))
+    let budget = RevocationBudget::default();
+    Ok(ocsp_revocation(cert, chain, &budget).unwrap_or(RevocationStatus::Unknown))
 }
 
 /// Combined revocation checking function that tries both OCSP and CRL
@@ -1309,7 +1314,8 @@ pub fn check_revocation_status(cert: &X509, chain: &[X509]) -> Result<Revocation
 
 #[instrument(skip(cert, chain))]
 pub fn check_crl_status(cert: &X509, chain: &[X509]) -> Result<RevocationStatus, TLSError> {
-    Ok(crl_revocation(cert, chain).unwrap_or(RevocationStatus::Unknown))
+    let budget = RevocationBudget::default();
+    Ok(crl_revocation(cert, chain, &budget).unwrap_or(RevocationStatus::Unknown))
 }
 
 /// Checks revocation for a chain given as PEM, leaf first — the form
@@ -1336,15 +1342,82 @@ fn revocation_status_with_detail(
     cert: &X509,
     chain: &[X509],
 ) -> (RevocationStatus, Option<String>) {
-    match ocsp_revocation(cert, chain) {
+    let budget = RevocationBudget::default();
+    match ocsp_revocation(cert, chain, &budget) {
         Ok(status) => (status, None),
-        Err(ocsp) => match crl_revocation(cert, chain) {
+        Err(ocsp) => match crl_revocation(cert, chain, &budget) {
             Ok(status) => (status, None),
             Err(crl) => (
                 RevocationStatus::Unknown,
                 Some(format!("OCSP: {ocsp}; CRL: {crl}")),
             ),
         },
+    }
+}
+
+/// What checking one certificate's revocation may cost, for OCSP and for CRLs
+/// each: responders that do not answer must not use up the time for the CRL.
+///
+/// The URLs to query come from the certificate, so without these limits a
+/// server could hold up the whole run with a certificate that lists many, or
+/// one that answers slowly (#264, #266).
+struct RevocationBudget {
+    /// Time for one request (see [`fetch::fetch`] for large CRLs).
+    request: Duration,
+    /// URLs queried at most. Certificates list one or two.
+    urls: usize,
+    /// How long after the first request the last one may start. A request is
+    /// not cut short here: a CRL download is shared, and must not fail for
+    /// every other certificate that needs it because this one is running late.
+    time: Duration,
+}
+
+impl Default for RevocationBudget {
+    fn default() -> Self {
+        RevocationBudget {
+            request: Duration::from_secs(10),
+            urls: 4,
+            time: Duration::from_secs(20),
+        }
+    }
+}
+
+impl RevocationBudget {
+    /// Asks each of `urls` in turn until one gives a definitive status. `Err`
+    /// is why none did, with each failure prefixed by its URL.
+    fn first_answer(
+        &self,
+        urls: &[String],
+        mut query: impl FnMut(&str) -> Result<RevocationStatus, String>,
+    ) -> Result<RevocationStatus, String> {
+        let is_http = |url: &str| {
+            reqwest::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+        };
+        let deadline = Instant::now() + self.time;
+        let mut failures = Vec::new();
+        let mut queried = 0;
+        for (index, url) in urls.iter().enumerate() {
+            // Private CAs often list an LDAP URL first: it costs nothing.
+            if !is_http(url) {
+                failures.push(format!("{url}: not an HTTP URL"));
+                continue;
+            }
+            let left = urls.len() - index;
+            if queried == self.urls {
+                failures.push(format!("{left} more not tried (limit: {})", self.urls));
+                break;
+            }
+            if Instant::now() >= deadline {
+                failures.push(format!("{left} more not tried (out of time)"));
+                break;
+            }
+            queried += 1;
+            match query(url) {
+                Ok(status) => return Ok(status),
+                Err(reason) => failures.push(format!("{url}: {reason}")),
+            }
+        }
+        Err(failures.join("; "))
     }
 }
 
@@ -1387,7 +1460,11 @@ fn revocation_issuer<'a>(cert: &X509, chain: &'a [X509]) -> Result<&'a X509, Str
 /// `Ok` is a definitive `Good` or `Revoked`. `Err` is why no responder gave
 /// one — including a responder answering "unknown" — with each responder's
 /// failure prefixed by its URL.
-fn ocsp_revocation(cert: &X509, chain: &[X509]) -> Result<RevocationStatus, String> {
+fn ocsp_revocation(
+    cert: &X509,
+    chain: &[X509],
+    budget: &RevocationBudget,
+) -> Result<RevocationStatus, String> {
     use openssl::hash::MessageDigest;
     use openssl::ocsp::{OcspCertId, OcspRequest};
 
@@ -1404,18 +1481,13 @@ fn ocsp_revocation(cert: &X509, chain: &[X509]) -> Result<RevocationStatus, Stri
         })
         .map_err(|e| format!("could not build the OCSP request: {e}"))?;
 
-    let mut failures = Vec::new();
-    for responder in responders.iter() {
-        let Ok(url) = std::str::from_utf8(responder.as_ref()) else {
-            failures.push("responder URL is not valid UTF-8".to_string());
-            continue;
-        };
-        match query_ocsp_responder(url, &request, cert, issuer, chain) {
-            Ok(status) => return Ok(status),
-            Err(reason) => failures.push(format!("{url}: {reason}")),
-        }
-    }
-    Err(failures.join("; "))
+    let urls: Vec<String> = responders
+        .iter()
+        .map(|url| String::from_utf8_lossy(url.as_ref()).into_owned())
+        .collect();
+    budget.first_answer(&urls, |url| {
+        query_ocsp_responder(url, &request, cert, issuer, chain, budget.request)
+    })
 }
 
 /// Asks one OCSP responder about `cert`. `Ok` is a definitive `Good` or
@@ -1426,22 +1498,15 @@ fn query_ocsp_responder(
     cert: &X509,
     issuer: &X509,
     chain: &[X509],
+    timeout: Duration,
 ) -> Result<RevocationStatus, String> {
-    let response = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .and_then(|client| {
-            client
-                .post(url)
-                .header("Content-Type", "application/ocsp-request")
-                .body(request.to_vec())
-                .send()
-        })
-        .map_err(|e| format!("request failed: {}", error_chain(&e.without_url())))?;
-    if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
-    }
-    let body = read_body_limited(response, MAX_OCSP_RESPONSE_BYTES)?;
+    let request = |client: &reqwest::Client| {
+        client
+            .post(url)
+            .header("Content-Type", "application/ocsp-request")
+            .body(request.to_vec())
+    };
+    let body = fetch::fetch(request, timeout, MAX_OCSP_RESPONSE_BYTES, |_| Ok(()))?;
     ocsp_status_from_der(&body, url, cert, issuer, chain)
 }
 
@@ -1548,7 +1613,11 @@ fn ocsp_response_status_name(status: openssl::ocsp::OcspResponseStatus) -> Strin
 ///
 /// `Ok` is a definitive `Good` or `Revoked`. `Err` is why no CRL gave one,
 /// with each distribution point's failure prefixed by its URL.
-fn crl_revocation(cert: &X509, chain: &[X509]) -> Result<RevocationStatus, String> {
+fn crl_revocation(
+    cert: &X509,
+    chain: &[X509],
+    budget: &RevocationBudget,
+) -> Result<RevocationStatus, String> {
     let issuer = revocation_issuer(cert, chain)?;
     // Same helper the reported `crl_urls` come from, so what we display is
     // what we fetch.
@@ -1557,33 +1626,42 @@ fn crl_revocation(cert: &X509, chain: &[X509]) -> Result<RevocationStatus, Strin
         return Err("certificate lists no CRL distribution point".to_string());
     }
 
-    let mut failures = Vec::new();
-    for url in &urls {
-        match crl_status_from(url, cert, issuer) {
-            Ok(status) => return Ok(status),
-            Err(reason) => failures.push(format!("{url}: {reason}")),
-        }
-    }
-    Err(failures.join("; "))
+    // A server can present any certificate, but not one from a trusted CA
+    // that names a CRL of its choosing.
+    let trusted = matches!(validate_trust(cert, chain), TrustStatus::Trusted);
+    budget.first_answer(&urls, |url| {
+        crl_status_from(url, trusted, cert, issuer, budget.request)
+    })
 }
 
 /// Looks `cert` up in the CRL at `url` (downloaded once and shared — see
 /// [`cached_crl`]). `Ok` is a definitive `Good` or `Revoked`; `Err` is why
 /// this CRL could not be used.
-fn crl_status_from(url: &str, cert: &X509, issuer: &X509) -> Result<RevocationStatus, String> {
-    let crl = cached_crl(url)?;
+fn crl_status_from(
+    url: &str,
+    trusted: bool,
+    cert: &X509,
+    issuer: &X509,
+    timeout: Duration,
+) -> Result<RevocationStatus, String> {
+    let shared = cached_crl(url, trusted, timeout)?;
+    let crl = &shared.crl;
 
     // Signature and freshness are checked on every use, not once per
     // download: the cache is keyed by URL, and each certificate brings its
     // own issuer to verify against.
-    if !is_crl_signed_by(&crl, issuer) {
+    let signed = {
+        let _turn = shared.verifying.lock();
+        is_crl_signed_by(crl, issuer)
+    };
+    if !signed {
         warn!("CRL from {url} is not signed by the certificate's issuer; ignoring it");
         return Err("CRL is not signed by the certificate's issuer".to_string());
     }
     // Reject stale CRLs: a correctly-signed but expired CRL (nextUpdate in
     // the past) may predate a revocation, so trusting it could mask a
     // revoked certificate — e.g. an on-path attacker replaying an old CRL.
-    if !is_crl_fresh(&crl, url) {
+    if !is_crl_fresh(crl, url) {
         return Err("CRL is stale (nextUpdate is in the past)".to_string());
     }
 
@@ -1599,13 +1677,26 @@ fn crl_status_from(url: &str, cert: &X509, issuer: &X509) -> Result<RevocationSt
     }
 }
 
-/// Largest CRL accepted. Real ones run from tens of KB to tens of MB; the URL
-/// comes from the certificate under inspection, so without a bound a hostile
-/// or broken distribution point could exhaust memory.
-const MAX_CRL_BYTES: u64 = 32 * 1024 * 1024;
+/// Largest CRL accepted. Real ones run from a few hundred bytes to about 10
+/// MB.
+const MAX_CRL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Memory for parsed CRLs, in use or cached, across all checks (see
+/// [`memory`]). Room for one CRL of [`MAX_CRL_BYTES`] with ordinary entries.
+/// With the downloads (see [`CrlCache`]) and [`fetch::FREE_BYTES`] for each of
+/// 32 checks, CRLs take 192 MiB at most.
+const MAX_CRL_MEMORY: usize = 128 * 1024 * 1024;
+
+/// How long a check waits for other checks to be done with their CRLs when
+/// there is no memory left for its own. They only need it for moments.
+const CRL_MEMORY_WAIT: Duration = Duration::from_secs(30);
+
+/// Why a CRL failed when that time was not enough. It says nothing about the
+/// CRL, so it is not remembered like other failures.
+const CRL_MEMORY_BUSY: &str = "timed out waiting for memory that other CRLs are using";
 
 /// Largest OCSP response accepted (real ones are a few KB).
-const MAX_OCSP_RESPONSE_BYTES: u64 = 256 * 1024;
+const MAX_OCSP_RESPONSE_BYTES: usize = 32 * 1024;
 
 /// How long a downloaded CRL is reused. Freshness is still checked on every
 /// use ([`is_crl_fresh`]); this only bounds how long a long-running process
@@ -1617,31 +1708,41 @@ const CRL_CACHE_TTL: Duration = Duration::from_secs(3600);
 /// transient failure doesn't stick.
 const CRL_FAILURE_TTL: Duration = Duration::from_secs(60);
 
-/// Downloaded CRLs kept at most, by count and by total size. A parsed CRL
-/// takes several times its encoded size in memory, and a fleet on a CA that
-/// shards its CRLs (Let's Encrypt, Google) touches many distinct ones.
+/// Downloaded CRLs kept at most. A fleet on a CA that shards its CRLs (Let's
+/// Encrypt, Google) touches many distinct ones.
 const CRL_CACHE_MAX_ENTRIES: usize = 16;
-const CRL_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// A parsed CRL and the memory set aside for it, which is given back when the
+/// last check using it is done and the cache has dropped it.
+struct SharedCrl {
+    crl: X509Crl,
+    /// Held while checking the signature: OpenSSL encodes the whole CRL again
+    /// for it, and the memory set aside has room for one such copy.
+    verifying: Mutex<()>,
+    _memory: Share,
+}
 
 /// One URL's download: the parsed CRL shared by every check that needs it,
 /// or why it could not be fetched.
 struct CachedCrl {
-    crl: Result<Arc<X509Crl>, String>,
-    /// Encoded size, counted against [`CRL_CACHE_MAX_BYTES`].
-    size: usize,
+    crl: Result<Arc<SharedCrl>, String>,
     fetched: Instant,
 }
 
 impl CachedCrl {
     fn expired(&self) -> bool {
-        let ttl = if self.crl.is_ok() {
-            CRL_CACHE_TTL
-        } else {
-            CRL_FAILURE_TTL
+        let ttl = match &self.crl {
+            Ok(_) => CRL_CACHE_TTL,
+            Err(reason) if reason == CRL_MEMORY_BUSY => Duration::ZERO,
+            Err(_) => CRL_FAILURE_TTL,
         };
-        self.fetched.elapsed() > ttl
+        self.fetched.elapsed() >= ttl
     }
 }
+
+/// Whether the CRL is for a certificate from a trusted CA, and its URL. Apart,
+/// so that nobody waits for a download with less memory than their own.
+type CrlKey = (bool, String);
 
 struct CrlCacheEntry {
     /// Filled once by whichever check asks first; the others block on it.
@@ -1657,17 +1758,28 @@ struct CrlCacheEntry {
 /// starting its own. The map lock is only held to find the entry, never
 /// during the download.
 struct CrlCache {
-    entries: Mutex<HashMap<String, CrlCacheEntry>>,
+    entries: Mutex<HashMap<CrlKey, CrlCacheEntry>>,
     max_entries: usize,
-    max_bytes: usize,
+    /// Largest CRL accepted, in encoded bytes.
+    max_size: usize,
+    /// Memory for downloads larger than [`fetch::FREE_BYTES`]. Those for
+    /// certificates from a trusted CA have their own, two of the largest at a
+    /// time, so that no other server can use it up by sending slowly.
+    trusted_downloads: Arc<Allowance>,
+    downloads: Arc<Allowance>,
+    /// Memory for parsed CRLs, cached ones included.
+    memory: Arc<Allowance>,
 }
 
 impl CrlCache {
-    fn new(max_entries: usize, max_bytes: usize) -> Self {
+    fn new(max_entries: usize, max_size: usize, max_memory: usize) -> Self {
         CrlCache {
             entries: Mutex::default(),
             max_entries,
-            max_bytes,
+            max_size,
+            trusted_downloads: Allowance::new(2 * max_size),
+            downloads: Allowance::new(max_size),
+            memory: Allowance::new(max_memory),
         }
     }
 
@@ -1676,131 +1788,144 @@ impl CrlCache {
     fn get(
         &self,
         url: &str,
-        fetch: impl FnOnce(&str) -> Result<(X509Crl, usize), String>,
-    ) -> Result<Arc<X509Crl>, String> {
+        trusted: bool,
+        fetch: impl FnOnce(&str) -> Result<SharedCrl, String>,
+    ) -> Result<Arc<SharedCrl>, String> {
+        let key = (trusted, url.to_string());
         let cell = {
-            let mut entries = self
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut entries = self.lock_entries();
             if entries
-                .get(url)
+                .get(&key)
                 .and_then(|entry| entry.cell.get())
                 .is_some_and(CachedCrl::expired)
             {
-                entries.remove(url);
+                entries.remove(&key);
             }
             let now = Instant::now();
-            let entry = entries
-                .entry(url.to_string())
-                .or_insert_with(|| CrlCacheEntry {
-                    cell: Arc::default(),
-                    last_used: now,
-                });
+            let entry = entries.entry(key.clone()).or_insert_with(|| CrlCacheEntry {
+                cell: Arc::default(),
+                last_used: now,
+            });
             entry.last_used = now;
             let cell = Arc::clone(&entry.cell);
-            self.evict(&mut entries, url);
+            let finished = |entries: &HashMap<CrlKey, CrlCacheEntry>| {
+                entries.values().filter(|e| e.cell.get().is_some()).count()
+            };
+            while finished(&entries) > self.max_entries
+                && Self::evict_oldest(&mut entries, |other, _| *other != key)
+            {}
             cell
         };
-        cell.get_or_init(|| {
-            let (crl, size) = match fetch(url) {
-                Ok((crl, size)) => (Ok(Arc::new(crl)), size),
-                Err(reason) => (Err(reason), 0),
-            };
-            CachedCrl {
-                crl,
-                size,
-                fetched: Instant::now(),
-            }
+        cell.get_or_init(|| CachedCrl {
+            crl: fetch(url).map(Arc::new),
+            fetched: Instant::now(),
         })
         .crl
         .clone()
     }
 
-    /// Drops least-recently-used finished downloads until the cache is within
-    /// its bounds. Downloads in progress, and `keep` (the one just
-    /// requested), are never evicted; a check already holding an evicted CRL
-    /// keeps its own reference.
-    fn evict(&self, entries: &mut HashMap<String, CrlCacheEntry>, keep: &str) {
-        loop {
-            let finished = || {
-                entries
-                    .iter()
-                    .filter_map(|(url, entry)| entry.cell.get().map(|c| (url, entry, c)))
-            };
-            let count = finished().count();
-            let bytes: usize = finished().map(|(_, _, c)| c.size).sum();
-            if count <= self.max_entries && bytes <= self.max_bytes {
-                return;
+    fn lock_entries(&self) -> MutexGuard<'_, HashMap<CrlKey, CrlCacheEntry>> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Parses a downloaded CRL once there is memory for it, dropping cached
+    /// ones to make room.
+    fn parse(&self, body: Vec<u8>) -> Result<SharedCrl, String> {
+        let not_a_crl = || "response is not a CRL".to_string();
+        // DER is what RFC 5280 distribution points serve; accept PEM too.
+        let (der, size) = match memory::parsed_size(&body) {
+            Some(size) => (body, size),
+            None => {
+                let der = memory::crl_from_pem(body).ok_or_else(not_a_crl)?;
+                let size = memory::parsed_size(&der).ok_or_else(not_a_crl)?;
+                (der, size)
             }
-            let Some(oldest) = finished()
-                .filter(|(url, _, _)| url.as_str() != keep)
-                .min_by_key(|(_, entry, _)| entry.last_used)
-                .map(|(url, _, _)| url.clone())
-            else {
-                return;
-            };
-            entries.remove(&oldest);
+        };
+        if size > self.memory.total() {
+            return Err(format!(
+                "CRL would take more than {} of memory",
+                fetch::format_bytes(self.memory.total())
+            ));
         }
+        let deadline = Instant::now() + CRL_MEMORY_WAIT;
+        let memory = loop {
+            // In short waits: a download that finishes meanwhile gives
+            // nothing back, but can be dropped from the cache.
+            if let Some(share) = self.memory.take(size, Duration::from_millis(50)) {
+                break share;
+            }
+            if Instant::now() >= deadline {
+                return Err(CRL_MEMORY_BUSY.to_string());
+            }
+            // Dropping a failure, or a CRL that a check is using, would give
+            // nothing back.
+            Self::evict_oldest(
+                &mut self.lock_entries(),
+                |_, cached| matches!(&cached.crl, Ok(crl) if Arc::strong_count(crl) == 1),
+            );
+        };
+        let crl = X509Crl::from_der(&der).map_err(|_| not_a_crl())?;
+        Ok(SharedCrl {
+            crl,
+            verifying: Mutex::default(),
+            _memory: memory,
+        })
+    }
+
+    /// Drops the least recently used finished download that `may_drop`
+    /// accepts, and returns whether there was one. Downloads in progress are
+    /// never dropped, and a check already holding a dropped CRL keeps its own
+    /// reference.
+    fn evict_oldest(
+        entries: &mut HashMap<CrlKey, CrlCacheEntry>,
+        may_drop: impl Fn(&CrlKey, &CachedCrl) -> bool,
+    ) -> bool {
+        let oldest = entries
+            .iter()
+            .filter(|(key, entry)| entry.cell.get().is_some_and(|c| may_drop(key, c)))
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(key, _)| key.clone());
+        oldest.is_some_and(|key| entries.remove(&key).is_some())
     }
 }
 
 /// The CRL at `url`, through the process-wide [`CrlCache`].
-fn cached_crl(url: &str) -> Result<Arc<X509Crl>, String> {
+fn cached_crl(url: &str, trusted: bool, timeout: Duration) -> Result<Arc<SharedCrl>, String> {
     static CACHE: OnceLock<CrlCache> = OnceLock::new();
-    CACHE
-        .get_or_init(|| CrlCache::new(CRL_CACHE_MAX_ENTRIES, CRL_CACHE_MAX_BYTES))
-        .get(url, |url| fetch_crl(url, MAX_CRL_BYTES))
+    let cache =
+        CACHE.get_or_init(|| CrlCache::new(CRL_CACHE_MAX_ENTRIES, MAX_CRL_BYTES, MAX_CRL_MEMORY));
+    cache.get(url, trusted, |url| fetch_crl(url, trusted, cache, timeout))
 }
 
-/// Downloads and parses one CRL (at most `limit` bytes), returning it with
-/// its encoded size.
-fn fetch_crl(url: &str, limit: u64) -> Result<(X509Crl, usize), String> {
-    let response = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .build()
-        .and_then(|client| client.get(url).send())
-        .map_err(|e| format!("request failed: {}", error_chain(&e.without_url())))?;
-    if !response.status().is_success() {
-        return Err(format!("HTTP {}", response.status()));
-    }
-    let body = read_body_limited(response, limit)?;
-
-    // DER is what RFC 5280 distribution points serve; accept PEM too.
-    let crl = X509Crl::from_der(&body)
-        .or_else(|_| X509Crl::from_pem(&body))
-        .map_err(|_| "response is not a CRL".to_string())?;
-    Ok((crl, body.len()))
-}
-
-/// Reads a response body, failing once it exceeds `limit` bytes — checked
-/// against Content-Length up front, and enforced while reading since that
-/// header can be absent or wrong.
-fn read_body_limited(response: reqwest::blocking::Response, limit: u64) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-
-    let too_large = || format!("response exceeds the {} limit", format_bytes(limit));
-    if response.content_length().is_some_and(|len| len > limit) {
-        return Err(too_large());
-    }
-    let mut body = Vec::new();
-    response
-        .take(limit + 1)
-        .read_to_end(&mut body)
-        .map_err(|e| format!("could not read the response: {}", error_chain(&e)))?;
-    if body.len() as u64 > limit {
-        return Err(too_large());
-    }
-    Ok(body)
-}
-
-/// `32 MiB` / `256 KiB` / `100 bytes`, for limit messages.
-fn format_bytes(n: u64) -> String {
-    match n {
-        n if n >= 1024 * 1024 && n % (1024 * 1024) == 0 => format!("{} MiB", n / (1024 * 1024)),
-        n if n >= 1024 && n % 1024 == 0 => format!("{} KiB", n / 1024),
-        n => format!("{n} bytes"),
-    }
+/// Downloads one CRL and parses it, within the limits of `cache`. `timeout`
+/// is as for [`fetch::fetch`].
+fn fetch_crl(
+    url: &str,
+    trusted: bool,
+    cache: &CrlCache,
+    timeout: Duration,
+) -> Result<SharedCrl, String> {
+    let downloads = match trusted {
+        true => &cache.trusted_downloads,
+        false => &cache.downloads,
+    };
+    // Given back once the CRL is parsed.
+    let mut _share = None;
+    let body = fetch::fetch(
+        |client| client.get(url),
+        timeout,
+        cache.max_size,
+        |size| {
+            _share = downloads.take(size, CRL_MEMORY_WAIT);
+            match _share {
+                Some(_) => Ok(()),
+                None => Err(CRL_MEMORY_BUSY.to_string()),
+            }
+        },
+    )?;
+    cache.parse(body)
 }
 
 /// Renders an error followed by its `source()` chain (`a: b: c`).
@@ -3844,17 +3969,25 @@ mod tests {
 
     /// Wraps URIs into a DER `CRLDistributionPoints` value:
     /// `SEQUENCE OF DistributionPoint { [0] { [0] { [6] IA5String } } }`.
-    /// Only short (<128 byte) elements are emitted, which every test URL is.
     fn crl_dp_der(urls: &[&str]) -> Vec<u8> {
-        let mut dps = Vec::new();
-        for url in urls {
-            let name = [&[0x86, url.len() as u8], url.as_bytes()].concat();
-            let full_name = [&[0xA0, name.len() as u8], name.as_slice()].concat();
-            let dpn = [&[0xA0, full_name.len() as u8], full_name.as_slice()].concat();
-            dps.extend([0x30, dpn.len() as u8]);
-            dps.extend(dpn);
-        }
-        [&[0x30, dps.len() as u8], dps.as_slice()].concat()
+        use crate::memory::tests::tlv;
+        let point = |url: &&str| {
+            let full_name = tlv(0xA0, &tlv(0x86, url.as_bytes()));
+            tlv(0x30, &tlv(0xA0, &full_name))
+        };
+        tlv(0x30, &urls.iter().flat_map(point).collect::<Vec<u8>>())
+    }
+
+    /// The same for a DER `AuthorityInfoAccess` value naming OCSP responders:
+    /// `SEQUENCE OF AccessDescription { id-ad-ocsp, [6] IA5String }`.
+    fn ocsp_aia_der(urls: &[&str]) -> Vec<u8> {
+        use crate::memory::tests::tlv;
+        let id_ad_ocsp = tlv(6, &[0x2b, 6, 1, 5, 5, 7, 0x30, 1]);
+        let access = |url: &&str| {
+            let responder = tlv(0x86, url.as_bytes());
+            tlv(0x30, &[&id_ad_ocsp[..], &responder].concat())
+        };
+        tlv(0x30, &urls.iter().flat_map(access).collect::<Vec<u8>>())
     }
 
     /// Builds a self-signed cert carrying a CRL Distribution Points extension
@@ -6332,6 +6465,16 @@ mod tests {
 
     /// A CA-issued leaf whose CRL Distribution Point is `url`.
     fn make_test_leaf_with_crl_dp(ca_cert: &X509, ca_key: &PKey<Private>, url: &str) -> X509 {
+        make_test_leaf_with_extension(ca_cert, ca_key, "2.5.29.31", &crl_dp_der(&[url]))
+    }
+
+    /// A CA-issued leaf with one extension, given its OID and DER value.
+    fn make_test_leaf_with_extension(
+        ca_cert: &X509,
+        ca_key: &PKey<Private>,
+        oid: &str,
+        value: &[u8],
+    ) -> X509 {
         use openssl::asn1::{Asn1Object, Asn1OctetString};
         use openssl::x509::X509Extension;
 
@@ -6356,8 +6499,8 @@ mod tests {
         builder
             .set_not_after(&Asn1Time::days_from_now(30).unwrap())
             .unwrap();
-        let obj = Asn1Object::from_str("2.5.29.31").unwrap();
-        let value = Asn1OctetString::new_from_bytes(&crl_dp_der(&[url])).unwrap();
+        let obj = Asn1Object::from_str(oid).unwrap();
+        let value = Asn1OctetString::new_from_bytes(value).unwrap();
         builder
             .append_extension(X509Extension::new_from_der(&obj, false, &value).unwrap())
             .unwrap();
@@ -6373,7 +6516,7 @@ mod tests {
     #[test]
     fn test_crl_cache_downloads_once_for_concurrent_callers() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let cache = crate::CrlCache::new(16, 16 << 20);
+        let cache = crate::CrlCache::new(16, 1 << 20, 16 << 20);
         let der = test_crl_der();
         let downloads = AtomicUsize::new(0);
 
@@ -6381,11 +6524,11 @@ mod tests {
             let handles: Vec<_> = (0..8)
                 .map(|_| {
                     s.spawn(|| {
-                        cache.get("http://ca.example/shared.crl", |_| {
+                        cache.get("http://ca.example/shared.crl", false, |_| {
                             downloads.fetch_add(1, Ordering::SeqCst);
                             // Slow enough that every caller arrives mid-download.
                             std::thread::sleep(Duration::from_millis(150));
-                            Ok((openssl::x509::X509Crl::from_der(&der).unwrap(), der.len()))
+                            cache.parse(der.clone())
                         })
                     })
                 })
@@ -6400,27 +6543,27 @@ mod tests {
     #[test]
     fn test_crl_cache_reuses_downloads_and_remembers_failures() {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        let cache = crate::CrlCache::new(16, 16 << 20);
+        let cache = crate::CrlCache::new(16, 1 << 20, 16 << 20);
         let der = test_crl_der();
         let downloads = AtomicUsize::new(0);
         let ok = |_: &str| {
             downloads.fetch_add(1, Ordering::SeqCst);
-            Ok((openssl::x509::X509Crl::from_der(&der).unwrap(), der.len()))
+            cache.parse(der.clone())
         };
         let failing = |_: &str| {
             downloads.fetch_add(1, Ordering::SeqCst);
             Err("request failed: operation timed out".to_string())
         };
 
-        assert!(cache.get("http://ok.example/a.crl", ok).is_ok());
-        assert!(cache.get("http://ok.example/a.crl", ok).is_ok());
+        assert!(cache.get("http://ok.example/a.crl", false, ok).is_ok());
+        assert!(cache.get("http://ok.example/a.crl", false, ok).is_ok());
         assert_eq!(downloads.load(Ordering::SeqCst), 1);
 
         // A hung distribution point costs its timeout once, not once per host.
         for _ in 0..2 {
             assert_eq!(
                 cache
-                    .get("http://dead.example/a.crl", failing)
+                    .get("http://dead.example/a.crl", false, failing)
                     .err()
                     .as_deref(),
                 Some("request failed: operation timed out")
@@ -6434,39 +6577,69 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let der = test_crl_der();
         let downloads = AtomicUsize::new(0);
-        let fetch = |_: &str| {
-            downloads.fetch_add(1, Ordering::SeqCst);
-            Ok((openssl::x509::X509Crl::from_der(&der).unwrap(), der.len()))
+        // `cache.get`, as a check would call it.
+        let get = |cache: &crate::CrlCache, url: &str| {
+            cache.get(url, false, |_| {
+                downloads.fetch_add(1, Ordering::SeqCst);
+                cache.parse(der.clone())
+            })
         };
         let count = || downloads.load(Ordering::SeqCst);
 
         // By count: room for two.
-        let cache = crate::CrlCache::new(2, usize::MAX);
-        cache.get("a", fetch).unwrap();
-        cache.get("b", fetch).unwrap();
-        cache.get("a", fetch).unwrap(); // hit; `a` is now the most recent
-        cache.get("c", fetch).unwrap(); // over the bound once `c` is in
+        let cache = crate::CrlCache::new(2, 1 << 20, 16 << 20);
+        get(&cache, "a").unwrap();
+        get(&cache, "b").unwrap();
+        get(&cache, "a").unwrap(); // hit; `a` is now the most recent
+        get(&cache, "c").unwrap(); // over the bound once `c` is in
         assert_eq!(count(), 3);
-        cache.get("a", fetch).unwrap(); // still cached — `b` was the oldest
+        get(&cache, "a").unwrap(); // still cached — `b` was the oldest
         assert_eq!(count(), 3);
-        cache.get("b", fetch).unwrap(); // evicted, so downloaded again
+        get(&cache, "b").unwrap(); // evicted, so downloaded again
         assert_eq!(count(), 4);
 
-        // By size: room for one CRL's bytes.
+        // By memory: room for one parsed CRL. Failures take none, so they
+        // are kept.
         downloads.store(0, Ordering::SeqCst);
-        let cache = crate::CrlCache::new(16, der.len());
-        cache.get("x", fetch).unwrap();
-        cache.get("y", fetch).unwrap();
-        cache.get("y", fetch).unwrap(); // evicts `x` to fit
-        cache.get("x", fetch).unwrap();
+        let size = crate::memory::parsed_size(&der).unwrap();
+        let cache = crate::CrlCache::new(16, 1 << 20, size);
+        assert!(cache
+            .get("dead", false, |_| Err("refused".to_string()))
+            .is_err());
+        get(&cache, "x").unwrap();
+        get(&cache, "y").unwrap(); // drops `x` to fit
+        get(&cache, "y").unwrap();
+        assert_eq!(count(), 2);
+        get(&cache, "x").unwrap();
         assert_eq!(count(), 3);
+        assert_eq!(get(&cache, "dead").err().as_deref(), Some("refused"));
+        assert_eq!(count(), 3);
+    }
+
+    #[test]
+    fn test_crls_in_use_are_never_more_than_memory_allows() {
+        let der = test_crl_der();
+        let size = crate::memory::parsed_size(&der).unwrap();
+        let cache = crate::CrlCache::new(16, 1 << 20, size);
+
+        // Dropped from the cache, a CRL still counts while a check uses it.
+        let in_use = cache.get("a", false, |_| cache.parse(der.clone())).unwrap();
+        std::thread::scope(|s| {
+            let other = s.spawn(|| cache.get("b", false, |_| cache.parse(der.clone())).is_ok());
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!other.is_finished(), "parsed without memory for it");
+            drop(in_use);
+            assert!(other.join().unwrap());
+        });
     }
 
     #[test]
     fn test_fetch_crl_rejects_oversized_bodies() {
         for send_length in [true, false] {
             let (base, hits) = spawn_http_server(200, vec![0u8; 4096], send_length, Duration::ZERO);
-            let err = crate::fetch_crl(&format!("{base}/big.crl"), 1024).err();
+            let cache = crate::CrlCache::new(16, 1024, 1 << 20);
+            let url = format!("{base}/big.crl");
+            let err = crate::fetch_crl(&url, false, &cache, Duration::from_secs(5)).err();
             assert_eq!(
                 err.as_deref(),
                 Some("response exceeds the 1 KiB limit"),
@@ -6474,6 +6647,213 @@ mod tests {
             );
             assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
+    }
+
+    #[test]
+    fn test_fetch_crl_rejects_a_crl_too_large_to_parse() {
+        // 60 KB to download, about ten times that once parsed.
+        let der = crate::memory::tests::crl_der(2000, &[]);
+        let (base, _) = spawn_http_server(200, der, true, Duration::ZERO);
+        let cache = crate::CrlCache::new(16, 1 << 20, 256 << 10);
+        let url = format!("{base}/huge.crl");
+        let err = crate::fetch_crl(&url, false, &cache, Duration::from_secs(5)).err();
+        assert_eq!(
+            err.as_deref(),
+            Some("CRL would take more than 256 KiB of memory")
+        );
+    }
+
+    #[test]
+    fn test_fetch_crl_accepts_pem() {
+        let der = test_crl_der();
+        let pem = openssl::x509::X509Crl::from_der(&der).unwrap().to_pem();
+        let (base, _) = spawn_http_server(200, pem.unwrap(), true, Duration::ZERO);
+        let cache = crate::CrlCache::new(16, 1 << 20, 1 << 20);
+        let shared = crate::fetch_crl(&base, false, &cache, Duration::from_secs(5));
+        assert_eq!(shared.ok().unwrap().crl.to_der().unwrap(), der);
+    }
+
+    #[test]
+    fn test_a_stalled_download_does_not_hold_up_others() {
+        use crate::fetch::FREE_BYTES;
+        use std::io::{Read, Write};
+        // Larger than what is free, so that it needs the shared memory.
+        let der = crate::memory::tests::crl_der(20_000, &[]);
+        assert!(der.len() > FREE_BYTES);
+        let (honest, _) = spawn_http_server(200, der, true, Duration::ZERO);
+
+        // Servers that announce the largest size allowed and send nothing
+        // hold no memory. Those that send enough to get it hold none of what
+        // is for certificates from a trusted CA.
+        for (sent, trusted) in [(0, false), (FREE_BYTES + 1, true)] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let stalled = format!("http://{}/", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    std::thread::spawn(move || {
+                        let _ = stream.read(&mut [0; 4096]);
+                        let head =
+                            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 16 << 20);
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&vec![0; sent]);
+                        std::thread::sleep(Duration::from_secs(3));
+                    });
+                }
+            });
+            let cache = crate::CrlCache::new(16, 16 << 20, 16 << 20);
+            let time = Duration::from_secs(2);
+            std::thread::scope(|s| {
+                let stalled = s.spawn(|| crate::fetch_crl(&stalled, false, &cache, time));
+                std::thread::sleep(Duration::from_millis(500));
+                let result = crate::fetch_crl(&honest, trusted, &cache, time);
+                assert_eq!(result.err(), None);
+                assert!(!stalled.is_finished());
+                assert!(stalled.join().unwrap().is_err());
+            });
+        }
+    }
+
+    #[test]
+    fn test_a_lack_of_memory_is_not_remembered_as_a_failure() {
+        let cache = crate::CrlCache::new(16, 1 << 20, 16 << 20);
+        let busy = cache.get("a", false, |_| Err(crate::CRL_MEMORY_BUSY.to_string()));
+        assert_eq!(busy.err().as_deref(), Some(crate::CRL_MEMORY_BUSY));
+        let retried = cache.get("a", false, |_| cache.parse(test_crl_der()));
+        assert_eq!(retried.err(), None);
+    }
+
+    #[test]
+    fn test_many_large_downloads_wait_for_each_other_and_all_finish() {
+        // Room for two at a time.
+        let der = crate::memory::tests::crl_der(20_000, &[]);
+        for send_length in [true, false] {
+            let delay = Duration::from_millis(50);
+            let (url, _) = spawn_http_server(200, der.clone(), send_length, delay);
+            let cache = crate::CrlCache::new(16, der.len(), 16 << 20);
+            std::thread::scope(|s| {
+                let fetch = || crate::fetch_crl(&url, false, &cache, Duration::from_secs(20)).err();
+                let all: Vec<_> = (0..12).map(|_| s.spawn(fetch)).collect();
+                for result in all {
+                    assert_eq!(result.join().unwrap(), None);
+                }
+            });
+        }
+    }
+
+    // ── What a certificate's URLs can cost (#264, #266) ───────────────
+
+    /// An HTTP server whose responses never end: it sends the headers and
+    /// then one byte every 20 ms, for 5 seconds.
+    fn spawn_dripping_http_server() -> String {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let _ = stream.read(&mut [0; 4096]);
+                    let mut bytes = &b"HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n"[..];
+                    for _ in 0..250 {
+                        if stream.write_all(bytes).is_err() {
+                            break;
+                        }
+                        bytes = b"x";
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                });
+            }
+        });
+        base
+    }
+
+    /// A budget for tests: 300 ms per request.
+    fn quick_budget() -> crate::RevocationBudget {
+        crate::RevocationBudget {
+            request: Duration::from_millis(300),
+            ..crate::RevocationBudget::default()
+        }
+    }
+
+    #[test]
+    fn test_a_dripping_crl_or_ocsp_response_times_out() {
+        let (ca_cert, ca_key) = make_test_x509("Drip CA");
+        let url = spawn_dripping_http_server();
+        for (oid, value) in [
+            ("2.5.29.31", crl_dp_der(&[&url])),
+            ("1.3.6.1.5.5.7.1.1", ocsp_aia_der(&[&url])),
+        ] {
+            let leaf = make_test_leaf_with_extension(&ca_cert, &ca_key, oid, &value);
+            let chain = [leaf.clone(), ca_cert.clone()];
+            let start = std::time::Instant::now();
+            let result = if oid == "2.5.29.31" {
+                crate::crl_revocation(&leaf, &chain, &quick_budget())
+            } else {
+                crate::ocsp_revocation(&leaf, &chain, &quick_budget())
+            };
+            let reason = result.unwrap_err();
+            assert!(reason.contains("timed out"), "{reason}");
+            assert!(start.elapsed() < Duration::from_secs(2), "{reason}");
+        }
+    }
+
+    #[test]
+    fn test_only_the_first_urls_of_a_certificate_are_queried() {
+        let (ca_cert, ca_key) = make_test_x509("Many URLs CA");
+        for ocsp in [false, true] {
+            let (base, hits) = spawn_http_server(404, Vec::new(), true, Duration::ZERO);
+            // An LDAP URL, as Active Directory CAs list first, does not count.
+            let mut urls = vec!["ldap:///CN=CA?certificateRevocationList".to_string()];
+            urls.extend((0..7).map(|n| format!("{base}/{n}")));
+            let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
+            let (oid, value) = if ocsp {
+                ("1.3.6.1.5.5.7.1.1", ocsp_aia_der(&urls))
+            } else {
+                ("2.5.29.31", crl_dp_der(&urls))
+            };
+            let leaf = make_test_leaf_with_extension(&ca_cert, &ca_key, oid, &value);
+            let chain = [leaf.clone(), ca_cert.clone()];
+            let result = if ocsp {
+                crate::ocsp_revocation(&leaf, &chain, &quick_budget())
+            } else {
+                crate::crl_revocation(&leaf, &chain, &quick_budget())
+            };
+            let reason = result.unwrap_err();
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 4);
+            assert!(
+                reason.starts_with("ldap:///CN=CA?certificateRevocationList: not an HTTP URL; "),
+                "{reason}"
+            );
+            assert!(reason.contains(&format!("{base}/3: HTTP 404")), "{reason}");
+            assert!(
+                reason.ends_with("; 3 more not tried (limit: 4)"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_no_request_starts_after_the_revocation_deadline() {
+        let urls = ["http://a/", "http://b/", "http://c/"].map(String::from);
+        let budget = crate::RevocationBudget {
+            time: Duration::from_millis(100),
+            ..crate::RevocationBudget::default()
+        };
+        let mut queried = Vec::new();
+        let result = budget.first_answer(&urls, |url| {
+            queried.push(url.to_string());
+            std::thread::sleep(Duration::from_millis(150));
+            Err("timed out".to_string())
+        });
+        assert_eq!(queried, ["http://a/"]);
+        assert_eq!(
+            result,
+            Err("http://a/: timed out; 2 more not tried (out of time)".to_string())
+        );
+        // OCSP responders that use up their time leave the CRL its own.
+        assert_eq!(
+            budget.first_answer(&urls, |_| Ok(RevocationStatus::Good)),
+            Ok(RevocationStatus::Good)
+        );
     }
 
     #[test]
@@ -6494,7 +6874,9 @@ mod tests {
                 .iter()
                 .map(|leaf| {
                     let chain = vec![leaf.clone(), ca_cert.clone()];
-                    s.spawn(move || crate::crl_revocation(leaf, &chain))
+                    s.spawn(move || {
+                        crate::crl_revocation(leaf, &chain, &crate::RevocationBudget::default())
+                    })
                 })
                 .collect();
             for handle in handles {

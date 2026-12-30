@@ -157,7 +157,8 @@ spec:
                 # once) and throttling would only stretch the run. If the
                 # namespace's ResourceQuota sets limits.cpu, pods without one
                 # are rejected: set a generous one, e.g. cpu: "1".
-                memory: "256Mi"
+                # CRLs (--check-revocation) alone may take 192 MiB.
+                memory: "512Mi"
           volumes:
           - name: hosts
             configMap:
