@@ -29,6 +29,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   minutes per host (#265). It keeps what it found and says that it may be
   incomplete: in text, in the dashboard, on stderr and in the new JSON key
   `scan.timed_out`. Versions it did not get to are `not tested`.
+- With `--check-revocation`, a server could hold up a run with a certificate
+  pointing to an OCSP responder or CRL that answers slowly, or to many of them.
+  The 10 seconds each request gets now include the whole response and the DNS
+  lookup, with more time only for a CRL larger than 512 KiB that keeps arriving
+  at 2 Mbit/s or more (#264). A certificate gets at most 4 requests of each
+  kind, none starting after 20 seconds (#266).
+- CRLs can no longer exhaust memory (#263). One built for it takes over 50
+  times its size once parsed, and every worker could be parsing one. The
+  memory a CRL needs is now estimated before parsing it, and all checks share
+  192 MiB, downloads included. The largest CRL accepted goes from 32 to 16 MiB,
+  and the largest OCSP response from 256 to 32 KiB; the largest found among
+  public CAs were 9.3 MB and 7 KB. The example CronJob now has a memory limit
+  of 512Mi.
 
 ### Breaking
 
