@@ -54,6 +54,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   services at global addresses cannot be told from public ones, so they are
   not protected.
 
+### Changed
+
+- The Docker image holds only the binary, glibc and the CA certificates, on a
+  distroless base (Debian 13): 40 MB instead of 140 MB, and far fewer packages
+  with known vulnerabilities. It has no shell or package manager, so
+  `docker exec … sh`, and `RUN` in an image built on it, no longer work. To
+  trust a private CA, mount a bundle and set `SSL_CERT_FILE` (see the README).
+  The user is still 42000.
+
 ### Breaking
 
 - Library only (the command line is not affected): `TLSError::Handshake` holds
