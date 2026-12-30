@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.29
-FROM rust:1.100.1-slim-bookworm AS build
+FROM rust:1.101.0-slim-bookworm AS build
 WORKDIR /src
 
 RUN apt-get update \
