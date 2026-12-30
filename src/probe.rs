@@ -4,7 +4,10 @@
 //! from a single handshake, this module actively probes a server to discover
 //! **every** protocol version and cipher suite it will accept. It does this by
 //! attempting a series of handshakes, each restricted to a single protocol
-//! version and (for cipher enumeration) a single cipher.
+//! version, and lists the suites by elimination: it offers every candidate,
+//! drops the one the server picks and offers the rest again. The weak suites,
+//! which the linked OpenSSL mostly cannot offer, are offered in a ClientHello
+//! built by hand.
 //!
 //! This is opt-in (`--scan`) because it opens many short-lived connections and
 //! is therefore slower than a normal certificate check.
@@ -31,6 +34,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tracing::{instrument, warn};
 
 use crate::deadline::DeadlineStream;
+use crate::hello::{self, Answer};
 use crate::kex::{self, KexMethod, KeyExchange};
 use crate::TLSError;
 
@@ -113,9 +117,10 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// longer.
 const SCAN_BUDGET: Duration = Duration::from_secs(300);
 
-/// Candidate cipher suites for TLS 1.2 and below, including a few deliberately
-/// weak suites (3DES, RC4) so the scan surfaces them when a server still
-/// accepts them. Unknown names are silently skipped by OpenSSL.
+/// Candidate cipher suites for TLS 1.2 and below offered through OpenSSL. The
+/// weak ones are in [`WEAK_SUITES`], offered by hand, since this OpenSSL
+/// cannot offer most of them; a candidate it cannot offer at a version (a
+/// TLS 1.2 suite at TLS 1.0) is left out there.
 const LEGACY_CIPHERS: &[&str] = &[
     "ECDHE-ECDSA-AES128-GCM-SHA256",
     "ECDHE-RSA-AES128-GCM-SHA256",
@@ -135,9 +140,64 @@ const LEGACY_CIPHERS: &[&str] = &[
     "AES256-SHA256",
     "AES128-SHA",
     "AES256-SHA",
-    "DES-CBC3-SHA", // weak: 3DES
-    "RC4-SHA",      // weak: RC4
-    "RC4-MD5",      // weak: RC4
+];
+
+/// Weak cipher suites, by IANA number and OpenSSL name, offered at TLS 1.0 to
+/// 1.2 in a ClientHello built by hand ([`crate::hello`]): the vendored OpenSSL
+/// is built without RC4 and 3DES, and no OpenSSL since 1.1.0 has single DES
+/// or the EXPORT suites, so a scan through it never saw a server take them
+/// (#268). Every RC4, 3DES, single DES, EXPORT, NULL and anonymous suite a
+/// server may still have, named as OpenSSL names them, so that
+/// `is_weak_cipher` sees what they are.
+const WEAK_SUITES: &[(u16, &str)] = &[
+    (0x000a, "DES-CBC3-SHA"),
+    (0x0016, "EDH-RSA-DES-CBC3-SHA"),
+    (0x0013, "EDH-DSS-DES-CBC3-SHA"),
+    (0xc012, "ECDHE-RSA-DES-CBC3-SHA"),
+    (0xc008, "ECDHE-ECDSA-DES-CBC3-SHA"),
+    (0x0010, "DH-RSA-DES-CBC3-SHA"),
+    (0x000d, "DH-DSS-DES-CBC3-SHA"),
+    (0xc00d, "ECDH-RSA-DES-CBC3-SHA"),
+    (0xc003, "ECDH-ECDSA-DES-CBC3-SHA"),
+    (0x0005, "RC4-SHA"),
+    (0x0004, "RC4-MD5"),
+    (0xc011, "ECDHE-RSA-RC4-SHA"),
+    (0xc007, "ECDHE-ECDSA-RC4-SHA"),
+    (0xc00c, "ECDH-RSA-RC4-SHA"),
+    (0xc002, "ECDH-ECDSA-RC4-SHA"),
+    (0x0009, "DES-CBC-SHA"),
+    (0x0015, "EDH-RSA-DES-CBC-SHA"),
+    (0x0012, "EDH-DSS-DES-CBC-SHA"),
+    (0x000f, "DH-RSA-DES-CBC-SHA"),
+    (0x000c, "DH-DSS-DES-CBC-SHA"),
+    (0x0003, "EXP-RC4-MD5"),
+    (0x0006, "EXP-RC2-CBC-MD5"),
+    (0x0008, "EXP-DES-CBC-SHA"),
+    (0x0014, "EXP-EDH-RSA-DES-CBC-SHA"),
+    (0x0011, "EXP-EDH-DSS-DES-CBC-SHA"),
+    (0x0062, "EXP1024-DES-CBC-SHA"),
+    (0x0064, "EXP1024-RC4-SHA"),
+    (0x0002, "NULL-SHA"),
+    (0x0001, "NULL-MD5"),
+    (0x003b, "NULL-SHA256"),
+    (0xc010, "ECDHE-RSA-NULL-SHA"),
+    (0xc006, "ECDHE-ECDSA-NULL-SHA"),
+    (0x0034, "ADH-AES128-SHA"),
+    (0x003a, "ADH-AES256-SHA"),
+    (0x006c, "ADH-AES128-SHA256"),
+    (0x006d, "ADH-AES256-SHA256"),
+    (0x00a6, "ADH-AES128-GCM-SHA256"),
+    (0x00a7, "ADH-AES256-GCM-SHA384"),
+    (0x001b, "ADH-DES-CBC3-SHA"),
+    (0x0018, "ADH-RC4-MD5"),
+    (0x001a, "ADH-DES-CBC-SHA"),
+    (0x0017, "EXP-ADH-RC4-MD5"),
+    (0x0019, "EXP-ADH-DES-CBC-SHA"),
+    (0xc018, "AECDH-AES128-SHA"),
+    (0xc019, "AECDH-AES256-SHA"),
+    (0xc017, "AECDH-DES-CBC3-SHA"),
+    (0xc016, "AECDH-RC4-SHA"),
+    (0xc015, "AECDH-NULL-SHA"),
 ];
 
 /// TLS 1.3 cipher suites (configured separately from legacy ciphers in OpenSSL).
@@ -282,6 +342,7 @@ impl TlsScan {
     ///         tested: true,
     ///         supported: true,
     ///         ciphers: vec![],
+    ///         ciphers_complete: false,
     ///         key_exchanges: Some(vec![KeyExchange {
     ///             method: KexMethod::MlKem,
     ///             group: Some("SecP256r1MLKEM768".to_string()),
@@ -352,8 +413,19 @@ pub struct ProtocolSupport {
     pub tested: bool,
     /// Whether the server accepted a handshake at this version.
     pub supported: bool,
-    /// Cipher suites the server accepted at this version (negotiated names).
+    /// Cipher suites the server accepted at this version, as OpenSSL names
+    /// them, in the order of the candidates: those offered through OpenSSL,
+    /// then the weak ones offered by hand.
     pub ciphers: Vec<String>,
+    /// Whether [`ProtocolSupport::ciphers`] is the whole list for the suites
+    /// the scan offers: every listing ended on the server refusing the rest
+    /// with a TLS alert (a probe without an answer is retried once). `false`
+    /// when a probe got no answer, or the server refused a ClientHello built
+    /// by hand even with a suite it takes: the suites listed are accepted,
+    /// but one not listed may be too. Always `false` for a version that is
+    /// not supported, and in scans serialized before it existed.
+    #[serde(default)]
+    pub ciphers_complete: bool,
     /// Key exchanges the server accepted at this version: at TLS 1.3 every
     /// group it takes, at TLS 1.2 every ECDHE curve, then DHE (with the size
     /// of the server's group) and RSA key transport when it takes them.
@@ -434,15 +506,18 @@ impl Write for OfflineStream {
     }
 }
 
-/// Whether the linked OpenSSL can offer `version` at all, checked offline.
+/// Whether the linked OpenSSL can offer `version` with `offer`, checked
+/// offline.
 ///
 /// Setting the version on a context succeeds even when it is compiled out
-/// (as SSLv3 is in the vendored build); the failure only shows once a
-/// ClientHello is built ("no protocols available"). Starting a handshake over
-/// [`OfflineStream`] exposes that without touching the network: a ClientHello
-/// that was sent leaves the handshake waiting to read (`WouldBlock`).
-fn can_offer(version: SslVersion) -> bool {
-    probe_context(version, Offer::default())
+/// (as SSLv3 is in the vendored build), and so does a cipher list holding
+/// only suites the version does not have (a TLS 1.2 suite at TLS 1.0); the
+/// failure only shows once a ClientHello is built ("no protocols available",
+/// "no ciphers available"). Starting a handshake over [`OfflineStream`]
+/// exposes that without touching the network: a ClientHello that was sent
+/// leaves the handshake waiting to read (`WouldBlock`).
+fn can_offer(version: SslVersion, offer: Offer) -> bool {
+    probe_context(version, offer)
         .and_then(|ctx| Ssl::new(&ctx).ok())
         .is_some_and(|ssl| {
             matches!(
@@ -456,6 +531,8 @@ fn can_offer(version: SslVersion) -> bool {
 struct Accepted {
     /// The cipher suite, as OpenSSL names it.
     cipher: String,
+    /// Its IANA number, when this OpenSSL can tell (1.1.1 and later).
+    suite: Option<u16>,
     /// The key exchange, when OpenSSL reports enough to tell
     /// ([`kex::negotiated`]).
     key_exchange: Option<KeyExchange>,
@@ -549,10 +626,16 @@ fn handshake_outcome(
             }
         })?;
     let ssl = stream.ssl();
-    let cipher = ssl.current_cipher().ok_or(Inconclusive)?.name().to_string();
+    let current = ssl.current_cipher().ok_or(Inconclusive)?;
+    let cipher = current.name().to_string();
+    #[cfg(ossl300)]
+    let suite = Some(u16::from_be_bytes(current.protocol_id()));
+    #[cfg(not(ossl300))]
+    let suite = None;
     let key_exchange = kex::negotiated(ssl, ssl.version_str(), &cipher);
     Ok(Accepted {
         cipher,
+        suite,
         key_exchange,
     })
 }
@@ -566,17 +649,146 @@ fn with_retry<T>(mut probe: impl FnMut() -> Result<T, Failure>) -> Result<T, Fai
     }
 }
 
-/// What [`enumerate_groups`] found.
+/// What [`enumerate_groups`] or [`eliminate`] found.
 #[derive(Debug, PartialEq)]
-struct Enumeration {
-    /// The key exchanges found, in candidate order.
-    found: Vec<KeyExchange>,
+struct Enumeration<T = KeyExchange> {
+    /// The key exchanges or suites found, in candidate order.
+    found: Vec<T>,
     /// Whether the listing ended on a definite answer: every candidate
     /// accepted, or the server refusing the rest with a TLS alert. `false`
     /// when a probe stayed inconclusive after a retry, or the server answered
     /// with a group that ends the elimination (unnamed, not on offer, or
     /// already found), so groups may be missing.
     complete: bool,
+}
+
+/// Finds which of `candidates` a server accepts, by elimination: `probe`
+/// offers the remaining ones and returns the one the server picked, they are
+/// offered again without it, and so on until a probe fails. That costs one
+/// handshake per accepted candidate plus one, rather than one per candidate,
+/// so an inconclusive probe can be retried once at little cost.
+///
+/// The listing is [`Enumeration::complete`] when it ran out of candidates or
+/// ended on a refusal; a probe still inconclusive after its retry, or a pick
+/// that was not on offer, ends it incomplete. The result follows the order
+/// of `candidates`.
+fn eliminate<T: Copy + PartialEq>(
+    candidates: &[T],
+    mut probe: impl FnMut(&[T]) -> Result<T, Failure>,
+) -> Enumeration<T> {
+    let mut remaining = candidates.to_vec();
+    let mut found = Vec::new();
+    let complete = loop {
+        if remaining.is_empty() {
+            break true;
+        }
+        match with_retry(|| probe(&remaining)) {
+            Ok(pick) => match remaining.iter().position(|c| *c == pick) {
+                Some(i) => found.push(remaining.remove(i)),
+                None => break false,
+            },
+            Err(Failure::Refused) => break true,
+            Err(Failure::Inconclusive) => break false,
+        }
+    };
+    found.sort_by_key(|f| candidates.iter().position(|c| c == f));
+    Enumeration { found, complete }
+}
+
+/// The suites of [`LEGACY_CIPHERS`] (or, at TLS 1.3, [`TLS13_CIPHERS`],
+/// offering `groups`) a server accepts at `version`, offered through OpenSSL.
+/// Those it cannot offer at that version are left out.
+fn scan_ciphers(
+    target: &Target,
+    version: SslVersion,
+    groups: Option<&str>,
+) -> Enumeration<&'static str> {
+    let tls13 = version == SslVersion::TLS1_3;
+    fn offering<'a>(tls13: bool, list: &'a str, groups: Option<&'a str>) -> Offer<'a> {
+        let (ciphersuites, cipher_list) = if tls13 {
+            (Some(list), None)
+        } else {
+            (None, Some(list))
+        };
+        Offer {
+            cipher_list,
+            ciphersuites,
+            groups,
+        }
+    }
+    let candidates: Vec<&'static str> = if tls13 { TLS13_CIPHERS } else { LEGACY_CIPHERS }
+        .iter()
+        .copied()
+        .filter(|suite| can_offer(version, offering(tls13, suite, groups)))
+        .collect();
+    eliminate(&candidates, |remaining| {
+        let list = remaining.join(":");
+        let accepted = handshake_outcome(target, version, offering(tls13, &list, groups))?;
+        // A name that is not a candidate ends the listing.
+        Ok(remaining
+            .iter()
+            .copied()
+            .find(|suite| *suite == accepted.cipher)
+            .unwrap_or(""))
+    })
+}
+
+/// The protocol version number a ClientHello built by hand carries for
+/// `version`; `None` for TLS 1.3, which has no weak suites.
+fn wire_version(version: SslVersion) -> Option<u16> {
+    [
+        (SslVersion::SSL3, 0x0300),
+        (SslVersion::TLS1, 0x0301),
+        (SslVersion::TLS1_1, 0x0302),
+        (SslVersion::TLS1_2, 0x0303),
+    ]
+    .into_iter()
+    .find_map(|(v, wire)| (v == version).then_some(wire))
+}
+
+/// The suites of [`WEAK_SUITES`] a server accepts at `version`, offered in
+/// ClientHellos built by hand. `control` is a suite the server took through
+/// OpenSSL at this version: when it refuses every weak suite, it is offered
+/// the same way, so that a server refusing the ClientHello built here for
+/// something else than its suites does not read as refusing them all.
+fn scan_weak_suites(
+    target: &Target,
+    version: u16,
+    control: Option<u16>,
+) -> Enumeration<(u16, &'static str)> {
+    let mut listing = eliminate(WEAK_SUITES, |remaining| {
+        let suites: Vec<u16> = remaining.iter().map(|&(suite, _)| suite).collect();
+        let pick = hello_outcome(target, version, &suites)?;
+        Ok(remaining
+            .iter()
+            .copied()
+            .find(|&(suite, _)| suite == pick)
+            .unwrap_or((pick, "")))
+    });
+    if let (true, true, Some(control)) = (listing.complete, listing.found.is_empty(), control) {
+        listing.complete = with_retry(|| hello_outcome(target, version, &[control])) == Ok(control);
+    }
+    listing
+}
+
+/// Offers `suites` at `version` in a ClientHello built by hand and returns
+/// the one the server picked, or why it did not ([`Failure`]): only a fatal
+/// alert is a refusal.
+fn hello_outcome(target: &Target, version: u16, suites: &[u16]) -> Result<u16, Failure> {
+    use Failure::Inconclusive;
+    let now = Instant::now();
+    let deadline = target.deadline.min(now + target.timeout);
+    let remaining = deadline.saturating_duration_since(now);
+    let tcp = TcpStream::connect_timeout(&target.addr, remaining).map_err(|_| Inconclusive)?;
+    let mut stream = DeadlineStream::new(tcp, deadline);
+    stream
+        .write_all(&hello::client_hello(version, suites, target.host))
+        .map_err(|_| Inconclusive)?;
+    match hello::read_answer(&mut stream, version) {
+        Answer::Chose(suite) => Ok(suite),
+        Answer::Refused(_) => Err(Failure::Refused),
+        Answer::Other => Err(Inconclusive),
+    }
 }
 
 /// Finds which of `candidates` a server accepts, by elimination: offer them
@@ -795,6 +1007,20 @@ pub fn scan_tls_with_timeout(
             "Scan of {host}:{port} stopped after {} seconds: its results are incomplete",
             SCAN_BUDGET.as_secs()
         );
+    } else {
+        let partial: Vec<&str> = scan
+            .protocols
+            .iter()
+            .filter(|p| p.supported && !p.ciphers_complete)
+            .map(|p| p.version.label())
+            .collect();
+        if !partial.is_empty() {
+            warn!(
+                "Scan of {host}:{port}: some cipher suite probes at {} got no answer: \
+                 the suites listed are accepted, others may be too",
+                partial.join(", ")
+            );
+        }
     }
     Ok(scan)
 }
@@ -805,10 +1031,14 @@ fn scan_target(target: &Target) -> TlsScan {
     for &(ssl_version, version) in VERSIONS {
         // A version this build cannot offer is untested, not unsupported, and
         // costs no connection. Neither does one the scan has no time left for.
-        let mut tested = !target.out_of_time() && can_offer(ssl_version);
+        let mut tested = !target.out_of_time() && can_offer(ssl_version, Offer::default());
         // Is this version accepted at all (with a default cipher selection)?
-        let mut supported =
-            tested && try_handshake(target, ssl_version, Offer::default()).is_some();
+        let first = if tested {
+            try_handshake(target, ssl_version, Offer::default())
+        } else {
+            None
+        };
+        let mut supported = first.is_some();
         // At TLS 1.3, a server can take only groups outside OpenSSL's default
         // offer (SecP384r1MLKEM1024, a pure ML-KEM group, a brainpool curve):
         // retry with every candidate group, as the inspecting handshake does,
@@ -816,6 +1046,9 @@ fn scan_target(target: &Target) -> TlsScan {
         // offer the groups that worked.
         let all_groups = (ssl_version == SslVersion::TLS1_3).then(|| optional_groups(TLS13_GROUPS));
         let mut groups = None;
+        // The suite of the first handshake, to check hand-built ClientHellos
+        // against.
+        let mut control = None;
         if tested && !supported {
             if let Some(all) = all_groups.as_deref() {
                 let offer = Offer {
@@ -826,42 +1059,35 @@ fn scan_target(target: &Target) -> TlsScan {
                 groups = supported.then_some(all);
             }
         }
+        if let Some(first) = first {
+            control = first.suite;
+        }
+        // A handshake through OpenSSL worked, so it can list key exchanges.
+        let handshake = supported;
+        // Below TLS 1.3 the weak suites are offered by hand, and a server
+        // that takes nothing else at a version supports it all the same.
+        let weak = wire_version(ssl_version)
+            .filter(|_| tested)
+            .map(|wire| scan_weak_suites(target, wire, control));
+        if weak.as_ref().is_some_and(|w| !w.found.is_empty()) {
+            supported = true;
+        }
         // Time ran out during the probe, so its failure proves nothing.
         if !supported && target.out_of_time() {
             tested = false;
         }
 
         let mut ciphers = Vec::new();
+        let mut ciphers_complete = false;
         if supported {
-            if ssl_version == SslVersion::TLS1_3 {
-                for suite in TLS13_CIPHERS {
-                    let offer = Offer {
-                        ciphersuites: Some(suite),
-                        groups,
-                        ..Offer::default()
-                    };
-                    if let Some(a) = try_handshake(target, ssl_version, offer) {
-                        if !ciphers.contains(&a.cipher) {
-                            ciphers.push(a.cipher);
-                        }
-                    }
-                }
-            } else {
-                for cipher in LEGACY_CIPHERS {
-                    let offer = Offer {
-                        cipher_list: Some(cipher),
-                        ..Offer::default()
-                    };
-                    if let Some(a) = try_handshake(target, ssl_version, offer) {
-                        if !ciphers.contains(&a.cipher) {
-                            ciphers.push(a.cipher);
-                        }
-                    }
-                }
-            }
+            let strong = scan_ciphers(target, ssl_version, groups);
+            ciphers_complete = strong.complete && weak.as_ref().is_none_or(|w| w.complete);
+            ciphers.extend(strong.found.iter().map(|suite| suite.to_string()));
+            let weak = weak.iter().flat_map(|w| &w.found);
+            ciphers.extend(weak.map(|(_, name)| name.to_string()));
         }
 
-        let listing = if supported {
+        let listing = if handshake {
             scan_key_exchanges(target, ssl_version)
         } else {
             None
@@ -873,6 +1099,7 @@ fn scan_target(target: &Target) -> TlsScan {
             tested,
             supported,
             ciphers,
+            ciphers_complete,
             key_exchanges: listing.map(|l| l.found),
             key_exchanges_complete,
         });
@@ -1052,6 +1279,7 @@ mod tests {
             tested: true,
             supported: true,
             ciphers: vec![],
+            ciphers_complete: true,
             key_exchanges,
             key_exchanges_complete: true,
         };
@@ -1218,6 +1446,256 @@ mod tests {
             .key_exchanges
             .as_ref()
             .map(|k| k.iter().map(KeyExchange::label).collect())
+    }
+
+    /// A fake server taking only `accepted` (by preference) at TLS 1.2,
+    /// refusing everything else with an alert, as a server whose OpenSSL
+    /// still has RC4 and 3DES would.
+    fn spawn_weak_server(accepted: &'static [u16]) -> u16 {
+        use crate::hello::tests::{alert_record, server_hello_record, spawn_fake_server, Reply};
+        spawn_fake_server(move |offered| {
+            if offered.tls13() || offered.version != 0x0303 {
+                return Reply::Send(alert_record(2, 70)); // protocol_version
+            }
+            match accepted.iter().find(|s| offered.suites.contains(s)) {
+                Some(&suite) => Reply::Send(server_hello_record(0x0303, suite)),
+                None => Reply::Send(alert_record(2, 40)), // handshake_failure
+            }
+        })
+    }
+
+    /// Suites the linked OpenSSL cannot offer, such as 3DES and RC4, are
+    /// still asked for (#268): before, the scan never offered them, so a
+    /// server taking them read as clean, here as not even speaking TLS 1.2.
+    #[test]
+    fn test_scan_finds_suites_this_openssl_cannot_offer() {
+        let port = spawn_weak_server(&[0x0005, 0x000a]);
+        let scan = scan_tls_with_timeout("127.0.0.1", Some(port), Duration::from_secs(5)).unwrap();
+        let version = |v| scan.protocols.iter().find(|p| p.version == v).unwrap();
+        let tls12 = version(ProtoVersion::Tls1_2);
+        assert!(tls12.tested && tls12.supported, "{tls12:?}");
+        assert_eq!(tls12.ciphers, ["DES-CBC3-SHA", "RC4-SHA"]);
+        assert!(tls12.ciphers_complete);
+        // What the library could not finish a handshake with is no key
+        // exchange listing.
+        assert_eq!(tls12.key_exchanges, None);
+        for older in [ProtoVersion::Tls1_0, ProtoVersion::Tls1_1] {
+            let proto = version(older);
+            assert!(proto.tested && !proto.supported, "{proto:?}");
+        }
+    }
+
+    /// NULL and anonymous suites, which OpenSSL can offer, are asked for too.
+    #[test]
+    #[cfg(ossl350)]
+    fn test_scan_lists_null_and_anonymous_suites() {
+        let port = spawn(|a| {
+            a.set_security_level(0);
+            a.set_cipher_list("ECDHE-RSA-AES128-GCM-SHA256:NULL-SHA:ADH-AES128-SHA")
+                .unwrap();
+        });
+        let tls12 = scanned_protocol(port, ProtoVersion::Tls1_2);
+        for suite in ["ECDHE-RSA-AES128-GCM-SHA256", "NULL-SHA", "ADH-AES128-SHA"] {
+            assert!(
+                tls12.ciphers.iter().any(|c| c == suite),
+                "{suite}: {tls12:?}"
+            );
+        }
+        assert!(tls12.ciphers_complete);
+    }
+
+    /// A probe that gets no answer, even when tried again, leaves the list
+    /// incomplete rather than reading as a refusal (#268).
+    #[test]
+    fn test_an_unanswered_probe_leaves_the_cipher_list_incomplete() {
+        use crate::hello::tests::{server_hello_record, spawn_fake_server, Reply};
+        let port = spawn_fake_server(|offered| {
+            if !offered.tls13() && offered.version == 0x0303 && offered.suites.contains(&0x000a) {
+                Reply::Send(server_hello_record(0x0303, 0x000a))
+            } else {
+                Reply::Close
+            }
+        });
+        let scan = scan_tls_with_timeout("127.0.0.1", Some(port), Duration::from_secs(5)).unwrap();
+        let tls12 = &scan.protocols[3];
+        assert_eq!(tls12.version, ProtoVersion::Tls1_2);
+        assert!(tls12.supported, "{tls12:?}");
+        assert_eq!(tls12.ciphers, ["DES-CBC3-SHA"]);
+        assert!(!tls12.ciphers_complete);
+    }
+
+    /// A target on the loopback `port`, with time for each probe.
+    fn loopback_target(port: u16) -> Target<'static> {
+        Target {
+            host: "localhost",
+            addr: SocketAddr::from(([127, 0, 0, 1], port)),
+            timeout: Duration::from_secs(5),
+            deadline: Instant::now() + Duration::from_secs(60),
+        }
+    }
+
+    /// When a server refuses every weak suite, the suite it took through
+    /// OpenSSL is offered in a ClientHello built the same way: if it refuses
+    /// that too, it refused the ClientHello rather than its suites, and the
+    /// listing is not complete.
+    #[test]
+    fn test_a_refused_hand_built_hello_proves_nothing() {
+        use crate::hello::tests::{alert_record, server_hello_record, spawn_fake_server, Reply};
+        let picky = spawn_fake_server(|_| Reply::Send(alert_record(2, 40)));
+        let fair = spawn_fake_server(|offered| match offered.suites.contains(&0xc02f) {
+            true => Reply::Send(server_hello_record(0x0303, 0xc02f)),
+            false => Reply::Send(alert_record(2, 40)),
+        });
+        let listing = scan_weak_suites(&loopback_target(picky), 0x0303, Some(0xc02f));
+        assert_eq!(
+            listing,
+            Enumeration {
+                found: vec![],
+                complete: false
+            }
+        );
+        let listing = scan_weak_suites(&loopback_target(fair), 0x0303, Some(0xc02f));
+        assert_eq!(
+            listing,
+            Enumeration {
+                found: vec![],
+                complete: true
+            }
+        );
+        // Without a suite to check with, a refusal is taken as it is.
+        let listing = scan_weak_suites(&loopback_target(picky), 0x0303, None);
+        assert!(listing.complete);
+    }
+
+    /// The ClientHello built by hand is one real servers answer: badssl.com
+    /// keeps hosts that take only RC4, 3DES or NULL suites, which no
+    /// handshake through this OpenSSL could reach.
+    #[test]
+    #[ignore] // network: connects to *.badssl.com
+    fn test_hand_built_hello_finds_weak_suites_on_badssl() {
+        for (host, suite) in [
+            ("rc4.badssl.com", "RC4-SHA"),
+            ("rc4-md5.badssl.com", "RC4-MD5"),
+            ("3des.badssl.com", "DES-CBC3-SHA"),
+            ("null.badssl.com", "NULL-SHA"),
+        ] {
+            let addrs = crate::resolve_addrs(host, 443).unwrap();
+            let addr = crate::connect_first_available(&addrs, PROBE_TIMEOUT)
+                .unwrap()
+                .peer_addr()
+                .unwrap();
+            let target = Target {
+                host,
+                addr,
+                timeout: PROBE_TIMEOUT,
+                deadline: Instant::now() + SCAN_BUDGET,
+            };
+            let listing = scan_weak_suites(&target, 0x0303, None);
+            let names: Vec<&str> = listing.found.iter().map(|&(_, name)| name).collect();
+            assert!(names.contains(&suite), "{host}: {listing:?}");
+            assert!(listing.complete, "{host}: {listing:?}");
+        }
+    }
+
+    #[test]
+    fn test_eliminate_lists_in_candidate_order() {
+        // The server prefers c, then a; it refuses b.
+        let listing = eliminate(&["a", "b", "c"], |offer| {
+            ["c", "a"]
+                .into_iter()
+                .find(|s| offer.contains(s))
+                .ok_or(Failure::Refused)
+        });
+        assert_eq!(
+            listing,
+            Enumeration {
+                found: vec!["a", "c"],
+                complete: true
+            }
+        );
+        // Every candidate taken: complete without a refusal.
+        let listing = eliminate(&["a", "b"], |offer| Ok(offer[0]));
+        assert_eq!(
+            listing,
+            Enumeration {
+                found: vec!["a", "b"],
+                complete: true
+            }
+        );
+    }
+
+    #[test]
+    fn test_eliminate_retries_once_and_stops_on_what_it_cannot_tell() {
+        // One probe without an answer is tried again.
+        let mut calls = 0;
+        let listing = eliminate(&["a", "b"], |offer| {
+            calls += 1;
+            match calls {
+                1 => Err(Failure::Inconclusive),
+                2 => Ok(offer[0]),
+                _ => Err(Failure::Refused),
+            }
+        });
+        assert_eq!(
+            listing,
+            Enumeration {
+                found: vec!["a"],
+                complete: true
+            }
+        );
+        // Two are not: what was found holds, the rest is unknown.
+        let mut calls = 0;
+        let listing = eliminate(&["a", "b"], |offer| {
+            calls += 1;
+            match calls {
+                1 => Ok(offer[0]),
+                _ => Err(Failure::Inconclusive),
+            }
+        });
+        assert_eq!(
+            listing,
+            Enumeration {
+                found: vec!["a"],
+                complete: false
+            }
+        );
+        assert_eq!(calls, 3);
+        // Nor is a pick that was not on offer.
+        let listing = eliminate(&["a", "b"], |_| Ok("z"));
+        assert_eq!(
+            listing,
+            Enumeration {
+                found: vec![],
+                complete: false
+            }
+        );
+    }
+
+    /// A suite a version does not have (GCM before TLS 1.2) is not offered
+    /// there, so it neither fails a probe nor leaves the list incomplete.
+    #[test]
+    #[cfg(ossl350)]
+    fn test_scan_leaves_out_suites_a_version_does_not_have() {
+        let port = spawn(|a| {
+            a.set_security_level(0);
+            a.clear_options(
+                openssl::ssl::SslOptions::NO_TLSV1 | openssl::ssl::SslOptions::NO_TLSV1_1,
+            );
+            a.set_min_proto_version(Some(SslVersion::TLS1)).unwrap();
+            a.set_cipher_list("ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES128-GCM-SHA256")
+                .unwrap();
+        });
+        let scan = scan_tls_with_timeout("127.0.0.1", Some(port), Duration::from_secs(5)).unwrap();
+        let tls10 = &scan.protocols[1];
+        assert_eq!(tls10.version, ProtoVersion::Tls1_0);
+        assert_eq!(tls10.ciphers, ["ECDHE-RSA-AES128-SHA"], "{tls10:?}");
+        assert!(tls10.ciphers_complete, "{tls10:?}");
+        let tls12 = &scan.protocols[3];
+        assert_eq!(
+            tls12.ciphers,
+            ["ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-RSA-AES128-SHA"]
+        );
+        assert!(tls12.ciphers_complete, "{tls12:?}");
     }
 
     #[test]
@@ -1392,8 +1870,10 @@ mod tests {
     #[test]
     #[cfg(ossl350)]
     fn test_scan_out_of_time_keeps_what_it_found() {
-        // Takes TLS 1.2 only, answers the first six probes (TLS 1.0, 1.1 and
-        // 1.2, then three ciphers) and stalls every later one.
+        // Takes TLS 1.2 only, answers the first eight probes (TLS 1.0, 1.1
+        // and 1.2 through OpenSSL and by hand, the hand-built ClientHello
+        // checked with the suite TLS 1.2 took, then one cipher) and stalls
+        // every later one.
         let (cert, key) = crate::kex::tests::server_identity();
         let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
         acceptor.set_private_key(&key).unwrap();
@@ -1409,7 +1889,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
             for (n, stream) in listener.incoming().flatten().enumerate() {
-                if n < 6 {
+                if n < 8 {
                     let _ = acceptor.accept(stream);
                 } else {
                     let lasting = Duration::from_secs(20);
@@ -1435,6 +1915,7 @@ mod tests {
         }
         assert!(tls12.supported);
         assert!(!tls12.ciphers.is_empty());
+        assert!(!tls12.ciphers_complete);
         assert!(!tls12.key_exchanges_complete);
         // Not reached: not tested, rather than not supported.
         assert!(!tls13.tested && !tls13.supported, "{tls13:?}");
@@ -1464,7 +1945,10 @@ mod tests {
             SslVersion::TLS1_2,
             SslVersion::TLS1_3,
         ] {
-            assert!(can_offer(version), "{version:?} should be offerable");
+            assert!(
+                can_offer(version, Offer::default()),
+                "{version:?} should be offerable"
+            );
         }
     }
 
@@ -1473,7 +1957,7 @@ mod tests {
         // The vendored OpenSSL is built with `no-ssl3` (openssl-src's `ssl3`
         // feature is off), so SSLv3 must be reported untested rather than
         // probed and reported unsupported.
-        assert!(!can_offer(SslVersion::SSL3));
+        assert!(!can_offer(SslVersion::SSL3, Offer::default()));
     }
 
     #[test]

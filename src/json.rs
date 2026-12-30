@@ -558,6 +558,10 @@ struct ScanProtocol {
     tested: bool,
     supported: bool,
     ciphers: Vec<String>,
+    /// Whether `ciphers` is the whole list for the suites the scan offers
+    /// (the server refused the rest); `false` when a probe got no answer, so
+    /// one may be missing; `null` when the version is not supported.
+    ciphers_complete: Option<bool>,
     /// The key exchanges the server accepted at this version; `null` when
     /// they were not enumerated (only TLS 1.2 and 1.3 are, when supported).
     key_exchanges: Option<Vec<KeyExchange>>,
@@ -579,6 +583,7 @@ impl From<&tlschecker::probe::TlsScan> for Scan {
                     tested: p.tested,
                     supported: p.supported,
                     ciphers: p.ciphers.clone(),
+                    ciphers_complete: p.supported.then_some(p.ciphers_complete),
                     key_exchanges: p
                         .key_exchanges
                         .as_ref()

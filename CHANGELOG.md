@@ -121,6 +121,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the reason. This mattered most where trust was not checked, as on Windows.
   A signature algorithm or digest that this build does not have is not
   reported, and neither is a root's own signature.
+- `--scan` never asked for RC4, 3DES, single DES or EXPORT suites, because
+  the vendored OpenSSL cannot offer them, and never asked for NULL or
+  anonymous suites at all, so a server accepting them read as clean (#268).
+  They are now offered in a ClientHello that tlschecker builds itself, which
+  needs no support from OpenSSL, since the server's answer names the suite it
+  takes. A version at which the server takes only weak suites now counts as
+  supported. Public hosts that still take 3DES, google.com among them, now
+  get the weak cipher finding. A probe that got no answer used to read as a
+  refusal; it is now tried once more, and a cipher list that may be missing
+  suites says so: in text, in the dashboard, on stderr and in the new JSON key
+  `scan.protocols[].ciphers_complete`. Suites are now found by offering all of
+  them and dropping the one the server picks, which takes fewer connections.
 
 ### Changed
 
@@ -153,6 +165,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `check_revocation_status`, `check_ocsp_status` and `check_crl_status` query
   public addresses only.
 - Library only: `grading::GradingInput` has a new `trust_unknown` field.
+- Library only: `probe::ProtocolSupport` has a new `ciphers_complete` field.
 
 ## [3.2.1] - 2026-12-09
 

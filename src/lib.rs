@@ -33,6 +33,7 @@ mod deadline;
 mod der;
 mod fetch;
 pub mod grading;
+mod hello;
 pub mod kex;
 mod memory;
 pub mod probe;
@@ -8830,6 +8831,7 @@ mod tests {
             tested: true,
             supported,
             ciphers: ciphers.iter().map(|s| s.to_string()).collect(),
+            ciphers_complete: supported,
             key_exchanges: None,
             key_exchanges_complete: false,
         }
