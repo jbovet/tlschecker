@@ -324,7 +324,14 @@ mod tests {
         let pem = String::from_utf8(b.build().to_pem().unwrap()).unwrap();
 
         let (tx, rx) = std::sync::mpsc::channel();
-        spawn_on_demand(OnDemandJob::Revocation { index: 7, pem }, tx);
+        spawn_on_demand(
+            OnDemandJob::Revocation {
+                index: 7,
+                pem,
+                reach: Default::default(),
+            },
+            tx,
+        );
         let (index, result) = rx
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("the worker reports back");

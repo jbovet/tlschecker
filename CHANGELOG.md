@@ -42,12 +42,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the largest OCSP response from 256 to 32 KiB; the largest found among
   public CAs were 9.3 MB and 7 KB. The example CronJob now has a memory limit
   of 512Mi.
+- A public host could make tlschecker send requests to private services that
+  the machine running it can reach, by naming them as the OCSP responder (#262)
+  or the CRL (#260) of a certificate, even a self-signed one, or by redirecting
+  to them. A certificate may now lead to internal addresses only if the host
+  that presented it was checked at a private address, to loopback addresses
+  only if the host was checked at one, and never to link-local addresses or
+  known cloud metadata services. If a CA has internal OCSP or CRL servers, the
+  status of its hosts checked at any other address, global IPv6 included, now
+  reads `unknown` unless you pass the new `--allow-internal-urls`. Internal
+  services at global addresses cannot be told from public ones, so they are
+  not protected.
 
 ### Breaking
 
 - Library only (the command line is not affected): `TLSError::Handshake` holds
   a `HandshakeError<DeadlineStream>` instead of a `HandshakeError<TcpStream>`,
   and `probe::TlsScan` has a new `timed_out` field.
+- Library only: `check_revocation_from_pem` takes the `Reach` that the
+  certificate's OCSP and CRL URLs may have, and `TLS` has a new
+  `revocation_reach` field with that of the checked host.
+  `check_revocation_status`, `check_ocsp_status` and `check_crl_status` query
+  public addresses only.
 
 ## [3.2.1] - 2026-12-09
 
