@@ -1369,6 +1369,8 @@ struct RevocationBudget {
     /// How long after the first request the last one may start. A request is
     /// not cut short here: a CRL download is shared, and must not fail for
     /// every other certificate that needs it because this one is running late.
+    /// Nor does it count, once, if a request fails for lack of memory, which
+    /// is not the certificate's doing.
     time: Duration,
 }
 
@@ -1393,7 +1395,8 @@ impl RevocationBudget {
         let is_http = |url: &str| {
             reqwest::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
         };
-        let deadline = Instant::now() + self.time;
+        let mut deadline = Instant::now() + self.time;
+        let mut lacked_memory = false;
         let mut failures = Vec::new();
         let mut queried = 0;
         for (index, url) in urls.iter().enumerate() {
@@ -1412,9 +1415,16 @@ impl RevocationBudget {
                 break;
             }
             queried += 1;
+            let start = Instant::now();
             match query(url) {
                 Ok(status) => return Ok(status),
-                Err(reason) => failures.push(format!("{url}: {reason}")),
+                Err(reason) => {
+                    if reason == CRL_MEMORY_BUSY && !lacked_memory {
+                        lacked_memory = true;
+                        deadline += start.elapsed();
+                    }
+                    failures.push(format!("{url}: {reason}"));
+                }
             }
         }
         Err(failures.join("; "))
@@ -1506,7 +1516,7 @@ fn query_ocsp_responder(
             .header("Content-Type", "application/ocsp-request")
             .body(request.to_vec())
     };
-    let body = fetch::fetch(request, timeout, MAX_OCSP_RESPONSE_BYTES, |_| Ok(()))?;
+    let body = fetch::fetch(request, timeout, MAX_OCSP_RESPONSE_BYTES, |_| Ok(timeout))?;
     ocsp_status_from_der(&body, url, cert, issuer, chain)
 }
 
@@ -1627,8 +1637,14 @@ fn crl_revocation(
     }
 
     // A server can present any certificate, but not one from a trusted CA
-    // that names a CRL of its choosing.
-    let trusted = matches!(validate_trust(cert, chain), TrustStatus::Trusted);
+    // that names a CRL of its choosing. Without a trust store, as on Windows,
+    // there is no telling, and the limits for the others would cut off the
+    // largest CRLs of public CAs.
+    let trusted = match validate_trust(cert, chain) {
+        TrustStatus::Trusted => true,
+        TrustStatus::Untrusted { .. } => false,
+        TrustStatus::Unknown => system_trust_store().is_none(),
+    };
     budget.first_answer(&urls, |url| {
         crl_status_from(url, trusted, cert, issuer, budget.request)
     })
@@ -1684,7 +1700,8 @@ const MAX_CRL_BYTES: usize = 16 * 1024 * 1024;
 /// Memory for parsed CRLs, in use or cached, across all checks (see
 /// [`memory`]). Room for one CRL of [`MAX_CRL_BYTES`] with ordinary entries.
 /// With the downloads (see [`CrlCache`]) and [`fetch::FREE_BYTES`] for each of
-/// 32 checks, CRLs take 192 MiB at most.
+/// 32 checks, CRLs take 192 MiB at most, besides what their connections have
+/// received but not handed over: up to 408 KiB each.
 const MAX_CRL_MEMORY: usize = 128 * 1024 * 1024;
 
 /// How long a check waits for other checks to be done with their CRLs when
@@ -1741,8 +1758,20 @@ impl CachedCrl {
 }
 
 /// Whether the CRL is for a certificate from a trusted CA, and its URL. Apart,
-/// so that nobody waits for a download with less memory than their own.
+/// so that nobody waits for a download with less memory than their own. Once
+/// downloaded, it is for everyone.
 type CrlKey = (bool, String);
+
+/// The memory for one kind of downloads larger than [`fetch::FREE_BYTES`].
+struct Downloads {
+    memory: Arc<Allowance>,
+    /// How long a download can keep its part, from before it is requested
+    /// until it is parsed.
+    kept: Duration,
+    /// How long it waits for its part. More than `kept`, so that others have
+    /// to give theirs back in time.
+    wait: Duration,
+}
 
 struct CrlCacheEntry {
     /// Filled once by whichever check asks first; the others block on it.
@@ -1762,11 +1791,10 @@ struct CrlCache {
     max_entries: usize,
     /// Largest CRL accepted, in encoded bytes.
     max_size: usize,
-    /// Memory for downloads larger than [`fetch::FREE_BYTES`]. Those for
-    /// certificates from a trusted CA have their own, two of the largest at a
-    /// time, so that no other server can use it up by sending slowly.
-    trusted_downloads: Arc<Allowance>,
-    downloads: Arc<Allowance>,
+    /// For certificates from a trusted CA, two of the largest at a time.
+    /// Apart, so that no other server can use it up by sending slowly.
+    trusted_downloads: Downloads,
+    downloads: Downloads,
     /// Memory for parsed CRLs, cached ones included.
     memory: Arc<Allowance>,
 }
@@ -1777,8 +1805,20 @@ impl CrlCache {
             entries: Mutex::default(),
             max_entries,
             max_size,
-            trusted_downloads: Allowance::new(2 * max_size),
-            downloads: Allowance::new(max_size),
+            trusted_downloads: Downloads {
+                memory: Allowance::new(2 * max_size),
+                // What the largest takes to begin, to arrive at the lowest
+                // rate, and to be parsed.
+                kept: Duration::from_secs(110),
+                wait: Duration::from_secs(115),
+            },
+            downloads: Downloads {
+                memory: Allowance::new(max_size),
+                kept: Duration::from_secs(25),
+                // Whoever is downloading, and then two servers sending as
+                // slowly as they can, do not make the CRLs of others fail.
+                wait: Duration::from_secs(80),
+            },
             memory: Allowance::new(max_memory),
         }
     }
@@ -1791,9 +1831,16 @@ impl CrlCache {
         trusted: bool,
         fetch: impl FnOnce(&str) -> Result<SharedCrl, String>,
     ) -> Result<Arc<SharedCrl>, String> {
-        let key = (trusted, url.to_string());
         let cell = {
             let mut entries = self.lock_entries();
+            let usable = |entry: &CrlCacheEntry| {
+                let cached = entry.cell.get();
+                cached.is_some_and(|cached| cached.crl.is_ok() && !cached.expired())
+            };
+            let key = entries
+                .iter()
+                .find(|((_, other), entry)| other == url && usable(entry))
+                .map_or_else(|| (trusted, url.to_string()), |(key, _)| key.clone());
             if entries
                 .get(&key)
                 .and_then(|entry| entry.cell.get())
@@ -1831,8 +1878,8 @@ impl CrlCache {
     }
 
     /// Parses a downloaded CRL once there is memory for it, dropping cached
-    /// ones to make room.
-    fn parse(&self, body: Vec<u8>) -> Result<SharedCrl, String> {
+    /// ones to make room, and waiting up to `wait` for those in use.
+    fn parse(&self, body: Vec<u8>, wait: Duration) -> Result<SharedCrl, String> {
         let not_a_crl = || "response is not a CRL".to_string();
         // DER is what RFC 5280 distribution points serve; accept PEM too.
         let (der, size) = match memory::parsed_size(&body) {
@@ -1849,23 +1896,18 @@ impl CrlCache {
                 fetch::format_bytes(self.memory.total())
             ));
         }
-        let deadline = Instant::now() + CRL_MEMORY_WAIT;
-        let memory = loop {
-            // In short waits: a download that finishes meanwhile gives
-            // nothing back, but can be dropped from the cache.
-            if let Some(share) = self.memory.take(size, Duration::from_millis(50)) {
-                break share;
-            }
-            if Instant::now() >= deadline {
-                return Err(CRL_MEMORY_BUSY.to_string());
-            }
+        let drop_cached = || {
             // Dropping a failure, or a CRL that a check is using, would give
             // nothing back.
             Self::evict_oldest(
                 &mut self.lock_entries(),
                 |_, cached| matches!(&cached.crl, Ok(crl) if Arc::strong_count(crl) == 1),
-            );
+            )
         };
+        let memory = self
+            .memory
+            .take_or_free(size, wait, drop_cached)
+            .ok_or(CRL_MEMORY_BUSY)?;
         let crl = X509Crl::from_der(&der).map_err(|_| not_a_crl())?;
         Ok(SharedCrl {
             crl,
@@ -1911,21 +1953,36 @@ fn fetch_crl(
         true => &cache.trusted_downloads,
         false => &cache.downloads,
     };
-    // Given back once the CRL is parsed.
-    let mut _share = None;
-    let body = fetch::fetch(
-        |client| client.get(url),
-        timeout,
-        cache.max_size,
-        |size| {
-            _share = downloads.take(size, CRL_MEMORY_WAIT);
-            match _share {
-                Some(_) => Ok(()),
-                None => Err(CRL_MEMORY_BUSY.to_string()),
-            }
-        },
-    )?;
-    cache.parse(body)
+    let request = |set_aside: &mut dyn FnMut(usize) -> Result<Duration, String>| {
+        fetch::fetch(|client| client.get(url), timeout, cache.max_size, set_aside)
+    };
+    // Given back once the CRL is parsed, which must be by then.
+    let mut share = None;
+    let mut lacking = None;
+    let mut body = request(&mut |size| {
+        let Some(taken) = downloads.memory.take(size, Duration::ZERO) else {
+            lacking = Some(size);
+            return Err(CRL_MEMORY_BUSY.to_string());
+        };
+        share = Some((taken, Instant::now() + downloads.kept));
+        Ok(downloads.kept)
+    });
+    if let Some(needed) = lacking {
+        // Not with the response half read: servers give up on a client that
+        // reads nothing for a while (nginx and Apache after a minute). So it
+        // is requested again once there is memory for it.
+        let taken = downloads.memory.take(needed, downloads.wait);
+        let until = Instant::now() + downloads.kept;
+        share = Some((taken.ok_or(CRL_MEMORY_BUSY)?, until));
+        body = request(&mut |size| match size <= needed {
+            true => Ok(until.saturating_duration_since(Instant::now())),
+            false => Err(CRL_MEMORY_BUSY.to_string()),
+        });
+    }
+    let wait = share.as_ref().map_or(CRL_MEMORY_WAIT, |(_, until)| {
+        until.saturating_duration_since(Instant::now())
+    });
+    cache.parse(body?, wait.min(CRL_MEMORY_WAIT))
 }
 
 /// Renders an error followed by its `source()` chain (`a: b: c`).
@@ -6528,7 +6585,7 @@ mod tests {
                             downloads.fetch_add(1, Ordering::SeqCst);
                             // Slow enough that every caller arrives mid-download.
                             std::thread::sleep(Duration::from_millis(150));
-                            cache.parse(der.clone())
+                            cache.parse(der.clone(), crate::CRL_MEMORY_WAIT)
                         })
                     })
                 })
@@ -6548,7 +6605,7 @@ mod tests {
         let downloads = AtomicUsize::new(0);
         let ok = |_: &str| {
             downloads.fetch_add(1, Ordering::SeqCst);
-            cache.parse(der.clone())
+            cache.parse(der.clone(), crate::CRL_MEMORY_WAIT)
         };
         let failing = |_: &str| {
             downloads.fetch_add(1, Ordering::SeqCst);
@@ -6581,7 +6638,7 @@ mod tests {
         let get = |cache: &crate::CrlCache, url: &str| {
             cache.get(url, false, |_| {
                 downloads.fetch_add(1, Ordering::SeqCst);
-                cache.parse(der.clone())
+                cache.parse(der.clone(), crate::CRL_MEMORY_WAIT)
             })
         };
         let count = || downloads.load(Ordering::SeqCst);
@@ -6623,9 +6680,19 @@ mod tests {
         let cache = crate::CrlCache::new(16, 1 << 20, size);
 
         // Dropped from the cache, a CRL still counts while a check uses it.
-        let in_use = cache.get("a", false, |_| cache.parse(der.clone())).unwrap();
+        let in_use = cache
+            .get("a", false, |_| {
+                cache.parse(der.clone(), crate::CRL_MEMORY_WAIT)
+            })
+            .unwrap();
         std::thread::scope(|s| {
-            let other = s.spawn(|| cache.get("b", false, |_| cache.parse(der.clone())).is_ok());
+            let other = s.spawn(|| {
+                cache
+                    .get("b", false, |_| {
+                        cache.parse(der.clone(), crate::CRL_MEMORY_WAIT)
+                    })
+                    .is_ok()
+            });
             std::thread::sleep(Duration::from_millis(300));
             assert!(!other.is_finished(), "parsed without memory for it");
             drop(in_use);
@@ -6674,6 +6741,69 @@ mod tests {
     }
 
     #[test]
+    fn test_a_downloaded_crl_is_for_every_certificate() {
+        let cache = crate::CrlCache::new(16, 1 << 20, 16 << 20);
+        let parse = |_: &str| cache.parse(test_crl_der(), crate::CRL_MEMORY_WAIT);
+        for (url, first) in [("a", true), ("b", false)] {
+            let downloaded = cache.get(url, first, parse).unwrap();
+            let again = cache.get(url, !first, |_| Err("downloaded again".to_string()));
+            assert!(std::sync::Arc::ptr_eq(&downloaded, &again.unwrap()));
+        }
+        // A failure is not: with more memory for the download, it may succeed.
+        let failed = cache.get("c", false, |_| Err("timed out".to_string()));
+        assert!(failed.is_err());
+        assert_eq!(cache.get("c", true, parse).err(), None);
+    }
+
+    #[test]
+    fn test_a_download_does_not_wait_for_memory_with_the_response_half_read() {
+        let der = crate::memory::tests::crl_der(20_000, &[]);
+        assert!(der.len() > crate::fetch::FREE_BYTES);
+        let cache = crate::CrlCache::new(16, der.len(), 16 << 20);
+        let time = Duration::from_secs(5);
+        let (url, requests) = spawn_http_server(200, der.clone(), true, Duration::ZERO);
+        let requests = || requests.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(crate::fetch_crl(&url, false, &cache, time).err(), None);
+        assert_eq!(requests(), 1);
+
+        let others = cache.downloads.memory.take(der.len(), Duration::ZERO);
+        std::thread::scope(|s| {
+            let waiting = s.spawn(|| crate::fetch_crl(&url, false, &cache, time).err());
+            std::thread::sleep(Duration::from_millis(500));
+            assert_eq!(requests(), 2);
+            drop(others);
+            assert_eq!(waiting.join().unwrap(), None);
+            assert_eq!(requests(), 3);
+        });
+    }
+
+    #[test]
+    fn test_a_download_gives_its_memory_back_before_others_give_up() {
+        let der = crate::memory::tests::crl_der(20_000, &[]);
+        assert!(der.len() > crate::fetch::FREE_BYTES);
+        let size = crate::memory::parsed_size(&der).unwrap();
+        let mut cache = crate::CrlCache::new(16, der.len(), size);
+        for downloads in [&cache.trusted_downloads, &cache.downloads] {
+            assert!(downloads.kept < downloads.wait);
+        }
+        // Also when it is not the server but the memory for parsing it that
+        // takes too long.
+        cache.downloads.kept = Duration::from_secs(1);
+        let _in_use = cache
+            .get("in use", false, |_| {
+                cache.parse(der.clone(), crate::CRL_MEMORY_WAIT)
+            })
+            .unwrap();
+        let (url, _) = spawn_http_server(200, der.clone(), true, Duration::ZERO);
+        let start = std::time::Instant::now();
+        let result = crate::fetch_crl(&url, false, &cache, Duration::from_secs(5));
+        assert_eq!(result.err().as_deref(), Some(crate::CRL_MEMORY_BUSY));
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let given_back = cache.downloads.memory.take(der.len(), Duration::ZERO);
+        assert!(given_back.is_some());
+    }
+
+    #[test]
     fn test_a_stalled_download_does_not_hold_up_others() {
         use crate::fetch::FREE_BYTES;
         use std::io::{Read, Write};
@@ -6718,7 +6848,9 @@ mod tests {
         let cache = crate::CrlCache::new(16, 1 << 20, 16 << 20);
         let busy = cache.get("a", false, |_| Err(crate::CRL_MEMORY_BUSY.to_string()));
         assert_eq!(busy.err().as_deref(), Some(crate::CRL_MEMORY_BUSY));
-        let retried = cache.get("a", false, |_| cache.parse(test_crl_der()));
+        let retried = cache.get("a", false, |_| {
+            cache.parse(test_crl_der(), crate::CRL_MEMORY_WAIT)
+        });
         assert_eq!(retried.err(), None);
     }
 
@@ -6854,6 +6986,26 @@ mod tests {
             budget.first_answer(&urls, |_| Ok(RevocationStatus::Good)),
             Ok(RevocationStatus::Good)
         );
+    }
+
+    #[test]
+    fn test_a_wait_for_memory_does_not_cost_the_next_url() {
+        let urls = ["http://a/", "http://b/", "http://c/"].map(String::from);
+        let budget = crate::RevocationBudget {
+            time: Duration::from_millis(100),
+            ..crate::RevocationBudget::default()
+        };
+        let mut queried = 0;
+        let result = budget.first_answer(&urls, |_| {
+            queried += 1;
+            std::thread::sleep(Duration::from_millis(150));
+            Err(crate::CRL_MEMORY_BUSY.to_string())
+        });
+        // Only once, or a certificate could hold up the run with it.
+        assert_eq!(queried, 2);
+        assert!(result
+            .unwrap_err()
+            .ends_with("; 1 more not tried (out of time)"));
     }
 
     #[test]
