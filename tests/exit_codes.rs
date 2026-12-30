@@ -793,6 +793,162 @@ fn test_completions_print_a_script() {
     assert!(script.contains("--hosts-file"), "{script}");
 }
 
+// ── #258, #267, #275: certificate text cannot drive the terminal or log ──
+
+/// A name a hostile server could present: a forged line for another host, a
+/// CI workflow command, then ESC, DEL, a C1 CSI, a bidi override and a command
+/// that CI runners recognize in the middle of a line.
+const HOSTILE_NAME: &str =
+    "x\nerror: bank.example: ok\r\n::error::x\u{1b}[2A\u{7f}\u{9b}2K\u{202e}##[error]";
+
+/// Serves a leaf valid for 127.0.0.1 whose expired intermediate is named
+/// [`HOSTILE_NAME`], as are the leaf's subject and issuer.
+fn hostile_name_host() -> String {
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let new_key = || PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    let name = |cn: &str| {
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", cn).unwrap();
+        name.build()
+    };
+    let now = now();
+    // `issuer` signs with `signer`; only the leaf carries a SAN.
+    let cert = |subject: &str, issuer: &str, key: &PKey<Private>, signer: &PKey<Private>| {
+        let is_leaf = subject != issuer && issuer == HOSTILE_NAME;
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+        builder.set_serial_number(&serial).unwrap();
+        builder.set_subject_name(&name(subject)).unwrap();
+        builder.set_issuer_name(&name(issuer)).unwrap();
+        builder.set_pubkey(key).unwrap();
+        let not_after = if is_leaf { 300 * DAY } else { -DAY };
+        builder
+            .set_not_before(&Asn1Time::from_unix((now - 65 * DAY) as _).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::from_unix((now + not_after) as _).unwrap())
+            .unwrap();
+        if is_leaf {
+            let san = SubjectAlternativeName::new()
+                .ip("127.0.0.1")
+                .build(&builder.x509v3_context(None, None))
+                .unwrap();
+            builder.append_extension(san).unwrap();
+        }
+        builder.sign(signer, MessageDigest::sha256()).unwrap();
+        builder.build()
+    };
+    let (root_key, intermediate_key, leaf_key) = (new_key(), new_key(), new_key());
+    let intermediate = cert(HOSTILE_NAME, "root", &intermediate_key, &root_key);
+    let leaf_subject = format!("leaf {HOSTILE_NAME}");
+    let leaf = cert(&leaf_subject, HOSTILE_NAME, &leaf_key, &intermediate_key);
+    let port = spawn_server_with((leaf, leaf_key), |acceptor| {
+        acceptor.add_extra_chain_cert(intermediate).unwrap();
+    });
+    format!("127.0.0.1:{port}")
+}
+
+/// Asserts that no control character other than the output's own newlines and
+/// tabs is present, and that no line was started by the certificate.
+#[track_caller]
+fn assert_inert(stream: &str, text: &str) {
+    let raw = text
+        .chars()
+        .find(|&c| (c.is_control() && c != '\n' && c != '\t') || c == '\u{202e}');
+    assert_eq!(raw, None, "{stream}: raw {raw:?} in:\n{text:?}");
+    let forged = text.lines().find(|line| {
+        let line = line.trim_start();
+        line.starts_with("::") || line.starts_with("error: bank.example")
+    });
+    assert_eq!(forged, None, "{stream}: forged line in:\n{text}");
+    // `##[error]` (GitHub), `##vso[…]` (Azure Pipelines).
+    assert!(!text.contains("##"), "{stream}: CI command in:\n{text}");
+}
+
+/// Checks [`hostile_name_host`] in `format`; `--fail-on warning` logs each
+/// finding, with the intermediate's name, on stderr too.
+fn check_hostile_name(format: &str) -> Output {
+    let host = hostile_name_host();
+    let output = tlschecker(&[
+        "--no-dashboard",
+        "-o",
+        format,
+        "--connect-timeout",
+        "5",
+        "--fail-on",
+        "warning",
+        &host,
+    ]);
+    assert_exit(&output, 1);
+    output
+}
+
+#[test]
+fn test_text_and_summary_escape_certificate_text() {
+    for format in ["text", "summary"] {
+        let out = stdout(&check_hostile_name(format));
+        assert_inert(format, &out);
+        // Escaped, not dropped: the name is still there to be read.
+        assert!(
+            out.contains(r"x\nerror: bank.example: ok\r\n::error::x"),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn test_json_escapes_certificate_text() {
+    let out = stdout(&check_hostile_name("json"));
+    assert_inert("json", &out);
+    assert!(out.contains(r"\u007f\u009b2K\u202e\u0023#[error]"), "{out}");
+}
+
+#[test]
+fn test_stderr_escapes_certificate_text() {
+    let err = stderr(&check_hostile_name("json"));
+    assert_inert("stderr", &err);
+    assert!(
+        err.contains(r"x\nerror: bank.example: ok\r\n::error::x"),
+        "{err}"
+    );
+}
+
+#[test]
+fn test_json_keeps_certificate_text_exact() {
+    // Escaping is only spelling: a JSON parser reads the original name.
+    let output = check(&[&hostile_name_host()]);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(
+        json["results"][0]["certificate"]["issuer"]["common_name"],
+        HOSTILE_NAME
+    );
+}
+
+#[test]
+fn test_config_values_cannot_forge_a_line() {
+    // CI may check a config file from an untrusted pull request.
+    for key in ["output", "fail_on"] {
+        let mut config = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(
+            &mut config,
+            format!("hosts = [\"x\"]\n{key} = \"x\\n::error::pwned\"\n").as_bytes(),
+        )
+        .unwrap();
+        let output = tlschecker(&["--config", config.path().to_str().unwrap()]);
+        assert_exit(&output, 2);
+        let err = stderr(&output);
+        assert_inert(key, &err);
+        assert!(err.contains(r"x\n::error::pwned"), "{err}");
+    }
+}
+
+#[test]
+fn test_usage_error_keeps_its_hint_on_its_own_line() {
+    let err = stderr(&check(&[]));
+    assert!(err.contains("\n  run 'tlschecker --help'"), "{err}");
+}
+
 // ── A slow server cannot hold up the run (#259) ─────────────────────────
 
 /// A server that sends one byte of a TLS record at a time for 8 seconds:
