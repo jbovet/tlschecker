@@ -1,5 +1,8 @@
 name: Publish
 
+# A tag publishes the archives, the Docker image and the Homebrew formula, and
+# none of them unless the checks of a pull request pass on that tag and every
+# archive builds.
 on:
   push:
     tags:
@@ -10,6 +13,7 @@ on:
   pull_request:
     paths:
       - ".github/workflows/publish.yml"
+      - ".github/workflows/minimal.yml"
       - ".github/homebrew/**"
 
 # Build jobs only read the repository; the single release job below is the
@@ -18,6 +22,12 @@ permissions:
   contents: read
 
 jobs:
+  # The jobs a pull request runs (on a tag, lint reports without failing). The
+  # builds run alongside; whatever publishes needs both.
+  checks:
+    name: Checks
+    uses: ./.github/workflows/minimal.yml
+
   build:
     name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
@@ -61,21 +71,25 @@ jobs:
             smoke: true
 
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          targets: ${{ matrix.target }}
+          persist-credentials: false
+
+      - name: Install Rust (stable)
+        shell: bash # stops at the first error on Windows too; pwsh does not
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }} --no-self-update
+          rustup default stable
 
       - name: Install Zig
         if: matrix.glibc
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: 0.15.1
 
       - name: Install cargo-zigbuild
         if: matrix.glibc
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
         with:
           tool: cargo-zigbuild
 
@@ -141,7 +155,7 @@ jobs:
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           [IO.File]::WriteAllText("$PWD/$zip.sha256", "$hash  $zip`n")
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset_name }}
           path: ${{ matrix.asset_name }}.*
@@ -152,20 +166,62 @@ jobs:
   release:
     name: Attach assets to the release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [ checks, build ]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
+          pattern: tlschecker-* # not the build record the docker job uploads
           path: dist
           merge-multiple: true
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: dist/*
           fail_on_unmatched_files: true
+
+  # The image for Docker Hub: x.y.z, x.y, x and sha-<commit>, plus `latest`,
+  # which metadata-action adds unless the tag is a pre-release. A pull request
+  # builds it for one platform and pushes nothing: arm64 is emulated, which
+  # takes most of an hour.
+  docker:
+    name: Docker image
+    needs: [ checks, build ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Docker meta
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: josebovet/tlschecker
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=sha
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Login to Docker Hub
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Build and push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ startsWith(github.ref, 'refs/tags/') && 'linux/amd64,linux/arm64' || 'linux/amd64' }}
+          push: ${{ startsWith(github.ref, 'refs/tags/') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
 
   # Commits Formula/tlschecker.rb to <owner>/homebrew-tap, so
   # `brew install jbovet/tap/tlschecker` follows each release. Pushing needs
@@ -179,10 +235,13 @@ jobs:
     needs: release
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/download-artifact@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: tlschecker-* # not the build record the docker job uploads
           path: dist
           merge-multiple: true
 
@@ -227,10 +286,13 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/download-artifact@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          pattern: tlschecker-* # not the build record the docker job uploads
           path: dist
           merge-multiple: true
 
