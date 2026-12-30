@@ -1,5 +1,5 @@
-# syntax=docker/dockerfile:1.29
-FROM rust:1.100.1-slim-bookworm AS build
+# syntax=docker/dockerfile:1
+FROM rust:1-slim-bookworm AS build
 WORKDIR /src
 
 RUN apt-get update \
@@ -13,7 +13,9 @@ RUN cargo build --release --locked
 COPY src ./src
 RUN cargo build --release --locked && strip target/release/tlschecker
 
-FROM debian:bookworm-slim AS runtime
+# By number, not codename: Renovate cannot tell which release a codename is.
+# The build stage must not use a newer Debian than this one (glibc).
+FROM debian:12-slim AS runtime
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
