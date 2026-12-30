@@ -3,6 +3,11 @@
   "extends": [
     "config:recommended"
   ],
+  "lockFileMaintenance": {
+    "description": "Updates the crates that are only in Cargo.lock, such as openssl-src (the vendored OpenSSL), which no other rule reaches.",
+    "enabled": true,
+    "schedule": ["* * 1 * *"]
+  },
   "packageRules": [
     {
       "description": "foreign-types must match the version the `openssl` crate implements its traits for (0.3 as of openssl 0.10.82): `ForeignTypeRef::as_ptr()` in src/kex.rs only resolves on openssl's own copy. Raise this together with openssl once it moves.",
@@ -16,6 +21,12 @@
       "matchPackageNames": ["grafana/grafana"],
       "matchUpdateTypes": ["minor", "patch"],
       "enabled": false
+    },
+    {
+      "description": "Renovate's own versioning for Grafana only reads tags with three numbers, so it would skip `13.4` and never propose a new major.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["grafana/grafana"],
+      "versioning": "docker"
     },
     {
       "description": "One pull request a month for the crate updates that Cargo considers compatible. Below 1.0 a minor version can break, so those keep a pull request of their own.",
