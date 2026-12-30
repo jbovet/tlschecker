@@ -40,7 +40,7 @@ jobs:
 
       # The runtime image has only what the binary needs, so check that nothing
       # is missing: a library would stop it from starting, but without the CA
-      # certificates it would run and no longer report untrusted chains.
+      # certificates it would use the roots built into it, not Debian's.
       - name: Smoke test the image
         env:
           IMAGE: docker.io/josebovet/tlschecker:${{ github.sha }}

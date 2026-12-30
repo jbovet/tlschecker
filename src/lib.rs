@@ -115,8 +115,8 @@ pub enum TrustStatus {
     /// The chain did not verify; `reason` is OpenSSL's verification error
     /// (e.g. "unable to get local issuer certificate", "certificate has expired").
     Untrusted { reason: String },
-    /// Trust could not be determined — no system trust store was available or
-    /// the store could not be built. Never treated as a problem (no warning,
+    /// Trust could not be determined — no trust store could be built, or
+    /// verification failed internally. Never treated as a problem (no warning,
     /// no grade cap), consistent with the degrade-rather-than-panic ethos.
     Unknown,
 }
@@ -367,8 +367,8 @@ pub struct CertificateInfo {
     /// the status is definitive or revocation was not checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revocation_detail: Option<String>,
-    /// Whether the chain builds to a trusted system root (always computed;
-    /// `Unknown` when no trust store is available)
+    /// Whether the chain builds to a trusted root (always computed; `Unknown`
+    /// when no trust store could be built)
     #[serde(default)]
     pub trust: TrustStatus,
     /// Whether this is a self-signed certificate
@@ -623,9 +623,19 @@ pub fn analyze_certificate_chain(cert: &X509, chain: &[X509]) -> Vec<SecurityWar
     // chain position, so a merely mis-ordered chain — already reported above —
     // does not produce spurious signature failures. Self-signed roots are
     // skipped (nothing to prove), and a certificate whose issuer isn't present
-    // is left to the incomplete-chain check rather than flagged here. Only a
-    // real forgery — the named issuer is present but the signature does not
-    // validate against its key — warns.
+    // is left to the incomplete-chain check rather than flagged here. The
+    // named issuer being present but its key not validating the signature
+    // warns, and so does a signature that cannot be checked against that key
+    // at all, such as one made with another kind of key (#273): no client can
+    // verify it either, and without trust validation nothing else would say so.
+    // What this build cannot check is left alone.
+    let common_name = |cert: &X509| {
+        cert.subject_name()
+            .entries_by_nid(Nid::COMMONNAME)
+            .next()
+            .and_then(|e| e.data().to_string().ok())
+            .unwrap_or_else(|| "Unknown".to_string())
+    };
     for chain_cert in chain.iter() {
         if is_self_signed_certificate(chain_cert) {
             continue;
@@ -633,30 +643,57 @@ pub fn analyze_certificate_chain(cert: &X509, chain: &[X509]) -> Vec<SecurityWar
         let Some(issuer) = find_issuer_cert(chain_cert, chain) else {
             continue;
         };
-        let Ok(issuer_key) = issuer.public_key() else {
+        // A key this build cannot read says nothing about the signature.
+        let Ok(key) = issuer.public_key() else {
             continue;
         };
-        if matches!(chain_cert.verify(&issuer_key), Ok(false)) {
-            let subject = chain_cert
-                .subject_name()
-                .entries_by_nid(Nid::COMMONNAME)
-                .next()
-                .and_then(|e| e.data().to_string().ok())
-                .unwrap_or_else(|| "Unknown".to_string());
-            warnings.push(SecurityWarning::InvalidChainSignature(format!(
-                "Certificate '{}' is not validly signed by its issuer '{}'",
-                subject,
-                issuer
-                    .subject_name()
-                    .entries_by_nid(Nid::COMMONNAME)
-                    .next()
-                    .and_then(|e| e.data().to_string().ok())
-                    .unwrap_or_else(|| "Unknown".to_string())
-            )));
-        }
+        let (subject, issuer_name) = (common_name(chain_cert), common_name(issuer));
+        let message = match chain_cert.verify(&key) {
+            Ok(true) => continue,
+            // Nor does an algorithm it does not know or a digest it lacks,
+            // which other clients may have; and a certificate found as its own
+            // issuer, such as a root sent with an old algorithm, is a trust
+            // anchor, whose own signature clients do not check.
+            Err(_)
+                if !can_check_signature(chain_cert)
+                    || chain_cert.to_der().ok() == issuer.to_der().ok() =>
+            {
+                continue
+            }
+            Ok(false) => {
+                format!(
+                    "Certificate '{subject}' is not validly signed by its issuer '{issuer_name}'"
+                )
+            }
+            Err(e) => format!(
+                "Signature of certificate '{subject}' by its issuer '{issuer_name}' could not be \
+                 verified: {}",
+                openssl_reason(&e)
+            ),
+        };
+        warnings.push(SecurityWarning::InvalidChainSignature(message));
     }
 
     warnings
+}
+
+/// Whether this build knows `cert`'s signature algorithm and has its digest,
+/// so that failing to check the signature says something about it.
+fn can_check_signature(cert: &X509Ref) -> bool {
+    let algorithm = cert.signature_algorithm().object().nid();
+    algorithm.signature_algorithms().is_some_and(|algorithms| {
+        algorithms.digest == Nid::UNDEF
+            || openssl::hash::MessageDigest::from_nid(algorithms.digest).is_some()
+    })
+}
+
+/// The reason OpenSSL gives first in `e`, such as "wrong public key type",
+/// or all of it when none is named.
+fn openssl_reason(e: &openssl::error::ErrorStack) -> String {
+    e.errors()
+        .first()
+        .and_then(|e| e.reason())
+        .map_or_else(|| e.to_string(), str::to_string)
 }
 
 /// Number of days before an intermediate certificate's expiry at which a
@@ -692,36 +729,35 @@ fn is_chain_well_ordered(chain: &[X509]) -> bool {
 /// supplies the presented intermediates used to build the path; the trust
 /// anchors come solely from the system store.
 ///
-/// Returns [`TrustStatus::Unknown`] — never an error — when the system trust
-/// store cannot be located or built, so hosts on a machine without a CA bundle
-/// are not mislabelled untrusted.
+/// The trust anchors are the system's CA bundle and directories of hashed
+/// certificates (`SSL_CERT_DIR`) or, when there are none, the roots of
+/// Mozilla's root program built into the binary and, on Windows, those of the
+/// Windows root store. An intermediate or leaf whose extended key usage allows
+/// neither TLS servers nor any use, such as one limited to e-mail, makes the
+/// chain untrusted. Returns [`TrustStatus::Unknown`] — never an error — when no trust
+/// store could be built.
 pub fn validate_trust(leaf: &X509, chain: &[X509]) -> TrustStatus {
     match system_trust_store() {
         Some(store) => validate_trust_with_store(store, leaf, chain),
-        // No CA bundle could be located/parsed — can't judge trust, so degrade
-        // to `Unknown` rather than mislabelling every host `Untrusted`.
+        // No trust store could be built: can't judge trust, so degrade to
+        // `Unknown` rather than mislabelling every host `Untrusted`.
         None => TrustStatus::Unknown,
     }
 }
 
-/// Lazily builds (once) an `X509Store` from the OS CA bundle, shared across all
-/// checks (`X509Store` is `Send + Sync`; concurrent read-only verification is
-/// the intended OpenSSL usage). Returns `None` when no bundle can be located or
-/// parsed.
-///
-/// We load a bundle **file** explicitly rather than relying on
-/// `X509StoreBuilder::set_default_paths()`: `openssl` is vendored (its
-/// compiled-in defaults don't exist on macOS) and `openssl-probe` 0.2 has no
-/// macOS-specific paths — it points `SSL_CERT_DIR` at an empty `/etc/ssl/certs`,
-/// which `set_default_paths` accepts as a valid-but-empty store, turning every
-/// host into a false `Untrusted`. Loading a real bundle makes the store's
-/// emptiness observable (we only proceed if ≥1 cert parsed) and fixes macOS.
+/// Lazily builds (once) the trust store ([`build_trust_store`]), shared across
+/// all checks (`X509Store` is `Send + Sync`; concurrent read-only verification
+/// is the intended OpenSSL usage). Returns `None` only when no store could be
+/// built.
 fn system_trust_store() -> Option<&'static openssl::x509::store::X509Store> {
-    use openssl::x509::store::X509StoreBuilder;
     static STORE: std::sync::OnceLock<Option<openssl::x509::store::X509Store>> =
         std::sync::OnceLock::new();
     STORE
         .get_or_init(|| {
+            // What the user set, before openssl-probe fills in its guesses.
+            let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+            let file = set("SSL_CERT_FILE").map(std::path::PathBuf::from);
+            let dirs = set("SSL_CERT_DIR");
             // Configure SSL_CERT_FILE/DIR too, so reqwest's OpenSSL (used for
             // OCSP/CRL/CT fetches) also finds the system roots.
             // SAFETY: runs exactly once via `OnceLock`, at first trust check,
@@ -729,27 +765,237 @@ fn system_trust_store() -> Option<&'static openssl::x509::store::X509Store> {
             unsafe {
                 openssl_probe::try_init_openssl_env_vars();
             }
-            let mut builder = X509StoreBuilder::new().ok()?;
-            let mut added = false;
-            for path in trust_bundle_candidates() {
-                let Ok(pem) = std::fs::read(&path) else {
-                    continue;
-                };
-                let Ok(certs) = X509::stack_from_pem(&pem) else {
-                    continue;
-                };
-                for cert in certs {
-                    if builder.add_cert(cert).is_ok() {
-                        added = true;
-                    }
-                }
-                if added {
-                    break; // first usable bundle wins
-                }
+            for problem in trust_configuration_problems(file.as_deref(), dirs.as_deref()) {
+                warn!("{problem}");
             }
-            added.then(|| builder.build())
+            build_trust_store(&trust_bundle_candidates(), &trust_dir_candidates())
         })
         .as_ref()
+}
+
+/// Builds the trust store from the first CA bundle among `files` holding a
+/// certificate and every directory of hashed certificates among `dirs`, as
+/// the system, `SSL_CERT_FILE` or `SSL_CERT_DIR` give them, alone; or, when
+/// there are none, from the roots of Mozilla's root program built into the
+/// binary and, on Windows, the roots of the Windows certificate store (#269).
+///
+/// The Windows store holds only the roots Windows has downloaded so far, as it
+/// fetches the others when its own validation needs them, so on its own it
+/// would make public hosts read untrusted; Mozilla's list covers those, and the
+/// store adds the private CAs installed in it. Before, a machine without a CA
+/// bundle read every chain `Unknown`, which is never a finding.
+///
+/// We load a bundle **file** explicitly rather than relying on
+/// `X509StoreBuilder::set_default_paths()`: `openssl` is vendored (its
+/// compiled-in defaults don't exist on macOS) and `openssl-probe` 0.2 has no
+/// macOS-specific paths — it points `SSL_CERT_DIR` at an empty `/etc/ssl/certs`,
+/// which `set_default_paths` accepts as a valid-but-empty store, turning every
+/// host into a false `Untrusted`. Loading a real bundle makes the store's
+/// emptiness observable (we only proceed if ≥1 cert parsed) and fixes macOS;
+/// a directory counts only if it holds a file named as OpenSSL looks them up.
+fn build_trust_store(
+    files: &[std::path::PathBuf],
+    dirs: &[std::path::PathBuf],
+) -> Option<openssl::x509::store::X509Store> {
+    use openssl::x509::store::{X509Lookup, X509StoreBuilder};
+    let mut builder = X509StoreBuilder::new().ok()?;
+    let bundle = files.iter().find_map(|path| bundle_certificates(path));
+    let has_bundle = bundle.is_some();
+    for cert in bundle.into_iter().flatten() {
+        let _ = builder.add_cert(cert);
+    }
+    let dirs: Vec<&str> = dirs
+        .iter()
+        .filter(|dir| has_hashed_certificates(dir))
+        .filter_map(|dir| dir.to_str())
+        .collect();
+    let mut has_dirs = false;
+    if let (false, Ok(lookup)) = (dirs.is_empty(), builder.add_lookup(X509Lookup::hash_dir())) {
+        for dir in &dirs {
+            has_dirs |= lookup.add_dir(dir, openssl::ssl::SslFiletype::PEM).is_ok();
+        }
+    }
+    if has_bundle || has_dirs {
+        return Some(builder.build());
+    }
+    let bundled = webpki_root_certs::TLS_SERVER_ROOT_CERTS
+        .iter()
+        .map(|der| der.as_ref());
+    #[cfg(windows)]
+    let (windows, disallowed) = (windows_roots(), windows_store("Disallowed"));
+    #[cfg(windows)]
+    let bundled = bundled
+        .filter(|der| !disallowed.iter().any(|(distrusted, _)| distrusted == der))
+        .chain(windows.iter().map(Vec::as_slice));
+    store_of_roots(bundled)
+}
+
+/// The certificates of the CA bundle at `path`, if it has any.
+fn bundle_certificates(path: &std::path::Path) -> Option<Vec<X509>> {
+    let pem = std::fs::read(path).ok()?;
+    X509::stack_from_pem(&pem)
+        .ok()
+        .filter(|certs| !certs.is_empty())
+}
+
+/// Whether `dir` holds a file named as OpenSSL looks certificates up in a
+/// directory: the hash of the subject name in hex, a dot and a number.
+fn has_hashed_certificates(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        name.split_once('.').is_some_and(|(hash, number)| {
+            hash.len() == 8
+                && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+        })
+    })
+}
+
+/// A store whose trust anchors are the certificates in `ders`, each of them
+/// whether self-signed or not, as Windows trusts whatever is in its root
+/// store; Mozilla's are all self-signed.
+fn store_of_roots<'a>(
+    ders: impl Iterator<Item = &'a [u8]>,
+) -> Option<openssl::x509::store::X509Store> {
+    use openssl::x509::store::X509StoreBuilder;
+    use openssl::x509::verify::X509VerifyFlags;
+    let mut builder = X509StoreBuilder::new().ok()?;
+    builder.set_flags(X509VerifyFlags::PARTIAL_CHAIN).ok()?;
+    let added = ders
+        .filter_map(|der| X509::from_der(der).ok())
+        .map(|cert| builder.add_cert(cert));
+    (added.filter(Result::is_ok).count() > 0).then(|| builder.build())
+}
+
+/// What is wrong with the CA bundle (`SSL_CERT_FILE`) or directories
+/// (`SSL_CERT_DIR`) the user set, which are then not used, so that trust is
+/// not judged against other roots without a word.
+fn trust_configuration_problems(
+    file: Option<&std::path::Path>,
+    dirs: Option<&std::ffi::OsStr>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(file) = file.filter(|file| bundle_certificates(file).is_none()) {
+        problems.push(format!(
+            "SSL_CERT_FILE is set to {}, which has no certificate that could be read: \
+             it is not used to judge trust",
+            file.display()
+        ));
+    }
+    if let Some(dirs) = dirs {
+        if !std::env::split_paths(dirs).any(|dir| has_hashed_certificates(&dir)) {
+            problems.push(format!(
+                "SSL_CERT_DIR is set to {}, which has no certificate named as OpenSSL looks \
+                 them up (see `openssl rehash`): it is not used to judge trust",
+                dirs.to_string_lossy()
+            ));
+        }
+    }
+    problems
+}
+
+/// The roots of the Windows certificate store that it allows for TLS servers
+/// (the current user's `ROOT`, which includes the machine's), less those it
+/// trusts only until a date, as Microsoft does with roots it phases out,
+/// which OpenSSL could not apply, and those in its `Disallowed` store.
+#[cfg(windows)]
+fn windows_roots() -> Vec<Vec<u8>> {
+    let disallowed = windows_store("Disallowed");
+    windows_store("ROOT")
+        .into_iter()
+        .filter(|(der, for_servers)| {
+            *for_servers && !disallowed.iter().any(|(distrusted, _)| distrusted == der)
+        })
+        .map(|(der, _)| der)
+        .collect()
+}
+
+/// The certificates of the current user's Windows store `name`, each with
+/// whether Windows allows it for TLS servers with no date limit.
+#[cfg(windows)]
+fn windows_store(name: &str) -> Vec<(Vec<u8>, bool)> {
+    use windows_sys::Win32::Security::Cryptography::{
+        CertCloseStore, CertEnumCertificatesInStore, CertOpenSystemStoreW, CERT_CONTEXT,
+    };
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut certs = Vec::new();
+    // SAFETY: the store is opened, read and closed here. Each context that
+    // `CertEnumCertificatesInStore` returns is valid until the next call,
+    // which frees it, and its encoding is copied before then.
+    unsafe {
+        let store = CertOpenSystemStoreW(0, name.as_ptr());
+        if store.is_null() {
+            return certs;
+        }
+        let mut cert: *mut CERT_CONTEXT = std::ptr::null_mut();
+        loop {
+            cert = CertEnumCertificatesInStore(store, cert);
+            if cert.is_null() {
+                break;
+            }
+            let encoded = (*cert).pbCertEncoded;
+            let encoded = std::slice::from_raw_parts(encoded, (*cert).cbCertEncoded as usize);
+            certs.push((encoded.to_vec(), windows_allows_for_servers(cert)));
+        }
+        CertCloseStore(store, 0);
+    }
+    certs
+}
+
+/// Whether Windows allows `cert`, a valid certificate context, for TLS
+/// servers with no date limit.
+#[cfg(windows)]
+fn windows_allows_for_servers(
+    cert: *const windows_sys::Win32::Security::Cryptography::CERT_CONTEXT,
+) -> bool {
+    use windows_sys::Win32::Foundation::CRYPT_E_NOT_FOUND;
+    use windows_sys::Win32::Security::Cryptography::{
+        CertGetCertificateContextProperty, CertGetEnhancedKeyUsage,
+        CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID, CERT_DISALLOWED_FILETIME_PROP_ID,
+        CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID, CERT_NOT_BEFORE_FILETIME_PROP_ID, CTL_USAGE,
+    };
+    const SERVER_AUTH: &[u8] = b"1.3.6.1.5.5.7.3.1";
+    let dated = [
+        CERT_NOT_BEFORE_FILETIME_PROP_ID,
+        CERT_NOT_BEFORE_ENHKEY_USAGE_PROP_ID,
+        CERT_DISALLOWED_FILETIME_PROP_ID,
+        CERT_DISALLOWED_ENHKEY_USAGE_PROP_ID,
+    ];
+    // SAFETY: `cert` is a valid context; each call is given a buffer of the
+    // size the call before reported, aligned for `CTL_USAGE`.
+    unsafe {
+        let has = |property: u32| {
+            let mut len = 0;
+            CertGetCertificateContextProperty(cert, property, std::ptr::null_mut(), &mut len) != 0
+        };
+        if dated.into_iter().any(has) {
+            return false;
+        }
+        let mut len = 0;
+        if CertGetEnhancedKeyUsage(cert, 0, std::ptr::null_mut(), &mut len) == 0 {
+            return false;
+        }
+        let mut buffer = vec![0u64; (len as usize).div_ceil(8)];
+        let usage = buffer.as_mut_ptr().cast::<CTL_USAGE>();
+        if CertGetEnhancedKeyUsage(cert, 0, usage, &mut len) == 0 {
+            return false;
+        }
+        let count = (*usage).cUsageIdentifier as usize;
+        if count == 0 {
+            // No use listed: every use when none is set, otherwise none.
+            let error = std::io::Error::last_os_error().raw_os_error();
+            return error == Some(CRYPT_E_NOT_FOUND);
+        }
+        (0..count).any(|i| {
+            let oid = *(*usage).rgpszUsageIdentifier.add(i);
+            std::ffi::CStr::from_ptr(oid.cast()).to_bytes() == SERVER_AUTH
+        })
+    }
 }
 
 /// Candidate CA-bundle file paths, most-specific first: an explicit
@@ -774,6 +1020,14 @@ fn trust_bundle_candidates() -> Vec<std::path::PathBuf> {
     paths
 }
 
+/// Candidate directories of hashed certificates: those in `SSL_CERT_DIR`,
+/// which openssl-probe sets to what it located when the user did not.
+fn trust_dir_candidates() -> Vec<std::path::PathBuf> {
+    std::env::var_os("SSL_CERT_DIR")
+        .map(|dirs| std::env::split_paths(&dirs).collect())
+        .unwrap_or_default()
+}
+
 /// Verifies `leaf` against an explicit trust `store`, using `chain` as the
 /// untrusted intermediates for path building.
 ///
@@ -785,7 +1039,39 @@ fn validate_trust_with_store(
     leaf: &X509,
     chain: &[X509],
 ) -> TrustStatus {
-    verify_path(store, leaf, chain).0
+    match verify_path(store, leaf, chain) {
+        (TrustStatus::Trusted, path) => match not_for_tls_servers(&path) {
+            Some(reason) => TrustStatus::Untrusted { reason },
+            None => TrustStatus::Trusted,
+        },
+        (status, _) => status,
+    }
+}
+
+/// Why a trusted `path` (leaf first, anchor last) does not make a TLS server
+/// trusted, if it does not: a certificate in it, other than the anchor, whose
+/// extended key usage allows neither TLS servers nor any use (#271).
+///
+/// OpenSSL checks this only for a purpose, and its TLS server purpose also
+/// applies end-entity rules to whichever certificate is verified, a CA's when
+/// its own issuer is looked for, and refuses `anyExtendedKeyUsage`, which
+/// Chrome and the leaf's misissuance check accept. Clients use their own copy
+/// of the anchor.
+fn not_for_tls_servers(path: &[X509]) -> Option<String> {
+    let anchor = path.len().saturating_sub(1);
+    path[..anchor].iter().find_map(|cert| {
+        let uses = certext::usage(cert).ext_key_usage;
+        let allowed = uses.is_empty()
+            || uses
+                .iter()
+                .any(|use_| use_ == "serverAuth" || use_ == "anyExtendedKeyUsage");
+        (!allowed).then(|| {
+            format!(
+                "unsuitable certificate purpose: '{}' is not for TLS servers",
+                subject_display_name(cert)
+            )
+        })
+    })
 }
 
 /// [`validate_trust_with_store`], with the path it found when the leaf is
@@ -817,7 +1103,18 @@ fn verify_path(
 
     // Read the verdict — and, on failure, the reason — inside the closure while
     // the store context is live (`error()` reflects the last `verify_cert`).
-    let result = ctx.init(store, leaf, &intermediates, |c| match c.verify_cert() {
+    let result = ctx.init(store, leaf, &intermediates, trust_verdict);
+
+    // An internal error (not a verdict) degrades to Unknown — never Untrusted.
+    result.unwrap_or((TrustStatus::Unknown, Vec::new()))
+}
+
+/// Runs `verify_cert` on an initialized context and reads its verdict: the
+/// path when trusted, the reason otherwise.
+fn trust_verdict(
+    c: &mut openssl::x509::X509StoreContextRef,
+) -> Result<(TrustStatus, Vec<X509>), openssl::error::ErrorStack> {
+    match c.verify_cert() {
         Ok(true) => {
             let path = c.chain().into_iter().flatten().map(ToOwned::to_owned);
             Ok((TrustStatus::Trusted, path.collect()))
@@ -829,10 +1126,7 @@ fn verify_path(
             Vec::new(),
         )),
         Err(e) => Err(e),
-    });
-
-    // An internal error (not a verdict) degrades to Unknown — never Untrusted.
-    result.unwrap_or((TrustStatus::Unknown, Vec::new()))
+    }
 }
 
 /// Determines whether `cert` is valid for `hostname`.
@@ -1336,6 +1630,7 @@ fn build_grading_input(
             )
             .any(|status| matches!(status, RevocationStatus::Revoked(_))),
         is_untrusted: matches!(certificate.trust, TrustStatus::Untrusted { .. }),
+        trust_unknown: matches!(certificate.trust, TrustStatus::Unknown),
     }
 }
 
@@ -2001,9 +2296,9 @@ fn anchor_after(
     }
     // Otherwise only the presented chain can tell, and whoever presents a
     // chain that is not trusted could have made up its CA as well. Without a
-    // trust store, as on Windows, there is no telling whether the certificate
-    // is trusted, and the limits for the others would cut off the largest
-    // CRLs of public CAs.
+    // trust store, which only happens when none could be built, there is no
+    // telling whether the certificate is trusted, and the limits for the others
+    // would cut off the largest CRLs of public CAs.
     let issuer = revocation_issuer(cert, chain)?.clone();
     Ok(RevocationAnchor {
         issuer,
@@ -4080,6 +4375,7 @@ mod tests {
             accepts_weak_key_exchange: false,
             is_revoked: false,
             is_untrusted: false,
+            trust_unknown: false,
         };
         tls.grade = Some(grading::calculate_grade(&input));
         tls
@@ -7211,6 +7507,293 @@ mod tests {
             }
             other => panic!("expected Untrusted, got {other:?}"),
         }
+    }
+
+    /// Without a CA bundle, as on Windows, the store has the roots built into
+    /// the binary (#269), rather than not being built.
+    #[test]
+    fn test_without_a_bundle_the_store_has_the_built_in_roots() {
+        let unreadable = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(unreadable.path(), b"not a certificate").unwrap();
+        let missing = unreadable.path().with_extension("missing");
+        for candidates in [vec![], vec![missing, unreadable.path().to_path_buf()]] {
+            let store = super::build_trust_store(&candidates, &[]).unwrap();
+            let roots = store.all_certificates().len();
+            assert!(
+                roots >= webpki_root_certs::TLS_SERVER_ROOT_CERTS.len().min(100),
+                "{roots} roots"
+            );
+        }
+    }
+
+    /// A directory of hashed certificates, as `SSL_CERT_DIR` gives it, is used
+    /// alone, as a bundle is; one without such a file is not.
+    #[test]
+    fn test_a_directory_of_hashed_certificates_is_used() {
+        let (root, root_key) = make_test_ca("Directory Root");
+        let leaf = make_test_x509_signed_by("leaf.example.com", &root, &root_key);
+        let dir = tempfile::tempdir().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        std::fs::write(empty.path().join("README"), b"no certificates").unwrap();
+        let name = format!("{:08x}.0", root.subject_name_hash());
+        std::fs::write(dir.path().join(name), root.to_pem().unwrap()).unwrap();
+
+        let dirs = [empty.path().to_path_buf(), dir.path().to_path_buf()];
+        let store = super::build_trust_store(&[], &dirs).unwrap();
+        let chain = std::slice::from_ref(&leaf);
+        assert_eq!(
+            super::validate_trust_with_store(&store, &leaf, chain),
+            TrustStatus::Trusted
+        );
+        // The built-in roots were not added beside it.
+        assert!(store.all_certificates().len() < 10);
+        let store = super::build_trust_store(&[], &dirs[..1]).unwrap();
+        assert!(store.all_certificates().len() >= 100);
+    }
+
+    /// A bundle or directory set by the user that cannot be used is reported,
+    /// rather than other roots taking its place without a word.
+    #[test]
+    fn test_unusable_trust_settings_are_reported() {
+        let unreadable = tempfile::NamedTempFile::new().unwrap();
+        let empty = tempfile::tempdir().unwrap();
+        let problems = super::trust_configuration_problems(
+            Some(unreadable.path()),
+            Some(empty.path().as_os_str()),
+        );
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].starts_with("SSL_CERT_FILE is set to "));
+        assert!(problems[1].starts_with("SSL_CERT_DIR is set to "));
+        assert!(super::trust_configuration_problems(None, None).is_empty());
+    }
+
+    /// Without a bundle, a certificate among the roots counts as an anchor
+    /// even if it is not self-signed, as Windows trusts whatever is in its
+    /// root store, such as a CA whose own root is kept offline.
+    #[test]
+    fn test_a_root_that_is_not_self_signed_is_an_anchor() {
+        let (root, root_key) = make_test_ca("Offline Root");
+        let (issuing, issuing_key) =
+            make_test_cert_with_eku("Issuing CA", (&root, &root_key), true, None);
+        let (leaf, _) =
+            make_test_cert_with_eku("issued.example", (&issuing, &issuing_key), false, None);
+        let der = issuing.to_der().unwrap();
+        let store = super::store_of_roots(std::iter::once(der.as_slice())).unwrap();
+        assert_eq!(
+            super::validate_trust_with_store(&store, &leaf, std::slice::from_ref(&leaf)),
+            TrustStatus::Trusted
+        );
+    }
+
+    /// A CA bundle, as the system or `SSL_CERT_FILE` gives it, is used alone.
+    #[test]
+    fn test_a_bundle_is_used_alone() {
+        let (root, _) = make_test_ca("Bundle Root");
+        let bundle = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(bundle.path(), root.to_pem().unwrap()).unwrap();
+        let store = super::build_trust_store(&[bundle.path().to_path_buf()], &[]).unwrap();
+        let roots = store.all_certificates();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].to_der().unwrap(), root.to_der().unwrap());
+    }
+
+    /// The Windows store is read: the test runner's has roots.
+    #[cfg(windows)]
+    #[test]
+    fn test_the_windows_store_is_read() {
+        assert!(!super::windows_roots().is_empty());
+    }
+
+    /// The roots built into the binary make a public host trusted.
+    #[test]
+    #[ignore] // network: connects to google.com
+    fn test_built_in_roots_trust_a_public_host() {
+        let tls = TLS::from("google.com", Some(443), false, false).unwrap();
+        let chain = X509::stack_from_pem(tls.certificate.pem.as_bytes()).unwrap();
+        let store = super::build_trust_store(&[], &[]).unwrap();
+        assert_eq!(
+            super::validate_trust_with_store(&store, &chain[0], &chain),
+            TrustStatus::Trusted
+        );
+    }
+
+    /// A certificate for `cn` issued by `issuer`, a CA when `ca` is true,
+    /// with `eku` as its extended key usage when there is one.
+    fn make_test_cert_with_eku(
+        cn: &str,
+        issuer: (&X509, &PKey<Private>),
+        ca: bool,
+        eku: Option<openssl::x509::X509Extension>,
+    ) -> (X509, PKey<Private>) {
+        use openssl::x509::extension::{BasicConstraints, KeyUsage};
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_nid(openssl::nid::Nid::COMMONNAME, cn)
+            .unwrap();
+        let mut serial = BigNum::new().unwrap();
+        serial.rand(128, MsbOption::MAYBE_ZERO, false).unwrap();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder
+            .set_serial_number(&serial.to_asn1_integer().unwrap())
+            .unwrap();
+        builder.set_subject_name(&name.build()).unwrap();
+        builder.set_issuer_name(issuer.0.subject_name()).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(365).unwrap())
+            .unwrap();
+        if ca {
+            let constraints = BasicConstraints::new().critical().ca().build().unwrap();
+            builder.append_extension(constraints).unwrap();
+            let usage = KeyUsage::new().key_cert_sign().crl_sign().build().unwrap();
+            builder.append_extension(usage).unwrap();
+        }
+        if let Some(eku) = eku {
+            builder.append_extension(eku).unwrap();
+        }
+        builder.sign(issuer.1, MessageDigest::sha256()).unwrap();
+        (builder.build(), key)
+    }
+
+    /// Trust is for a TLS server, as clients check it (#271): an intermediate
+    /// limited to other uses, or a leaf that is, does not make a trusted chain.
+    #[test]
+    fn test_validate_trust_is_for_a_tls_server() {
+        use openssl::x509::extension::ExtendedKeyUsage;
+        let (root, root_key) = make_test_ca("Purpose Root");
+        let store = make_store(&[&root]);
+        let trust = |eku_of_intermediate: Option<openssl::x509::X509Extension>,
+                     eku_of_leaf: Option<openssl::x509::X509Extension>| {
+            let intermediate = make_test_cert_with_eku(
+                "Purpose Intermediate",
+                (&root, &root_key),
+                true,
+                eku_of_intermediate,
+            );
+            let (leaf, _) = make_test_cert_with_eku(
+                "purpose.example",
+                (&intermediate.0, &intermediate.1),
+                false,
+                eku_of_leaf,
+            );
+            super::validate_trust_with_store(&store, &leaf, &[leaf.clone(), intermediate.0])
+        };
+        let email = || Some(ExtendedKeyUsage::new().email_protection().build().unwrap());
+        let server = || Some(ExtendedKeyUsage::new().server_auth().build().unwrap());
+        let client = || Some(ExtendedKeyUsage::new().client_auth().build().unwrap());
+        let any = || {
+            Some(
+                ExtendedKeyUsage::new()
+                    .other("2.5.29.37.0")
+                    .build()
+                    .unwrap(),
+            )
+        };
+
+        assert_eq!(trust(None, None), TrustStatus::Trusted);
+        assert_eq!(trust(server(), server()), TrustStatus::Trusted);
+        // Any use, as Chrome and the leaf's misissuance check accept it.
+        assert_eq!(trust(any(), any()), TrustStatus::Trusted);
+        for (intermediate, leaf) in [(email(), None), (email(), server()), (None, client())] {
+            match trust(intermediate, leaf) {
+                TrustStatus::Untrusted { reason } => {
+                    assert!(reason.contains("purpose"), "unexpected reason: {reason}")
+                }
+                other => panic!("expected Untrusted, got {other:?}"),
+            }
+        }
+    }
+
+    /// The issuer of an intermediate, looked up for its revocation, is still
+    /// found in the trust store: what it may be used for is not a TLS
+    /// server's, which only the trust verdict checks.
+    #[test]
+    fn test_the_revocation_issuer_of_an_intermediate_is_its_trusted_root() {
+        let (root, root_key) = make_test_ca("Anchor Root");
+        let (intermediate, _) =
+            make_test_cert_with_eku("Anchor Intermediate", (&root, &root_key), true, None);
+        let store = make_store(&[&root]);
+        let chain = [intermediate.clone()];
+        let anchor = super::revocation_anchor_with(Some(&store), &intermediate, &chain).unwrap();
+        assert!(anchor.trusted);
+        assert_eq!(anchor.issuer.to_der().unwrap(), root.to_der().unwrap());
+    }
+
+    /// `cert` with its signature algorithm replaced, in both places, by one
+    /// OpenSSL does not know.
+    fn with_unknown_signature_algorithm(cert: &X509) -> X509 {
+        // sha256WithRSAEncryption, and the same arc ending in 127.
+        let known = [
+            0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b,
+        ];
+        let mut der = cert.to_der().unwrap();
+        let mut replaced = 0;
+        let mut i = 0;
+        while i + known.len() <= der.len() {
+            if der[i..i + known.len()] == known {
+                der[i + known.len() - 1] = 0x7f;
+                replaced += 1;
+            }
+            i += 1;
+        }
+        assert_eq!(replaced, 2);
+        X509::from_der(&der).unwrap()
+    }
+
+    /// A signature made with an algorithm this build does not know is not
+    /// reported, as clients that know it may accept it, nor is the signature
+    /// of a root, found as its own issuer, that cannot be checked (#273).
+    #[test]
+    fn test_analyze_chain_leaves_alone_what_this_build_cannot_check() {
+        let (root, root_key) = make_test_ca("Unknown Algorithm Root");
+        let leaf = make_test_x509_signed_by("leaf.example.com", &root, &root_key);
+        for chain in [
+            vec![leaf.clone(), with_unknown_signature_algorithm(&root)],
+            vec![with_unknown_signature_algorithm(&leaf), root.clone()],
+        ] {
+            let warnings = super::analyze_certificate_chain(&chain[0], &chain);
+            assert!(
+                !warnings
+                    .iter()
+                    .any(|w| matches!(w, SecurityWarning::InvalidChainSignature(_))),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    /// A signature OpenSSL cannot check against the issuer's key, here an
+    /// ECDSA signature and an RSA key, is reported like one that does not
+    /// match (#273): no client can verify it either.
+    #[test]
+    fn test_analyze_chain_reports_a_signature_that_cannot_be_verified() {
+        use openssl::ec::{EcGroup, EcKey};
+        let (ca, _) = make_test_x509("Real CA");
+        let group = EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
+        let ec_key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let leaf = make_test_x509_signed_by("leaf.example.com", &ca, &ec_key);
+        assert!(leaf.verify(&ca.public_key().unwrap()).is_err());
+
+        let warnings = super::analyze_certificate_chain(&leaf, &[leaf.clone(), ca.clone()]);
+        let messages: Vec<&String> = warnings
+            .iter()
+            .filter_map(|w| match w {
+                SecurityWarning::InvalidChainSignature(message) => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(messages.len(), 1, "got: {warnings:?}");
+        assert!(
+            messages[0].starts_with(
+                "Signature of certificate 'leaf.example.com' by its issuer 'Real CA' \
+                 could not be verified: "
+            ),
+            "{}",
+            messages[0]
+        );
     }
 
     /// Creates a certificate signed with a weak algorithm (SHA1).
