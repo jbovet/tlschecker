@@ -5,47 +5,110 @@ on:
     branches: [ "main" ]
   pull_request:
 
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run it replaces. Runs on main have
+# a group of their own, so they always finish (and save the cache).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
+# The toolchains come from the runner's own rustup, so no third-party action
+# is needed to install them. The cache holds the compiled dependencies (the
+# vendored OpenSSL above all); only main saves it, and pull requests read it.
 jobs:
-  build:
-
+  lint:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 30
     steps:
-    - uses: actions/checkout@v7
-    - name: rustfmt
-      run: cargo fmt --all -- --check
-    - name: clippy
-      run: cargo clippy --all-targets --verbose -- -D warnings
-    - name: Build
-      run: cargo build --verbose
-    - name: Run tests
-      run: cargo test --verbose
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Not `stable`: clippy 1.101 rejects code that is on main. Once that is
+      # fixed this can go back to stable, and rustdoc can be checked too.
+      - name: Install Rust (1.100.1)
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy --no-self-update
+          rustup default 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: rustfmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      # What a library consumer who skips the dashboard compiles.
+      - name: clippy (library without the tui feature)
+        run: cargo clippy --locked --lib --tests --no-default-features -- -D warnings
 
-  # Releases ship a Windows binary (#215): run the offline suite there too, so
-  # a Unix-only assumption fails the pull request instead of the release.
-  windows:
-
-    runs-on: windows-latest
-
-    steps:
-    - uses: actions/checkout@v7
-    - name: Run tests
-      run: cargo test --locked
-  read_msrv:
-    name: Read MSRV
-    uses: actions-rust-lang/msrv/.github/workflows/msrv.yml@main
-
-  build_and_test:
-    uses: actions-rust-lang/msrv/.github/workflows/msrv.yml@main
-    needs:
-      - read_msrv
-
+  # The offline suite on every system a release ships a binary for, so an
+  # assumption that holds on only one of them fails the pull request instead
+  # of the release.
+  test:
     strategy:
       fail-fast: false
       matrix:
-        version:
-          - { name: msrv, version: "${{ needs.read_msrv.outputs.msrv }}" }
-          - { name: stable, version: stable }
+        os: [ ubuntu-latest, windows-latest, macos-latest ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust (stable)
+        shell: bash # stops at the first error on Windows too; pwsh does not
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run tests
+        run: cargo test --locked
+
+  # The oldest Rust the crate claims to support, read from `rust-version` in
+  # Cargo.toml so the two cannot disagree.
+  msrv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust (rust-version)
+        run: |
+          msrv=$(sed -n 's/^rust-version *= *"\([^"]*\)".*/\1/p' Cargo.toml)
+          if [ -z "$msrv" ]; then
+            echo "::error file=Cargo.toml::rust-version not found"
+            exit 1
+          fi
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          rustup default "$msrv"
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run tests
+        run: cargo test --locked
+
+  # The only check the protection of main requires, so jobs can be renamed or
+  # added without touching the repository settings. List every job above in
+  # `needs`: one that is missing here cannot block a merge. `always()` matters:
+  # without it a failed job would leave this one skipped, and GitHub counts a
+  # skipped required check as passed.
+  ci-ok:
+    if: always()
+    needs: [ lint, test, msrv ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check that every job passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e 'all(.[]; .result == "success")' <<< "$NEEDS" > /dev/null
