@@ -9,6 +9,34 @@
       "matchManagers": ["cargo"],
       "matchPackageNames": ["foreign-types"],
       "allowedVersions": "<0.4"
+    },
+    {
+      "description": "Docker images are updated for a new major version only. Renovate keeps the precision of a tag, so the others name just the major (`rust:1-slim-bookworm`); Grafana publishes no such tag, so it names the minor (`13.4`), which receives its patches, and its minor updates are turned off here.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["grafana/grafana"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "enabled": false
+    },
+    {
+      "description": "One pull request a month for the crate updates that Cargo considers compatible. Below 1.0 a minor version can break, so those keep a pull request of their own.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "crates (non-major)",
+      "schedule": ["* * 1 * *"]
+    },
+    {
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor"],
+      "matchCurrentVersion": "!/^0/",
+      "groupName": "crates (non-major)",
+      "schedule": ["* * 1 * *"]
+    },
+    {
+      "description": "The same for GitHub Actions. `digest` covers the ones pinned to a commit that is no release.",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["minor", "patch", "digest"],
+      "groupName": "GitHub Actions (non-major)",
+      "schedule": ["* * 1 * *"]
     }
   ]
 }

@@ -8,12 +8,12 @@ name: tlschecker-monitoring
 
 services:
   pushgateway:
-    image: prom/pushgateway:v1.11.5
+    image: prom/pushgateway:v1
     ports:
       - "127.0.0.1:9091:9091"
 
   prometheus:
-    image: prom/prometheus:v3.16.0
+    image: prom/prometheus:v3
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -26,7 +26,7 @@ services:
       - pushgateway
 
   grafana:
-    image: grafana/grafana:13.4.0
+    image: grafana/grafana:13.4
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
