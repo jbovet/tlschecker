@@ -778,13 +778,13 @@ fn validate_trust_with_store(
     verify_path(store, leaf, chain).0
 }
 
-/// [`validate_trust_with_store`], with the certificate that the path it found
-/// takes as the leaf's issuer when the leaf is trusted.
+/// [`validate_trust_with_store`], with the path it found when the leaf is
+/// trusted: the leaf first, the trust anchor last.
 fn verify_path(
     store: &openssl::x509::store::X509Store,
     leaf: &X509,
     chain: &[X509],
-) -> (TrustStatus, Option<X509>) {
+) -> (TrustStatus, Vec<X509>) {
     use openssl::x509::X509StoreContext;
 
     // Untrusted intermediates: everything the server presented except the leaf.
@@ -793,7 +793,7 @@ fn verify_path(
     // intermediates.
     let mut intermediates = match openssl::stack::Stack::<X509>::new() {
         Ok(s) => s,
-        Err(_) => return (TrustStatus::Unknown, None),
+        Err(_) => return (TrustStatus::Unknown, Vec::new()),
     };
     let leaf_der = leaf.to_der().ok();
     for cert in chain.iter().filter(|cert| cert.to_der().ok() != leaf_der) {
@@ -802,30 +802,27 @@ fn verify_path(
 
     let mut ctx = match X509StoreContext::new() {
         Ok(c) => c,
-        Err(_) => return (TrustStatus::Unknown, None),
+        Err(_) => return (TrustStatus::Unknown, Vec::new()),
     };
 
     // Read the verdict — and, on failure, the reason — inside the closure while
     // the store context is live (`error()` reflects the last `verify_cert`).
     let result = ctx.init(store, leaf, &intermediates, |c| match c.verify_cert() {
         Ok(true) => {
-            // The path starts at the leaf; a leaf that is itself trusted is
-            // its own issuer.
-            let path = c.chain();
-            let issuer = path.and_then(|path| path.get(1).or_else(|| path.get(0)));
-            Ok((TrustStatus::Trusted, issuer.map(ToOwned::to_owned)))
+            let path = c.chain().into_iter().flatten().map(ToOwned::to_owned);
+            Ok((TrustStatus::Trusted, path.collect()))
         }
         Ok(false) => Ok((
             TrustStatus::Untrusted {
                 reason: c.error().error_string().to_string(),
             },
-            None,
+            Vec::new(),
         )),
         Err(e) => Err(e),
     });
 
     // An internal error (not a verdict) degrades to Unknown — never Untrusted.
-    result.unwrap_or((TrustStatus::Unknown, None))
+    result.unwrap_or((TrustStatus::Unknown, Vec::new()))
 }
 
 /// Determines whether `cert` is valid for `hostname`.
@@ -1575,51 +1572,109 @@ fn revocation_anchor(cert: &X509, chain: &[X509]) -> Result<RevocationAnchor, St
     revocation_anchor_with(system_trust_store(), cert, chain)
 }
 
-/// The issuer in a trusted path for `cert`, built from the presented chain or,
-/// failing that, from it with one candidate issuer at a time. OpenSSL takes
-/// the first presented certificate that may have issued another, and does not
-/// try the next one when that path fails, so one placed in front of the real
-/// issuer would keep the certificate from being trusted and leave the issuer
-/// to the presented chain.
-fn trusted_issuer(
+/// What [`trusted_path`] found.
+enum PathSearch {
+    /// A trusted path: the certificate first, the trust anchor last.
+    Found(Vec<X509>),
+    /// No trusted path through the presented certificates.
+    NotFound,
+    /// The search ran out before trying every path: the chain holds more
+    /// certificates that may be in its path, or a longer path, than a CA
+    /// sends.
+    GaveUp,
+}
+
+/// Paths [`trusted_path`] validates at most, after the presented chain.
+const MAX_PATHS_TRIED: usize = 16;
+/// Signatures [`trusted_path`] checks at most to find them.
+const MAX_SIGNATURES_CHECKED: usize = 64;
+/// Presented certificates in a path [`trusted_path`] tries, at most.
+const MAX_PATH_LENGTH: usize = 8;
+
+/// The path in which trust validation finds `cert` trusted: built from the
+/// presented chain or, failing that, through the presented certificates one
+/// link at a time (#274).
+///
+/// OpenSSL takes the first presented certificate that may have issued another
+/// and does not try the next one when the path through it fails, so a
+/// certificate placed in front of a real issuer, at any level, would keep the
+/// certificate from being trusted and leave its issuer to the presented chain.
+/// The search follows only links where the name matches and the key verifies
+/// the signature, and validates each path with only its own certificates, so
+/// that OpenSSL has no choice to make. It tries every path of one length
+/// before any longer one, so that a certificate whose key signed many others
+/// cannot use the search up before a real issuer beside it is tried, and it
+/// ends a path at a self-signed certificate, as OpenSSL does.
+fn trusted_path(
     store: &openssl::x509::store::X509Store,
     cert: &X509,
     chain: &[X509],
-) -> Option<X509> {
-    /// The most candidates tried, each costing a path validation.
-    const MAX_CANDIDATES: usize = 8;
-    let trusted = |chain: &[X509]| match verify_path(store, cert, chain) {
-        (TrustStatus::Trusted, issuer) => issuer,
-        _ => None,
-    };
-    if let Some(issuer) = trusted(chain) {
-        return Some(issuer);
+) -> PathSearch {
+    if let (TrustStatus::Trusted, path) = verify_path(store, cert, chain) {
+        return PathSearch::Found(path);
     }
+    let ders: Vec<Option<Vec<u8>>> = chain.iter().map(|c| c.to_der().ok()).collect();
     let cert_der = cert.to_der().ok();
-    let candidate = |other: &X509| {
-        other.to_der().ok() != cert_der
-            && (cert
-                .issuer_name()
-                .try_cmp(other.subject_name())
-                .is_ok_and(|order| order.is_eq())
-                || other
-                    .public_key()
-                    .is_ok_and(|key| matches!(cert.verify(&key), Ok(true))))
-    };
-    let candidates: Vec<usize> = (0..chain.len())
-        .filter(|&i| candidate(&chain[i]))
-        .take(MAX_CANDIDATES)
-        .collect();
-    if candidates.len() < 2 {
-        return None;
+    let mut paths = MAX_PATHS_TRIED;
+    let mut signatures = MAX_SIGNATURES_CHECKED;
+    // The presented certificates above `cert` in each path, by index.
+    let mut waiting: std::collections::VecDeque<Vec<usize>> = [Vec::new()].into();
+    while let Some(path) = waiting.pop_front() {
+        let last = path.last().map_or(cert, |&i| &chain[i]);
+        if !path.is_empty() && is_self_signed_certificate(last) {
+            continue;
+        }
+        let Some(issuers) = issuers_among(last, &cert_der, chain, &ders, &mut signatures) else {
+            return PathSearch::GaveUp;
+        };
+        for i in issuers {
+            // A certificate that is already in the path would make a loop.
+            if path.iter().any(|&j| ders[j] == ders[i]) {
+                continue;
+            }
+            if paths == 0 || path.len() == MAX_PATH_LENGTH {
+                return PathSearch::GaveUp;
+            }
+            paths -= 1;
+            let longer: Vec<usize> = path.iter().copied().chain([i]).collect();
+            let certs: Vec<X509> = longer.iter().map(|&j| chain[j].clone()).collect();
+            if let (TrustStatus::Trusted, found) = verify_path(store, cert, &certs) {
+                return PathSearch::Found(found);
+            }
+            waiting.push_back(longer);
+        }
     }
-    candidates.iter().find_map(|&kept| {
-        let alone: Vec<X509> = (0..chain.len())
-            .filter(|i| *i == kept || !candidates.contains(i))
-            .map(|i| chain[i].clone())
-            .collect();
-        trusted(&alone)
-    })
+    PathSearch::NotFound
+}
+
+/// The certificates of `chain`, other than the one encoded as `skip` and one
+/// per encoding (`ders`), whose name is `subject`'s issuer and whose key
+/// verifies its signature; `None` when that takes more signature checks than
+/// are left in `signatures`.
+fn issuers_among(
+    subject: &X509,
+    skip: &Option<Vec<u8>>,
+    chain: &[X509],
+    ders: &[Option<Vec<u8>>],
+    signatures: &mut usize,
+) -> Option<Vec<usize>> {
+    let mut issuers: Vec<usize> = Vec::new();
+    for (i, candidate) in chain.iter().enumerate() {
+        let named = subject
+            .issuer_name()
+            .try_cmp(candidate.subject_name())
+            .is_ok_and(|order| order.is_eq());
+        let seen = issuers.iter().any(|&j| ders[j] == ders[i]);
+        if !named || seen || ders[i].is_none() || ders[i] == *skip {
+            continue;
+        }
+        *signatures = signatures.checked_sub(1)?;
+        let key = candidate.public_key();
+        if key.is_ok_and(|key| matches!(subject.verify(&key), Ok(true))) {
+            issuers.push(i);
+        }
+    }
+    Some(issuers)
 }
 
 fn revocation_anchor_with(
@@ -1627,11 +1682,25 @@ fn revocation_anchor_with(
     cert: &X509,
     chain: &[X509],
 ) -> Result<RevocationAnchor, String> {
-    if let Some(issuer) = store.and_then(|store| trusted_issuer(store, cert, chain)) {
-        return Ok(RevocationAnchor {
-            issuer,
-            trusted: true,
-        });
+    match store.map(|store| trusted_path(store, cert, chain)) {
+        // The path starts at the certificate; one that is itself trusted is
+        // its own issuer.
+        Some(PathSearch::Found(path)) => {
+            if let Some(issuer) = path.get(1).or_else(|| path.first()) {
+                return Ok(RevocationAnchor {
+                    issuer: issuer.clone(),
+                    trusted: true,
+                });
+            }
+        }
+        // Such a chain was made so: a certificate in it that may have issued
+        // this one cannot be told from a made-up one.
+        Some(PathSearch::GaveUp) => {
+            return Err(
+                "the presented chain has too many paths through it to try them all".to_string(),
+            )
+        }
+        Some(PathSearch::NotFound) | None => {}
     }
     // Otherwise only the presented chain can tell, and whoever presents a
     // chain that is not trusted could have made up its CA as well. Without a
@@ -6085,6 +6154,166 @@ mod tests {
             assert_eq!(
                 anchor.issuer.to_der().unwrap(),
                 pki.intermediate.0.to_der().unwrap()
+            );
+        }
+
+        /// Certificates with the issuer's name in front of it, as many as the
+        /// search used to stop at, do not hide the trusted path: they did not
+        /// sign the certificate.
+        #[test]
+        fn test_revocation_anchor_finds_the_path_behind_many_decoys() {
+            let pki = pki();
+            let store = trusting(&pki.root.0);
+            let other = issue("Other CA", Role::Ca, None);
+            let mut chain = vec![pki.leaf.0.clone()];
+            let decoy = || issue("Test OCSP Intermediate", Role::Ca, Some(&other)).0;
+            chain.extend(std::iter::repeat_with(decoy).take(8));
+            let key = key_matching_signature_of(&pki.leaf.0);
+            chain.push(ca_for_key("Test OCSP Intermediate", &key));
+            chain.push(pki.intermediate.0.clone());
+            let anchor = crate::revocation_anchor_with(Some(&store), &pki.leaf.0, &chain).unwrap();
+            assert!(anchor.trusted);
+            assert_eq!(
+                anchor.issuer.to_der().unwrap(),
+                pki.intermediate.0.to_der().unwrap()
+            );
+        }
+
+        /// A certificate with the name of an issuer higher up, in front of
+        /// it, breaks OpenSSL's path as one in front of the first issuer does.
+        #[test]
+        fn test_revocation_anchor_finds_the_path_behind_a_decoy_higher_up() {
+            let root = issue("Deep Root", Role::Ca, None);
+            let upper = issue("Deep Upper CA", Role::Ca, Some(&root));
+            let lower = issue("Deep Lower CA", Role::Ca, Some(&upper));
+            let leaf = issue("deep.example", Role::Leaf, Some(&lower));
+            let other = issue("Other CA", Role::Ca, None);
+            let decoy = issue("Deep Upper CA", Role::Ca, Some(&other)).0;
+            let forged = ca_for_key("Deep Lower CA", &key_matching_signature_of(&leaf.0));
+            let chain = [
+                leaf.0.clone(),
+                forged,
+                lower.0.clone(),
+                decoy,
+                upper.0.clone(),
+            ];
+            let store = trusting(&root.0);
+            let anchor = crate::revocation_anchor_with(Some(&store), &leaf.0, &chain).unwrap();
+            assert!(anchor.trusted);
+            assert_eq!(anchor.issuer.to_der().unwrap(), lower.0.to_der().unwrap());
+        }
+
+        /// A chain with more certificates that may have issued one than can be
+        /// tried was made so; none of them is taken as the issuer.
+        #[test]
+        fn test_revocation_anchor_of_a_chain_with_too_many_issuers() {
+            let pki = pki();
+            let store = trusting(&pki.root.0);
+            let mut chain = vec![pki.leaf.0.clone()];
+            chain.extend((0..20).map(|_| {
+                let key = key_matching_signature_of(&pki.leaf.0);
+                ca_for_key("Test OCSP Intermediate", &key)
+            }));
+            chain.push(pki.intermediate.0.clone());
+            assert_eq!(
+                crate::revocation_anchor_with(Some(&store), &pki.leaf.0, &chain).map(|_| ()),
+                Err(
+                    "the presented chain has too many paths through it to try them all".to_string()
+                )
+            );
+        }
+
+        /// Copies of a self-signed root, issued again with the same key, end a
+        /// path, as in OpenSSL, rather than being tried in every order.
+        #[test]
+        fn test_copies_of_an_untrusted_root_do_not_use_the_search_up() {
+            let pki = pki();
+            let store = trusting(&issue("Other Root", Role::Ca, None).0);
+            let mut chain = vec![pki.leaf.0.clone(), pki.intermediate.0.clone()];
+            chain.extend(
+                (1..=4)
+                    .map(|days| ca_for_key_valid("Test OCSP Root", &pki.root.1, (0, 365 + days))),
+            );
+            let anchor = crate::revocation_anchor_with(Some(&store), &pki.leaf.0, &chain).unwrap();
+            assert!(!anchor.trusted);
+            assert_eq!(
+                anchor.issuer.to_der().unwrap(),
+                pki.intermediate.0.to_der().unwrap()
+            );
+        }
+
+        /// A certificate for `subject`, named as issued by `issuer`, with
+        /// `key` and signed with `signer`.
+        fn cert_with(
+            subject: &str,
+            issuer: &str,
+            serial: u32,
+            key: &PKey<Private>,
+            signer: &PKey<Private>,
+        ) -> X509 {
+            let name = |cn: &str| {
+                let mut name = X509NameBuilder::new().unwrap();
+                name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
+                name.build()
+            };
+            let mut builder = X509Builder::new().unwrap();
+            builder.set_version(2).unwrap();
+            let serial = BigNum::from_u32(serial).unwrap().to_asn1_integer().unwrap();
+            builder.set_serial_number(&serial).unwrap();
+            builder.set_subject_name(&name(subject)).unwrap();
+            builder.set_issuer_name(&name(issuer)).unwrap();
+            builder.set_pubkey(key).unwrap();
+            let day = |n: i64| Asn1Time::from_unix(now() + n * DAY).unwrap();
+            builder.set_not_before(&day(0)).unwrap();
+            builder.set_not_after(&day(365)).unwrap();
+            let constraints = BasicConstraints::new().critical().ca().build().unwrap();
+            builder.append_extension(constraints).unwrap();
+            builder.sign(signer, MessageDigest::sha256()).unwrap();
+            builder.build()
+        }
+
+        /// A made-up issuer whose key signed many certificates named for its
+        /// own issuer does not use the search up before the real issuer, beside
+        /// it, is tried.
+        #[test]
+        fn test_revocation_anchor_tries_every_issuer_before_their_issuers() {
+            let pki = pki();
+            let store = trusting(&pki.root.0);
+            let key = key_matching_signature_of(&pki.leaf.0);
+            let forged = cert_with("Test OCSP Intermediate", "Forged Parent", 1, &key, &key);
+            let mut chain = vec![pki.leaf.0.clone(), forged];
+            chain.extend((2..22).map(|n| cert_with("Forged Parent", "Forged Root", n, &key, &key)));
+            chain.push(pki.intermediate.0.clone());
+            let anchor = crate::revocation_anchor_with(Some(&store), &pki.leaf.0, &chain).unwrap();
+            assert!(anchor.trusted);
+            assert_eq!(
+                anchor.issuer.to_der().unwrap(),
+                pki.intermediate.0.to_der().unwrap()
+            );
+        }
+
+        /// A trusted path longer than the search goes is not taken for no
+        /// path, which would leave the issuer to the presented chain.
+        #[test]
+        fn test_a_path_longer_than_the_search_goes_is_not_taken_for_none() {
+            let root = issue("Long Root", Role::Ca, None);
+            let mut issuer = root.clone();
+            let mut above = Vec::new();
+            for i in 0..=crate::MAX_PATH_LENGTH {
+                issuer = issue(&format!("Long CA {i}"), Role::Ca, Some(&issuer));
+                above.push(issuer.0.clone());
+            }
+            let leaf = issue("long.example", Role::Leaf, Some(&issuer));
+            let other = issue("Other CA", Role::Ca, None);
+            let name = format!("Long CA {}", crate::MAX_PATH_LENGTH);
+            let mut chain = vec![leaf.0.clone(), issue(&name, Role::Ca, Some(&other)).0];
+            chain.extend(above.into_iter().rev());
+            let store = trusting(&root.0);
+            assert_eq!(
+                crate::revocation_anchor_with(Some(&store), &leaf.0, &chain).map(|_| ()),
+                Err(
+                    "the presented chain has too many paths through it to try them all".to_string()
+                )
             );
         }
 

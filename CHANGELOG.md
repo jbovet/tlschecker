@@ -76,10 +76,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that does, and serve a chain with it in front of the real issuer, so that a
   response or CRL signed with that key reports the certificate as good (#274).
   For a certificate from a trusted CA, the issuer now comes from the path that
-  trust validation built, also when a certificate in front of the real issuer
-  makes that fail. Otherwise it must also be a CA, and not have an EC key on a
-  curve given by its parameters. This takes a trust store: without one, as in
-  the Windows build, a made-up RSA key cannot be told apart (see #271).
+  trust validation built, also when certificates placed in front of a real
+  issuer, at any level, make that fail; a chain with more of them than can be
+  tried gives `unknown`. Otherwise it must also be a CA, and not have an EC key
+  on a curve given by its parameters. Such a chain is reported as untrusted,
+  and its revocation status is only as good as the issuer it presents: one
+  that leaves out the real issuer can still have a made-up RSA one counted.
+  Without a trust store, as in the Windows build, that holds for every chain
+  (see #269).
 - OCSP gave no result when the issuer came from the trust store rather than
   from the chain the server presented, and signed its responses itself.
 
