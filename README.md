@@ -531,6 +531,8 @@ When you enable revocation checking, TLSChecker will:
 2. If OCSP doesn't provide a definitive answer, fall back to CRL checking
 3. Report the certificate as revoked if either method indicates revocation
 
+An OCSP response or a CRL counts only if it is signed by the certificate's issuer. For a certificate from a trusted CA, that is the issuer in the path to the trusted root; otherwise, the one in the chain the server presented, if it is a CA.
+
 The revocation status is shown the same way in every output (summary, text, and the dashboard):
 - **Not revoked**: confirmed by OCSP or CRL
 - **Revoked**: the certificate has been revoked, with how or when when available, e.g. `Revoked (via CRL)`
@@ -548,6 +550,7 @@ Example with a revoked certificate:
 - Real-time check with the certificate authority
 - Faster and more up-to-date than CRLs
 - May not be supported by all certificate authorities
+- A response that does not say when it expires counts for one day only, and a CRL that does not say so for seven days
 
 **CRL (Certificate Revocation List)**:
 - Downloads and checks the CA's published list of revoked certificates
