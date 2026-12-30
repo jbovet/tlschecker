@@ -4,6 +4,8 @@ on:
   push:
     branches: [ "main" ]
   pull_request:
+  # publish.yml runs these same jobs on a tag before it publishes anything.
+  workflow_call:
 
 permissions:
   contents: read
@@ -21,6 +23,9 @@ env:
 # is needed to install them. The cache holds the compiled dependencies (the
 # vendored OpenSSL above all); only main saves it, and pull requests read it.
 jobs:
+  # On a tag this reports but never fails: a Rust released after the commit was
+  # merged can bring a new lint, and a tagged commit cannot be fixed. Skipping
+  # the job instead could make GitHub skip the jobs that publish, too.
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -36,13 +41,17 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: rustfmt
+        continue-on-error: ${{ github.ref_type == 'tag' }}
         run: cargo fmt --all -- --check
       - name: clippy
+        continue-on-error: ${{ github.ref_type == 'tag' }}
         run: cargo clippy --locked --all-targets -- -D warnings
       # What a library consumer who skips the dashboard compiles.
       - name: clippy (library without the tui feature)
+        continue-on-error: ${{ github.ref_type == 'tag' }}
         run: cargo clippy --locked --lib --tests --no-default-features -- -D warnings
       - name: rustdoc
+        continue-on-error: ${{ github.ref_type == 'tag' }}
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --locked --no-deps
