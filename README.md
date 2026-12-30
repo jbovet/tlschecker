@@ -118,6 +118,15 @@ The dashboard needs a terminal, so it only opens with `-it`; without it the
 container prints the summary, as in pipelines and CI. To build the image
 yourself: `docker build -t tlschecker:local .`
 
+The image holds the binary, glibc and the CA certificates, and no shell, so
+`docker exec … sh` does not work in it. To trust a private CA, mount a bundle
+that has the system roots plus your CA:
+
+```sh
+docker run --rm -v "$PWD/bundle-with-my-ca.pem:/ca.pem:ro" -e SSL_CERT_FILE=/ca.pem \
+  josebovet/tlschecker internal.example.com
+```
+
 ## How to use
 
 `tlschecker --help` lists every flag, with the exit codes at the end.

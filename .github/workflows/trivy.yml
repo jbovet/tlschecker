@@ -38,6 +38,25 @@ jobs:
         run: |
           docker build -t docker.io/josebovet/tlschecker:${{ github.sha }} .
 
+      # The runtime image has only what the binary needs, so check that nothing
+      # is missing: a library would stop it from starting, but without the CA
+      # certificates it would run and no longer report untrusted chains.
+      - name: Smoke test the image
+        env:
+          IMAGE: docker.io/josebovet/tlschecker:${{ github.sha }}
+        run: |
+          docker run --rm --read-only --cap-drop ALL "$IMAGE" --version
+          bundle=$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE" | sed -n 's/^SSL_CERT_FILE=//p')
+          container=$(docker create "$IMAGE")
+          docker cp "$container:${bundle:?SSL_CERT_FILE is not set}" ca.crt
+          docker rm "$container" > /dev/null
+          roots=$(grep -c 'BEGIN CERTIFICATE' ca.crt || true)
+          echo "$bundle: $roots CA certificates"
+          if [ "$roots" -lt 100 ]; then
+            echo "::error::the image has too few CA certificates to verify chains"
+            exit 1
+          fi
+
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@22438a435773de8c97dc0958cc0b823c45b064ac
         with:
