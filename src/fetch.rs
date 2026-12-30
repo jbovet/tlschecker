@@ -25,17 +25,21 @@ const MAX_STALL: Duration = Duration::from_secs(5);
 /// `limit` bytes, or why there is none.
 ///
 /// The first [`FREE_BYTES`] must arrive within `time`. If there are more,
-/// `set_aside` is called with the size of the whole body, may wait for that
-/// much memory, and may refuse. The rest then has as long as it takes at
-/// [`MIN_RATE`].
+/// `set_aside` is called with the size of the whole body, and returns for how
+/// long that much memory can be kept, or refuses. It must not wait for it: a
+/// server drops a client that stops reading. The rest then has as long as it
+/// takes at [`MIN_RATE`], and not longer than that.
 pub(crate) fn fetch(
     request: impl FnOnce(&Client) -> RequestBuilder,
     time: Duration,
     limit: usize,
-    set_aside: impl FnOnce(usize) -> Result<(), String>,
+    set_aside: impl FnOnce(usize) -> Result<Duration, String>,
 ) -> Result<Vec<u8>, String> {
     let set_up = |e: &dyn std::error::Error| format!("could not set up: {}", error_chain(e));
-    let client = Client::builder().build().map_err(|e| set_up(&e))?;
+    // HTTP/2 connections buffer more than `FREE_BYTES`, which nothing here
+    // would count.
+    let client = Client::builder().http1_only();
+    let client = client.build().map_err(|e| set_up(&e))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -51,7 +55,7 @@ async fn download(
     request: RequestBuilder,
     time: Duration,
     limit: usize,
-    set_aside: impl FnOnce(usize) -> Result<(), String>,
+    set_aside: impl FnOnce(usize) -> Result<Duration, String>,
 ) -> Result<Vec<u8>, String> {
     let mut deadline = Instant::now() + time;
     let mut response = in_time(deadline, "request failed", request.send()).await?;
@@ -70,7 +74,8 @@ async fn download(
 
     let mut body = Vec::with_capacity(size.min(FREE_BYTES));
     let mut set_aside = Some(set_aside);
-    // When the memory was set aside, and how much had arrived by then.
+    // When the memory was set aside, for how long, and how much had arrived by
+    // then.
     let mut resumed = None;
     while let Some(chunk) =
         in_time(deadline, "could not read the response", response.chunk()).await?
@@ -85,15 +90,17 @@ async fn download(
             // server could hold memory by announcing a size and sending
             // nothing.
             if let Some(set_aside) = set_aside.take() {
-                set_aside(size)?;
+                let kept = set_aside(size)?;
                 body.reserve_exact(size - body.len());
-                resumed = Some((Instant::now(), received));
+                resumed = Some((Instant::now(), kept, received));
             }
         }
         body.extend_from_slice(&chunk);
-        if let Some((since, before)) = resumed {
+        if let Some((since, kept, before)) = resumed {
             let earned = Duration::from_secs_f64((received - before) as f64 / MIN_RATE as f64);
-            deadline = (Instant::now() + MAX_STALL).min(since + MAX_STALL + earned);
+            deadline = (Instant::now() + MAX_STALL)
+                .min(since + MAX_STALL + earned)
+                .min(since + kept);
         }
     }
     Ok(body)
@@ -160,10 +167,18 @@ mod tests {
             |asked| {
                 assert_eq!(asked, size);
                 std::thread::sleep(Duration::from_millis(500));
-                Ok(())
+                Ok(Duration::from_secs(60))
             },
         );
         assert_eq!(body.map(|body| body.len()), Ok(size));
+
+        // Though not longer than the memory can be kept.
+        let kept = |_| Ok(Duration::from_millis(200));
+        let body = fetch(|c| c.get(&url), time, size, kept);
+        assert_eq!(
+            body,
+            Err("could not read the response: timed out".to_string())
+        );
     }
 
     #[test]
@@ -174,7 +189,12 @@ mod tests {
             std::thread::sleep(Duration::from_secs(20));
         });
         let start = Instant::now();
-        let body = fetch(|c| c.get(&url), Duration::from_secs(1), size, |_| Ok(()));
+        let body = fetch(
+            |c| c.get(&url),
+            Duration::from_secs(1),
+            size,
+            |_| Ok(Duration::from_secs(60)),
+        );
         assert_eq!(
             body,
             Err("could not read the response: timed out".to_string())

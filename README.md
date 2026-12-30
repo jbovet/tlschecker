@@ -549,9 +549,9 @@ Note: Revocation checking requires network connections to OCSP responders and CR
 
 The URLs come from the certificate, so what they can cost is limited:
 
-- Each request gets 10 seconds, response included. A CRL larger than 512 KiB may take longer, as long as it keeps arriving at 2 Mbit/s or more.
+- Each request gets 10 seconds, response included. A CRL larger than 512 KiB may take longer, as long as it keeps arriving at 2 Mbit/s or more, and at most 25 seconds longer if the certificate is not from a trusted CA.
 - Up to 4 OCSP responders and 4 CRL distribution points are queried per certificate, and for each kind no request starts after 20 seconds. URLs that are not HTTP (private CAs often list an LDAP one) are skipped and do not count.
-- A CRL is refused above 16 MiB, or when parsing it could take more than 128 MiB of memory; an OCSP response is refused above 32 KiB.
+- A CRL is refused above 16 MiB, or when parsing it could take more than 128 MiB of memory; an OCSP response is refused above 32 KiB. All checks share the memory for CRLs larger than 512 KiB and for parsed ones, so when many hosts have large, different CRLs, they may wait for each other.
 
 A check that hits a limit reads `Unknown`, with the reason, like any other that could not be completed.
 

@@ -9,16 +9,27 @@
 //! So the size of the tree is estimated before parsing ([`parsed_size`]) and
 //! set aside from an [`Allowance`] that all workers share.
 
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::time::Duration;
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::der::read_tlv;
 
 /// A number of bytes shared by every thread, handed out in [`Share`]s.
 pub(crate) struct Allowance {
     total: usize,
-    used: Mutex<usize>,
-    given_back: Condvar,
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    used: usize,
+    /// Who is waiting, in order of arrival, and served in that order: what
+    /// little is given back at a time would otherwise always go to those who
+    /// need little, and never add up to enough for a large CRL.
+    queue: VecDeque<u64>,
+    next_in_queue: u64,
 }
 
 /// Bytes set aside from an [`Allowance`], given back on drop.
@@ -31,8 +42,8 @@ impl Allowance {
     pub(crate) fn new(total: usize) -> Arc<Self> {
         Arc::new(Allowance {
             total,
-            used: Mutex::default(),
-            given_back: Condvar::new(),
+            state: Mutex::default(),
+            changed: Condvar::new(),
         })
     }
 
@@ -43,31 +54,68 @@ impl Allowance {
     /// Sets `bytes` aside, waiting up to `wait` for others to give theirs
     /// back. `None` if there is still not enough left.
     pub(crate) fn take(self: &Arc<Self>, bytes: usize, wait: Duration) -> Option<Share> {
-        let lacking = |used: &mut usize| self.total - *used < bytes;
-        let used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mut used, _) = self
-            .given_back
-            .wait_timeout_while(used, wait, lacking)
-            .unwrap_or_else(PoisonError::into_inner);
-        if lacking(&mut used) {
-            return None;
-        }
-        *used += bytes;
-        Some(Share {
+        self.take_or_free(bytes, wait, || false)
+    }
+
+    /// Like [`take`](Self::take), but while there is not enough left, calls
+    /// `free` to give back a share that nobody needs. It returns whether
+    /// there was one.
+    pub(crate) fn take_or_free(
+        self: &Arc<Self>,
+        bytes: usize,
+        wait: Duration,
+        mut free: impl FnMut() -> bool,
+    ) -> Option<Share> {
+        let deadline = Instant::now() + wait;
+        let mut state = self.lock();
+        let place = state.next_in_queue;
+        state.next_in_queue += 1;
+        state.queue.push_back(place);
+        let enough = loop {
+            let is_first = state.queue.front() == Some(&place);
+            if is_first && self.total - state.used >= bytes {
+                state.used += bytes;
+                break true;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break false;
+            }
+            if is_first {
+                drop(state);
+                let freed = free();
+                state = self.lock();
+                if freed {
+                    continue;
+                }
+            }
+            // In short waits: `free` may find something later on, and nobody
+            // announces that.
+            let pause = left.min(Duration::from_millis(50));
+            state = self
+                .changed
+                .wait_timeout(state, pause)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        };
+        state.queue.retain(|waiting| *waiting != place);
+        drop(state);
+        self.changed.notify_all();
+        enough.then(|| Share {
             allowance: Arc::clone(self),
             bytes,
         })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl Drop for Share {
     fn drop(&mut self) {
-        *self
-            .allowance
-            .used
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) -= self.bytes;
-        self.allowance.given_back.notify_all();
+        self.allowance.lock().used -= self.bytes;
+        self.allowance.changed.notify_all();
     }
 }
 
@@ -84,14 +132,12 @@ const EXTENSIONS: usize = 120;
 /// An extension, without its value.
 const EXTENSION: usize = 100;
 
-/// The identifier of an extension that OpenSSL has no constant for.
-const UNKNOWN_IDENTIFIER: usize = 100;
-
 /// Each element (tag, length and value) of a structure that OpenSSL decodes.
 const ELEMENT: usize = 150;
 
-/// Each byte outside the entries. That part is small in a real CRL, so this
-/// is the worst case: names two to four bytes long, all of them empty.
+/// Each byte of what is not told apart: everything outside the entries, which
+/// is small in a real CRL, and unusual extensions. This is the worst case:
+/// names two to four bytes long, all of them empty.
 const PER_BYTE: usize = 100;
 
 /// Estimates the memory a DER-encoded CRL takes once parsed, erring on the
@@ -123,25 +169,38 @@ pub(crate) fn parsed_size(der: &[u8]) -> Option<usize> {
     while !entries.is_empty() {
         // SEQUENCE { serialNumber, revocationDate, extensions? }
         let (_, entry, rest) = sequence(entries)?;
-        let (_, serial, entry) = read_tlv(entry)?;
-        let (_, date, entry) = read_tlv(entry)?;
+        let (serial_tag, serial, entry) = read_tlv(entry)?;
+        let (date_tag, date, entry) = read_tlv(entry)?;
         // ENTRY has room for the longest ones RFC 5280 allows: 20 and 15.
         size += ENTRY + (serial.len() + date.len()).saturating_sub(35);
+        if serial_tag != 2 || !matches!(date_tag, 0x17 | 0x18) {
+            // A date can also be in parts, which are joined.
+            size += (serial.len() + date.len()) * PER_BYTE;
+        }
         if !entry.is_empty() {
             size += EXTENSIONS;
             let (_, mut extensions, _) = sequence(entry)?;
             while !extensions.is_empty() {
                 let (_, extension, rest) = sequence(extensions)?;
                 size += EXTENSION + extension.len();
+                // OpenSSL accepts many encodings of the same thing. Only the
+                // usual one of the usual extensions is told apart, so that no
+                // other can pass for something smaller than it is.
                 size += match extension {
-                    // reasonCode and invalidityDate, usual in real CRLs.
-                    [6, 3, 0x55, 0x1d, 0x15 | 0x18, ..] => 0,
-                    // certificateIssuer, which is decoded: names, kept in
-                    // more than one form.
-                    [6, 3, 0x55, 0x1d, 0x1d, value @ ..] => {
-                        elements(value) * ELEMENT + 3 * value.len()
-                    }
-                    _ => UNKNOWN_IDENTIFIER,
+                    // reasonCode, holdInstructionCode and invalidityDate,
+                    // critical or not.
+                    [6, 3, 0x55, 0x1d, 0x15 | 0x17 | 0x18, 4, ..]
+                    | [6, 3, 0x55, 0x1d, 0x15 | 0x17 | 0x18, 1, 1, _, 4, ..] => 0,
+                    // certificateIssuer, critical or not, which is decoded:
+                    // names, kept in up to three forms, with copies while
+                    // making them, one of them in UTF-8, where some characters
+                    // are longer.
+                    [6, 3, 0x55, 0x1d, 0x1d, 1, 1, _, value @ ..]
+                    | [6, 3, 0x55, 0x1d, 0x1d, value @ ..] => match read_tlv(value) {
+                        Some((4, names, [])) => elements(names) * ELEMENT + 6 * names.len(),
+                        _ => value.len() * PER_BYTE,
+                    },
+                    _ => extension.len() * PER_BYTE,
                 };
                 extensions = rest;
             }
@@ -164,10 +223,8 @@ fn elements(mut der: &[u8]) -> usize {
             return count + der.len().div_ceil(2);
         };
         count += 1;
-        // Constructed elements hold others, and so does the OCTET STRING of
-        // an extension.
-        let holds_others = tag & 0x20 != 0 || (tag == 4 && count <= 2);
-        der = match holds_others {
+        // Constructed elements hold others.
+        der = match tag & 0x20 != 0 {
             true => &der[der.len() - rest.len() - content.len()..],
             false => rest,
         };
@@ -281,13 +338,46 @@ pub(crate) mod tests {
         // certificateIssuer with 50 empty names: small to send, large to hold.
         let names = extension(0x1d, &tlv(0x30, &[0x82, 0].repeat(50)));
         assert!(per_entry(&names) > 50 * ELEMENT);
-        // Nor does it help to encode them in ways only OpenSSL reads.
+        // Nor does it help to encode them in other ways that OpenSSL reads.
         let list = [0x82, 0].repeat(50);
-        let hidden = [&[0x30, 0x80][..], &list, &[0, 0]].concat();
-        assert!(per_entry(&extension(0x1d, &hidden)) > 50 * ELEMENT);
-        let long_tag = tlv(0xa0, &[6, 1, 0x29, 0xa0, 4, 0x1f, 0x82, 0, 0x60]);
-        let hidden = tlv(0x30, &[&long_tag[..], &list].concat());
-        assert!(per_entry(&extension(0x1d, &hidden)) > 50 * ELEMENT);
+        let indefinite = [&[0x30, 0x80][..], &list, &[0, 0]].concat();
+        let odd_name = tlv(0xa0, &[6, 1, 0x29, 0xa0, 4, 0x1f, 0x82, 0, 0x60]);
+        let odd_name = tlv(0x30, &[&odd_name[..], &list].concat());
+        let names = tlv(0x30, &list);
+        let (half, other_half) = names.split_at(names.len() / 2);
+        let halves = [tlv(4, half), tlv(4, other_half)].concat();
+        let oid = [6, 3, 0x55, 0x1d, 0x1d];
+        for (what, extension) in [
+            ("indefinite length", extension(0x1d, &indefinite)),
+            ("long tag", extension(0x1d, &odd_name)),
+            (
+                "split value",
+                tlv(0x30, &[&oid[..], &tlv(0x24, &halves)].concat()),
+            ),
+            (
+                "split value of a usual extension",
+                tlv(
+                    0x30,
+                    &[&[6, 3, 0x55, 0x1d, 0x15], &tlv(0x24, &halves)[..]].concat(),
+                ),
+            ),
+            (
+                "long length of the identifier",
+                tlv(
+                    0x30,
+                    &[&[6, 0x81, 3, 0x55, 0x1d, 0x1d], &tlv(4, &names)[..]].concat(),
+                ),
+            ),
+            (
+                "long length of the critical flag",
+                tlv(
+                    0x30,
+                    &[&oid[..], &[1, 0x81, 1, 0xff], &tlv(4, &names)].concat(),
+                ),
+            ),
+        ] {
+            assert!(per_entry(&extension) > 50 * ELEMENT, "{what}");
+        }
         // One with an ordinary name of 150 bytes, on every entry of an
         // indirect CRL, is not mistaken for it.
         let part = |id: u8, text: &[u8]| {
@@ -307,6 +397,28 @@ pub(crate) mod tests {
         // Kept twice encoded, and once as a number.
         let grown = parsed_size(&long).unwrap() - parsed_size(&short).unwrap();
         assert!(grown > 145_000, "{grown}");
+    }
+
+    #[test]
+    fn test_parsed_size_counts_all_forms_of_a_long_name() {
+        // T61String, whose characters can take two bytes in UTF-8.
+        let text = tlv(0x14, &[0xe9; 500_000]);
+        let attribute = tlv(0x30, &[&[6, 3, 0x55, 4, 3], &text[..]].concat());
+        let name = tlv(0xa4, &tlv(0x30, &tlv(0x31, &attribute)));
+        let entry = crl_der(1, &tlv(0x30, &extension(0x1d, &tlv(0x30, &name))));
+        // OpenSSL was measured to take 8.4 times the name.
+        assert!(parsed_size(&entry).unwrap() - parsed_size(&crl_der(1, &[])).unwrap() > 4_250_000);
+    }
+
+    #[test]
+    fn test_parsed_size_counts_a_date_in_parts_as_the_worst_case() {
+        let size = |date: &[u8]| {
+            let entry = tlv(0x30, &[&[2, 1, 1], date].concat());
+            parsed_size(&with_entries(&entry)).unwrap()
+        };
+        let text = [b'0'; 5000];
+        let in_parts = size(&tlv(0x37, &tlv(0x17, &text)));
+        assert!(in_parts - size(&tlv(0x17, &text)) > 5000 * (PER_BYTE - 1));
     }
 
     #[test]
@@ -355,5 +467,55 @@ pub(crate) mod tests {
         drop(second);
         assert!(allowance.take(100, Duration::ZERO).is_some());
         assert!(allowance.take(101, Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn test_allowance_is_handed_out_in_order_of_arrival() {
+        let allowance = Allowance::new(100);
+        let (first, second) = (
+            allowance.take(50, Duration::ZERO).unwrap(),
+            allowance.take(50, Duration::ZERO).unwrap(),
+        );
+        let long = Duration::from_secs(10);
+        std::thread::scope(|s| {
+            let large = s.spawn(|| allowance.take(100, long).is_some());
+            while allowance.lock().queue.is_empty() {
+                std::thread::yield_now();
+            }
+            // Fits as soon as one is given back, but has to wait its turn.
+            let small = s.spawn(|| allowance.take(50, long).is_some());
+            drop(first);
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!small.is_finished() && !large.is_finished());
+            drop(second);
+            assert!(large.join().unwrap() && small.join().unwrap());
+        });
+        // Whoever gives up no longer holds up the others.
+        let half = allowance.take(50, Duration::ZERO).unwrap();
+        std::thread::scope(|s| {
+            let large = s.spawn(|| allowance.take(100, Duration::from_millis(300)).is_none());
+            while allowance.lock().queue.is_empty() {
+                std::thread::yield_now();
+            }
+            assert!(allowance.take(50, long).is_some());
+            assert!(large.join().unwrap());
+        });
+        drop(half);
+        assert!(allowance.take(100, Duration::ZERO).is_some());
+    }
+
+    #[test]
+    fn test_allowance_frees_as_much_as_it_takes_without_waiting() {
+        let allowance = Allowance::new(100);
+        let mut unneeded: Vec<_> = (0..100)
+            .map(|_| allowance.take(1, Duration::ZERO).unwrap())
+            .collect();
+        let start = Instant::now();
+        let free = || unneeded.pop().is_some();
+        assert!(allowance
+            .take_or_free(90, Duration::from_secs(60), free)
+            .is_some());
+        assert_eq!(unneeded.len(), 10);
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 }
