@@ -1096,6 +1096,7 @@ mod tests {
         }
         fn scan(version: ProtoVersion, ciphers: &[&str]) -> TlsScan {
             TlsScan {
+                timed_out: false,
                 protocols: vec![ProtocolSupport {
                     version,
                     tested: true,

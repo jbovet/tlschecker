@@ -204,14 +204,14 @@ struct Args {
 
     /// Seconds to spend connecting to each host before giving up [default: 30].
     ///
-    /// This is the budget for the connect phase of one host — shared across
-    /// every address its hostname resolves to — and is also applied as the
-    /// socket read timeout during the handshake. Lower it to keep a large host
-    /// list moving when some hosts are unreachable; raise it for slow links.
+    /// This is one budget for connecting to a host — shared across every
+    /// address its hostname resolves to — and completing the TLS handshake.
+    /// Lower it to keep a large host list moving when some hosts are
+    /// unreachable; raise it for slow links.
     ///
     /// It does NOT bound the whole check: --check-revocation (OCSP/CRL) and
-    /// --ct-check keep their own timeouts, and --scan caps its per-handshake
-    /// wait at 10s since it performs many connections.
+    /// --ct-check keep their own timeouts, and --scan gives each of its many
+    /// connections at most 10s, and all of them together 5 minutes.
     #[arg(long, value_name = "SECONDS")]
     connect_timeout: Option<u64>,
 
@@ -750,16 +750,18 @@ impl Formatter for TextFormat {
             }
 
             if let Some(ref scan) = rs.scan {
+                // What a scan cut short found still holds, but it may have
+                // missed some, and versions it did not reach are untested.
+                let (partial, untested) = if scan.timed_out {
+                    (" (may be incomplete: the scan ran out of time)", "")
+                } else {
+                    ("", " (this build's OpenSSL cannot offer it)")
+                };
                 writeln!(output).unwrap();
-                writeln!(output, "Supported Protocols & Ciphers:").unwrap();
+                writeln!(output, "Supported Protocols & Ciphers:{partial}").unwrap();
                 for proto in &scan.protocols {
                     if !proto.tested {
-                        writeln!(
-                            output,
-                            "  {}: not tested (this build's OpenSSL cannot offer it)",
-                            proto.version
-                        )
-                        .unwrap();
+                        writeln!(output, "  {}: not tested{untested}", proto.version).unwrap();
                     } else if proto.supported {
                         writeln!(output, "  {}: supported", proto.version).unwrap();
                         for cipher in &proto.ciphers {
@@ -1303,7 +1305,8 @@ struct CheckOptions {
     do_ct: bool,
     /// Report a classical key exchange as a finding (see `--pq-check`).
     do_pq: bool,
-    /// Budget for the connect phase of a single host (see `--connect-timeout`).
+    /// Budget for connecting to a single host and completing the TLS handshake
+    /// (see `--connect-timeout`).
     connect_timeout: Duration,
     /// Host checks run at once (see `--concurrency`).
     concurrency: usize,
@@ -3202,6 +3205,7 @@ pub(crate) mod tests {
     fn test_text_format_renders_scan() {
         let mut tls_entry = make_test_tls();
         tls_entry.scan = Some(tlschecker::probe::TlsScan {
+            timed_out: false,
             protocols: vec![
                 tlschecker::probe::ProtocolSupport {
                     version: tlschecker::probe::ProtoVersion::Tls1_3,
@@ -3240,6 +3244,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_a_scan_cut_short_says_so_in_text_and_json() {
+        use tlschecker::probe::{ProtoVersion, ProtocolSupport, TlsScan};
+        let mut tls_entry = make_test_tls();
+        tls_entry.scan = Some(TlsScan {
+            timed_out: true,
+            protocols: vec![ProtocolSupport {
+                version: ProtoVersion::Tls1_3,
+                tested: false,
+                supported: false,
+                ciphers: vec![],
+                key_exchanges: None,
+                key_exchanges_complete: false,
+            }],
+        });
+        let reports = reports(vec![tls_entry]);
+
+        let text = TextFormat.format(&reports);
+        assert!(
+            text.contains(
+                "Supported Protocols & Ciphers: (may be incomplete: the scan ran out of time)"
+            ),
+            "{text}"
+        );
+        // Not for lack of support in this build.
+        assert!(text.contains("TLSv1.3: not tested\n"), "{text}");
+
+        let json: serde_json::Value = serde_json::from_str(&JsonFormat.format(&reports)).unwrap();
+        let scan = &json["results"][0]["scan"];
+        assert_eq!(scan["timed_out"], true);
+        assert_eq!(scan["protocols"][0]["tested"], false);
+    }
+
+    #[test]
     fn test_scanned_key_exchanges_in_text_and_json() {
         use tlschecker::kex::{KexMethod, KeyExchange};
         use tlschecker::probe::{ProtoVersion, ProtocolSupport, TlsScan};
@@ -3253,6 +3290,7 @@ pub(crate) mod tests {
         };
         let mut tls_entry = make_test_tls();
         tls_entry.scan = Some(TlsScan {
+            timed_out: false,
             protocols: vec![
                 proto(ProtoVersion::Tls1_1, None),
                 proto(
@@ -3316,6 +3354,7 @@ pub(crate) mod tests {
         );
         cut.key_exchanges_complete = false;
         tls_entry.scan = Some(TlsScan {
+            timed_out: false,
             protocols: vec![cut],
         });
         // `reports` is shadowed above; this is the module's helper.
@@ -3336,6 +3375,7 @@ pub(crate) mod tests {
     fn test_json_format_includes_scan_when_present() {
         let mut tls_entry = make_test_tls();
         tls_entry.scan = Some(tlschecker::probe::TlsScan {
+            timed_out: false,
             protocols: vec![tlschecker::probe::ProtocolSupport {
                 version: tlschecker::probe::ProtoVersion::Tls1_2,
                 tested: true,

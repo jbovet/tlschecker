@@ -26,8 +26,8 @@
 # Sizing. Hosts are checked in parallel (--concurrency, default 32), so a run
 # takes about as long as its slowest host, not the sum. --scan makes ~100 short
 # handshakes per host: about a minute per host when it answers, longer when it
-# drops refused offers instead of alerting. activeDeadlineSeconds bounds the
-# whole Job, retries included: keep it above (backoffLimit + 1) runs, or raise
+# drops refused offers instead of alerting, and never more than 5 minutes.
+# activeDeadlineSeconds bounds the whole Job, retries included: keep it above (backoffLimit + 1) runs, or raise
 # it when the list grows past --concurrency.
 ---
 # ---------------------------------------------------------------------------
