@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 mod config;
 mod diagnostics;
+mod escape;
 mod exit;
 mod json;
 mod metrics;
@@ -24,6 +25,7 @@ use url::Url;
 
 use anyhow::Result;
 use config::{Config, ConfigError};
+use escape::{escape, escape_cell, Report};
 use exit::{FailOn, Gate, RunStatus, RunTally};
 use tlschecker::TLSError;
 use tracing::{error, info, warn};
@@ -558,8 +560,7 @@ pub(crate) fn issuer_name(issuer: &tlschecker::Issuer) -> &str {
 
 impl Formatter for TextFormat {
     fn format(&self, reports: &[HostReport]) -> String {
-        use std::fmt::Write;
-        let mut output = String::new();
+        let mut output = Report::default();
 
         for report in reports {
             let rs = &report.tls;
@@ -696,7 +697,8 @@ impl Formatter for TextFormat {
             .unwrap();
 
             if !report.status.findings.is_empty() {
-                writeln!(output, "\nFindings:").unwrap();
+                writeln!(output).unwrap();
+                writeln!(output, "Findings:").unwrap();
                 for finding in &report.status.findings {
                     writeln!(
                         output,
@@ -712,9 +714,10 @@ impl Formatter for TextFormat {
             // Embedded SCTs are read offline from the leaf and always available;
             // shown only when present.
             if !cert.scts.is_empty() {
+                writeln!(output).unwrap();
                 writeln!(
                     output,
-                    "\nEmbedded SCTs (Certificate Transparency): {}",
+                    "Embedded SCTs (Certificate Transparency): {}",
                     cert.scts.len()
                 )
                 .unwrap();
@@ -724,7 +727,8 @@ impl Formatter for TextFormat {
             }
 
             if let Some(ref ct) = rs.ct {
-                writeln!(output, "\nCertificate Transparency:").unwrap();
+                writeln!(output).unwrap();
+                writeln!(output, "Certificate Transparency:").unwrap();
                 match ct {
                     tlschecker::ct::CtStatus::Logged { crtsh_url, .. } => {
                         writeln!(output, "  Logged: yes").unwrap();
@@ -746,7 +750,8 @@ impl Formatter for TextFormat {
             }
 
             if let Some(ref scan) = rs.scan {
-                writeln!(output, "\nSupported Protocols & Ciphers:").unwrap();
+                writeln!(output).unwrap();
+                writeln!(output, "Supported Protocols & Ciphers:").unwrap();
                 for proto in &scan.protocols {
                     if !proto.tested {
                         writeln!(
@@ -778,7 +783,8 @@ impl Formatter for TextFormat {
                     })
                     .collect();
                 if !enumerated.is_empty() {
-                    writeln!(output, "\nSupported Key Exchanges:").unwrap();
+                    writeln!(output).unwrap();
+                    writeln!(output, "Supported Key Exchanges:").unwrap();
                     for (version, complete, kexes) in enumerated {
                         // A probe got no answer: what is listed is accepted,
                         // but the list may be missing some.
@@ -801,9 +807,10 @@ impl Formatter for TextFormat {
             }
 
             if let Some(ref grade) = rs.grade {
+                writeln!(output).unwrap();
                 writeln!(
                     output,
-                    "\nTLS Configuration Grade: {} (Score: {}/100)",
+                    "TLS Configuration Grade: {} (Score: {}/100)",
                     grade.grade, grade.score
                 )
                 .unwrap();
@@ -836,15 +843,13 @@ impl Formatter for TextFormat {
                 }
             }
         }
-        output
+        output.into_string()
     }
 }
 
 /// Implement Formatter trait for SummaryFormat
 impl Formatter for SummaryFormat {
     fn format(&self, reports: &[HostReport]) -> String {
-        use std::fmt::Write;
-
         if reports.is_empty() {
             return String::new();
         }
@@ -857,7 +862,7 @@ impl Formatter for SummaryFormat {
         // (`--ct-check`) for at least one host. `ct.is_some()` ⇔ requested.
         let show_ct = reports.iter().any(|r| r.tls.ct.is_some());
 
-        let mut output = String::new();
+        let mut output = Report::default();
         let mut table = Table::new();
         // Expired / self-signed are not columns: the Status column and the
         // Findings section below say both, with the reason.
@@ -903,7 +908,7 @@ impl Formatter for SummaryFormat {
                 .set_alignment(CellAlignment::Center);
 
             let mut row = vec![
-                Cell::new(report.target())
+                Cell::new(escape(&report.target()))
                     .add_attribute(Attribute::Bold)
                     .fg(Color::Green),
                 Cell::new(rs.certificate.validity_days).set_alignment(CellAlignment::Center),
@@ -914,18 +919,18 @@ impl Formatter for SummaryFormat {
                 );
             }
             row.push(
-                Cell::new(issuer_name(&rs.certificate.issued))
+                Cell::new(escape_cell(issuer_name(&rs.certificate.issued)))
                     .add_attribute(Attribute::Bold)
                     .fg(Color::Blue),
             );
             row.push(
-                Cell::new(&rs.cipher.version)
+                Cell::new(escape(&rs.cipher.version))
                     .add_attribute(Attribute::Bold)
                     .fg(Color::Green),
             );
             if self.wide {
                 row.push(
-                    Cell::new(&rs.cipher.name)
+                    Cell::new(escape(&rs.cipher.name))
                         .add_attribute(Attribute::Bold)
                         .fg(Color::Green),
                 );
@@ -935,7 +940,7 @@ impl Formatter for SummaryFormat {
                     Some(_) => Color::Reset,
                     None => Color::DarkGrey,
                 };
-                row.push(Cell::new(key_exchange_text(&rs.cipher)).fg(kex_color));
+                row.push(Cell::new(escape(&key_exchange_text(&rs.cipher))).fg(kex_color));
             }
             row.push(revocation_cell);
             row.push(status_cell);
@@ -985,7 +990,7 @@ impl Formatter for SummaryFormat {
 
             table.add_row(row);
         }
-        writeln!(output, "{table}").unwrap();
+        output.push_table(&table);
 
         // The findings behind each host's status (hosts that could not be
         // checked are reported on stderr, not here).
@@ -995,11 +1000,13 @@ impl Formatter for SummaryFormat {
             .collect();
 
         if !with_findings.is_empty() {
-            writeln!(output, "\nFindings:").unwrap();
+            writeln!(output).unwrap();
+            writeln!(output, "Findings:").unwrap();
             for report in with_findings {
+                writeln!(output).unwrap();
                 writeln!(
                     output,
-                    "\n  Host: {} ({})",
+                    "  Host: {} ({})",
                     report.target(),
                     report.status.verdict.label()
                 )
@@ -1016,7 +1023,7 @@ impl Formatter for SummaryFormat {
                 }
             }
         }
-        output
+        output.into_string()
     }
 }
 
@@ -1519,12 +1526,15 @@ fn run(cli: Args) -> Result<RunStatus> {
         Ok(config) => config,
         Err(e) => {
             // A validation message reads on its own; keep the I/O and parse
-            // prefixes, which say what went wrong with the file.
+            // prefixes, which say what went wrong with the file. Only a parse
+            // error has lines of its own (what it quotes is escaped already).
             let message = match &e {
-                ConfigError::Validation(msg) => msg.clone(),
-                other => other.to_string(),
+                ConfigError::Validation(msg) => escape(msg).into_owned(),
+                ConfigError::Io(_) => escape(&e.to_string()).into_owned(),
+                ConfigError::Parse(_) => e.to_string(),
             };
             error!(
+                target: diagnostics::MULTILINE,
                 "{message}\n  run 'tlschecker --help' for usage, or 'tlschecker --generate-config' \
                  for a sample configuration file"
             );
@@ -3025,6 +3035,27 @@ pub(crate) mod tests {
                 "Status"
             ]
         );
+    }
+
+    #[test]
+    fn test_summary_issuer_cannot_fake_columns_or_stretch_the_table() {
+        let row = |organization: &str| {
+            let mut tls = make_test_tls();
+            tls.certificate.issued.organization = organization.to_string();
+            let output = SummaryFormat::default().format(&reports(vec![tls]));
+            output.lines().nth(3).unwrap().to_string()
+        };
+        let columns = |row: &str| row.matches(['┆', '│']).count();
+
+        let plain = row("Test CA");
+        let faked = row("Good CA ┆ TLSv1.3 ┆ Not revoked │ Healthy");
+        assert_eq!(columns(&faked), columns(&plain), "{faked}");
+        assert!(faked.contains(r"Good CA \u{2506} TLSv1.3"), "{faked}");
+
+        // The full name is in the text and JSON outputs.
+        let long = row(&"é".repeat(60_000));
+        assert!(long.contains(&format!("{}…", "é".repeat(64))), "{long}");
+        assert!(long.chars().count() < plain.chars().count() + 65, "{long}");
     }
 
     #[test]

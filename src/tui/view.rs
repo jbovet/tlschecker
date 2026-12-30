@@ -1021,6 +1021,32 @@ mod tests {
     }
 
     #[test]
+    fn test_certificate_text_cannot_reach_the_terminal_as_control_characters() {
+        // ratatui drops them; the dashboard relies on it (see `crate::escape`).
+        let hostile = "evil\n\r\u{1b}[2J\u{7}\u{7f}\u{9b}2K";
+        let mut tls = make_test_tls();
+        tls.certificate.subject.common_name = hostile.to_string();
+        tls.certificate.issued.organization = hostile.to_string();
+        tls.certificate.sans = vec![hostile.to_string()];
+        tls.certificate.ocsp_urls = vec![hostile.to_string()];
+        tls.certificate.chain.as_mut().unwrap()[0].subject = hostile.to_string();
+        tls.certificate.security_warnings =
+            vec![tlschecker::SecurityWarning::ExpiringIntermediate(
+                hostile.to_string(),
+            )];
+        let mut app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(tls)))],
+            &["hostile.example"],
+        );
+        let fleet = render(&app);
+        app.open_detail();
+        for content in [fleet, render_sized(&app, 110, 80)] {
+            assert!(content.contains("evil"), "{content}");
+            assert!(!content.contains(char::is_control), "{content:?}");
+        }
+    }
+
+    #[test]
     fn test_verified_host_shows_no_unverified_marks() {
         let mut ok = make_test_tls();
         ok.certificate.revocation_status = tlschecker::RevocationStatus::Good;

@@ -24,9 +24,11 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::fs;
 use std::path::Path;
 
+use crate::escape::escape;
 use crate::exit::FailOn;
 
 /// Main configuration structure for TLSChecker.
@@ -92,7 +94,7 @@ impl Config {
             fs::read_to_string(path.as_ref()).map_err(|e| ConfigError::Io(e.to_string()))?;
 
         let config: Config =
-            toml::from_str(&content).map_err(|e| ConfigError::Parse(e.to_string()))?;
+            toml::from_str(&content).map_err(|e| ConfigError::Parse(parse_error(&e)))?;
 
         Ok(config)
     }
@@ -289,6 +291,17 @@ pub enum ConfigError {
     Parse(String),
     /// Validation error (missing required fields, invalid values, etc.)
     Validation(String),
+}
+
+/// The parser's report: position, offending line, caret, then its message. The
+/// message quotes values with their escapes decoded, so a `\n` in one would
+/// start a line of its own; it is escaped to stay on one.
+fn parse_error(error: &toml::de::Error) -> String {
+    let report = error.to_string();
+    match escape(error.message()) {
+        Cow::Borrowed(_) => report,
+        Cow::Owned(escaped) => report.replace(error.message(), &escaped),
+    }
 }
 
 impl std::fmt::Display for ConfigError {
