@@ -74,6 +74,7 @@ use thiserror::Error;
 use tracing::{info, instrument, warn};
 
 use crlscope::CrlScope;
+use foreign_types::ForeignTypeRef;
 use memory::{Allowance, Share};
 
 /// Default timeout for TLS connection attempts (30 seconds).
@@ -774,35 +775,57 @@ fn validate_trust_with_store(
     leaf: &X509,
     chain: &[X509],
 ) -> TrustStatus {
+    verify_path(store, leaf, chain).0
+}
+
+/// [`validate_trust_with_store`], with the certificate that the path it found
+/// takes as the leaf's issuer when the leaf is trusted.
+fn verify_path(
+    store: &openssl::x509::store::X509Store,
+    leaf: &X509,
+    chain: &[X509],
+) -> (TrustStatus, Option<X509>) {
     use openssl::x509::X509StoreContext;
 
     // Untrusted intermediates: everything the server presented except the leaf.
     // Passing the leaf again is harmless, but skip it to keep the stack minimal.
+    // It is skipped wherever it is, as a library caller may give only the
+    // intermediates.
     let mut intermediates = match openssl::stack::Stack::<X509>::new() {
         Ok(s) => s,
-        Err(_) => return TrustStatus::Unknown,
+        Err(_) => return (TrustStatus::Unknown, None),
     };
-    for cert in chain.iter().skip(1) {
+    let leaf_der = leaf.to_der().ok();
+    for cert in chain.iter().filter(|cert| cert.to_der().ok() != leaf_der) {
         let _ = intermediates.push(cert.to_owned());
     }
 
     let mut ctx = match X509StoreContext::new() {
         Ok(c) => c,
-        Err(_) => return TrustStatus::Unknown,
+        Err(_) => return (TrustStatus::Unknown, None),
     };
 
     // Read the verdict — and, on failure, the reason — inside the closure while
     // the store context is live (`error()` reflects the last `verify_cert`).
     let result = ctx.init(store, leaf, &intermediates, |c| match c.verify_cert() {
-        Ok(true) => Ok(TrustStatus::Trusted),
-        Ok(false) => Ok(TrustStatus::Untrusted {
-            reason: c.error().error_string().to_string(),
-        }),
+        Ok(true) => {
+            // The path starts at the leaf; a leaf that is itself trusted is
+            // its own issuer.
+            let path = c.chain();
+            let issuer = path.and_then(|path| path.get(1).or_else(|| path.get(0)));
+            Ok((TrustStatus::Trusted, issuer.map(ToOwned::to_owned)))
+        }
+        Ok(false) => Ok((
+            TrustStatus::Untrusted {
+                reason: c.error().error_string().to_string(),
+            },
+            None,
+        )),
         Err(e) => Err(e),
     });
 
     // An internal error (not a verdict) degrades to Unknown — never Untrusted.
-    result.unwrap_or(TrustStatus::Unknown)
+    result.unwrap_or((TrustStatus::Unknown, None))
 }
 
 /// Determines whether `cert` is valid for `hostname`.
@@ -1457,30 +1480,169 @@ impl RevocationLimits {
 /// comes from the presented chain, so a match by name or key identifier
 /// alone (both are just fields) would let a chain carrying a forged issuer
 /// vouch for a revoked certificate through a response or CRL signed with the
-/// forger's key.
+/// forger's key. Nor is a matching signature enough: the key must not be one
+/// that can be made to match it, and the issuer must be a CA
+/// ([`unfit_issuer`]); one valid now is preferred. Used when trust validation
+/// found no path to take the issuer from ([`revocation_anchor`]).
 fn revocation_issuer<'a>(cert: &X509, chain: &'a [X509]) -> Result<&'a X509, String> {
-    let signed_cert = |candidate: &&X509| {
+    let signed_cert = |candidate: &X509| {
         candidate
             .public_key()
             .is_ok_and(|key| matches!(cert.verify(&key), Ok(true)))
     };
     let matched = find_issuer_cert(cert, chain)
         .ok_or_else(|| "issuer certificate is not in the presented chain".to_string())?;
-    if signed_cert(&matched) {
-        return Ok(matched);
-    }
     // Cross-signed CAs share a name: another candidate may be the signer.
-    chain
-        .iter()
-        .filter(|candidate| {
-            cert.issuer_name()
-                .try_cmp(candidate.subject_name())
-                .is_ok_and(|ordering| ordering == std::cmp::Ordering::Equal)
-        })
-        .find(signed_cert)
-        .ok_or_else(|| {
-            "the issuer in the presented chain did not sign this certificate".to_string()
-        })
+    let same_name = chain.iter().filter(|candidate| {
+        cert.issuer_name()
+            .try_cmp(candidate.subject_name())
+            .is_ok_and(|ordering| ordering == std::cmp::Ordering::Equal)
+    });
+    let mut refused = None;
+    let mut fit = None;
+    for candidate in std::iter::once(matched).chain(same_name) {
+        if !signed_cert(candidate) {
+            continue;
+        }
+        match unfit_issuer(candidate) {
+            // A server may still send an expired copy of a CA certificate
+            // that was issued again for the same key: prefer one valid now.
+            None if is_valid_now(candidate) => return Ok(candidate),
+            None => fit = fit.or(Some(candidate)),
+            Some(reason) => refused = refused.or(Some(reason)),
+        }
+    }
+    if let Some(candidate) = fit {
+        return Ok(candidate);
+    }
+    Err(match refused {
+        Some(reason) => format!("the issuer in the presented chain {reason}"),
+        None => "the issuer in the presented chain did not sign this certificate".to_string(),
+    })
+}
+
+/// Why `candidate`, whose key verifies a certificate, still cannot be trusted
+/// to sign what is said about its revocation. Its validity period is no
+/// reason: a forger sets it at will, and a real issuer may be sent expired.
+fn unfit_issuer(candidate: &X509) -> Option<&'static str> {
+    // A signature does not bind an ECDSA key on a curve given by its
+    // parameters, rather than by name: whoever holds the key of a certificate
+    // can make up such a key that verifies the signature on it (#274). RFC
+    // 5480 does not allow them in certificates.
+    let Ok(key) = candidate.public_key() else {
+        return Some("has a key that cannot be read");
+    };
+    if key.id() == openssl::pkey::Id::EC {
+        match key.ec_key() {
+            Ok(key) if key.group().curve_name().is_some() => {}
+            Ok(_) => return Some("has a key on a curve of its own"),
+            Err(_) => return Some("has a key that cannot be read"),
+        }
+    }
+    // SAFETY: the certificate is alive for the call, which reads it and
+    // caches its extensions, as every OpenSSL function that inspects them does.
+    if unsafe { X509_check_ca(candidate.as_ptr()) } == 0 {
+        return Some("is not a CA");
+    }
+    None
+}
+
+fn is_valid_now(cert: &X509) -> bool {
+    Asn1Time::days_from_now(0).is_ok_and(|now| cert.not_before() <= now && cert.not_after() >= now)
+}
+
+extern "C" {
+    /// Whether OpenSSL takes a certificate for a CA when building a path:
+    /// nonzero for a CA. Part of libcrypto, but not bound by `openssl-sys`.
+    fn X509_check_ca(cert: *mut openssl_sys::X509) -> std::os::raw::c_int;
+}
+
+/// The certificate whose key must have signed what OCSP responders and CRLs say
+/// about a certificate's revocation.
+struct RevocationAnchor {
+    issuer: X509,
+    /// Whether the certificate is from a CA the system trusts, or there is no
+    /// telling: the CRL download limits are set by it.
+    trusted: bool,
+}
+
+/// Takes the issuer from the path that trust validation built, when the
+/// certificate is trusted: it was checked as a CA, in its validity period and
+/// for the signature, and leads to a trusted root. A certificate in the
+/// presented chain could have a key made up to verify the signature, as RSA
+/// and ECDSA allow (#274).
+fn revocation_anchor(cert: &X509, chain: &[X509]) -> Result<RevocationAnchor, String> {
+    revocation_anchor_with(system_trust_store(), cert, chain)
+}
+
+/// The issuer in a trusted path for `cert`, built from the presented chain or,
+/// failing that, from it with one candidate issuer at a time. OpenSSL takes
+/// the first presented certificate that may have issued another, and does not
+/// try the next one when that path fails, so one placed in front of the real
+/// issuer would keep the certificate from being trusted and leave the issuer
+/// to the presented chain.
+fn trusted_issuer(
+    store: &openssl::x509::store::X509Store,
+    cert: &X509,
+    chain: &[X509],
+) -> Option<X509> {
+    /// The most candidates tried, each costing a path validation.
+    const MAX_CANDIDATES: usize = 8;
+    let trusted = |chain: &[X509]| match verify_path(store, cert, chain) {
+        (TrustStatus::Trusted, issuer) => issuer,
+        _ => None,
+    };
+    if let Some(issuer) = trusted(chain) {
+        return Some(issuer);
+    }
+    let cert_der = cert.to_der().ok();
+    let candidate = |other: &X509| {
+        other.to_der().ok() != cert_der
+            && (cert
+                .issuer_name()
+                .try_cmp(other.subject_name())
+                .is_ok_and(|order| order.is_eq())
+                || other
+                    .public_key()
+                    .is_ok_and(|key| matches!(cert.verify(&key), Ok(true))))
+    };
+    let candidates: Vec<usize> = (0..chain.len())
+        .filter(|&i| candidate(&chain[i]))
+        .take(MAX_CANDIDATES)
+        .collect();
+    if candidates.len() < 2 {
+        return None;
+    }
+    candidates.iter().find_map(|&kept| {
+        let alone: Vec<X509> = (0..chain.len())
+            .filter(|i| *i == kept || !candidates.contains(i))
+            .map(|i| chain[i].clone())
+            .collect();
+        trusted(&alone)
+    })
+}
+
+fn revocation_anchor_with(
+    store: Option<&openssl::x509::store::X509Store>,
+    cert: &X509,
+    chain: &[X509],
+) -> Result<RevocationAnchor, String> {
+    if let Some(issuer) = store.and_then(|store| trusted_issuer(store, cert, chain)) {
+        return Ok(RevocationAnchor {
+            issuer,
+            trusted: true,
+        });
+    }
+    // Otherwise only the presented chain can tell, and whoever presents a
+    // chain that is not trusted could have made up its CA as well. Without a
+    // trust store, as on Windows, there is no telling whether the certificate
+    // is trusted, and the limits for the others would cut off the largest
+    // CRLs of public CAs.
+    let issuer = revocation_issuer(cert, chain)?.clone();
+    Ok(RevocationAnchor {
+        issuer,
+        trusted: store.is_none(),
+    })
 }
 
 /// Queries the certificate's OCSP responders in turn.
@@ -1496,11 +1658,13 @@ fn ocsp_revocation(
     use openssl::hash::MessageDigest;
     use openssl::ocsp::{OcspCertId, OcspRequest};
 
-    let issuer = revocation_issuer(cert, chain)?;
+    // Without a responder there is nothing to ask, whatever the issuer.
     let responders = match cert.ocsp_responders() {
         Ok(responders) if !responders.is_empty() => responders,
         _ => return Err("certificate lists no OCSP responder".to_string()),
     };
+    let anchor = revocation_anchor(cert, chain)?;
+    let issuer = &anchor.issuer;
     let request = OcspCertId::from_cert(MessageDigest::sha1(), cert, issuer)
         .and_then(|id| {
             let mut request = OcspRequest::new()?;
@@ -1616,8 +1780,11 @@ fn ocsp_status_from_der(
         .set_flags(X509VerifyFlags::PARTIAL_CHAIN)
         .map_err(internal)?;
     let store = store.build();
+    // The issuer first: OCSP_basic_verify looks for the signer here and in the
+    // response, never in `store`, and the issuer may come from the trust store
+    // rather than the presented chain, or be another copy of it.
     let mut certs = openssl::stack::Stack::<X509>::new().map_err(internal)?;
-    for c in chain {
+    for c in std::iter::once(issuer).chain(chain) {
         let _ = certs.push(c.to_owned());
     }
     if let Err(e) = basic.verify(&certs, &store, OcspFlag::empty()) {
@@ -1680,23 +1847,18 @@ fn crl_revocation(
     chain: &[X509],
     limits: &RevocationLimits,
 ) -> Result<RevocationStatus, String> {
-    let issuer = revocation_issuer(cert, chain)?;
     // Same helper the reported `crl_urls` come from, so what we display is
     // what we fetch.
     let urls = crl_urls(cert);
     if urls.is_empty() {
         return Err("certificate lists no CRL distribution point".to_string());
     }
+    let anchor = revocation_anchor(cert, chain)?;
+    let issuer = &anchor.issuer;
 
     // A server can present any certificate, but not one from a trusted CA
-    // that names a CRL of its choosing. Without a trust store, as on Windows,
-    // there is no telling, and the limits for the others would cut off the
-    // largest CRLs of public CAs.
-    let trusted = match validate_trust(cert, chain) {
-        TrustStatus::Trusted => true,
-        TrustStatus::Untrusted { .. } => false,
-        TrustStatus::Unknown => system_trust_store().is_none(),
-    };
+    // that names a CRL of its choosing.
+    let trusted = anchor.trusted;
     limits.first_answer(&urls, |url| {
         let source = CrlSource {
             url: url.to_string(),
@@ -4184,6 +4346,15 @@ mod tests {
         builder
             .set_not_after(&Asn1Time::days_from_now(365).unwrap())
             .unwrap();
+        // It is its own issuer when a test checks its revocation.
+        builder
+            .append_extension(
+                openssl::x509::extension::BasicConstraints::new()
+                    .ca()
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
         if !urls.is_empty() {
             let obj = Asn1Object::from_str("2.5.29.31").unwrap(); // cRLDistributionPoints
             let value = Asn1OctetString::new_from_bytes(&crl_dp_der(urls)).unwrap();
@@ -5552,6 +5723,405 @@ mod tests {
                 evaluate(&pki, &der),
                 Err("responder does not know this certificate".to_string())
             );
+        }
+
+        /// A key made to match a signature already on `cert`, as someone who
+        /// holds the key of a revoked certificate can do (#274). ECDSA does not
+        /// bind a signature to one key: verifying (r, s) on hash h checks that
+        /// x(h/s·G + r/s·Q) = r, so with a generator of its own, G' = s/(h +
+        /// r·d')·R where x(R) = r, any d' gives a key that verifies it. Such a
+        /// curve can only be given by its parameters, not by a name.
+        fn key_matching_signature_of(cert: &X509) -> PKey<Private> {
+            use openssl::bn::BigNumContext;
+            use openssl::ec::EcPoint;
+            use openssl::ecdsa::EcdsaSig;
+            use openssl::sha::sha256;
+
+            let der = cert.to_der().unwrap();
+            let (_, body, _) = crate::der::read_tlv(&der).unwrap();
+            // tbsCertificate as signed, header included.
+            let (_, _, rest) = crate::der::read_tlv(body).unwrap();
+            let tbs = &body[..body.len() - rest.len()];
+            let (_, _, rest) = crate::der::read_tlv(rest).unwrap();
+            let (0x03, signature, _) = crate::der::read_tlv(rest).unwrap() else {
+                panic!("no signature");
+            };
+            let signature = EcdsaSig::from_der(&signature[1..]).unwrap();
+            let (r, s) = (signature.r(), signature.s());
+
+            let mut ctx = BigNumContext::new().unwrap();
+            let curve = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+            let (mut p, mut a, mut b, mut n) = (
+                BigNum::new().unwrap(),
+                BigNum::new().unwrap(),
+                BigNum::new().unwrap(),
+                BigNum::new().unwrap(),
+            );
+            curve
+                .components_gfp(&mut p, &mut a, &mut b, &mut ctx)
+                .unwrap();
+            curve.order(&mut n, &mut ctx).unwrap();
+            let big = |v: &openssl::bn::BigNumRef| v.to_owned().unwrap();
+
+            // R, the point whose x is r: y = (x³ + ax + b)^((p+1)/4), as p ≡ 3 (mod 4).
+            let mut rhs = BigNum::new().unwrap();
+            let mut t = BigNum::new().unwrap();
+            t.mod_exp(r, &BigNum::from_u32(3).unwrap(), &p, &mut ctx)
+                .unwrap();
+            let mut ax = BigNum::new().unwrap();
+            ax.mod_mul(&a, r, &p, &mut ctx).unwrap();
+            rhs.mod_add(&t, &ax, &p, &mut ctx).unwrap();
+            let mut sum = BigNum::new().unwrap();
+            sum.mod_add(&rhs, &b, &p, &mut ctx).unwrap();
+            let mut exponent = BigNum::new().unwrap();
+            exponent
+                .rshift(&(&p + &BigNum::from_u32(1).unwrap()), 2)
+                .unwrap();
+            let mut y = BigNum::new().unwrap();
+            y.mod_exp(&sum, &exponent, &p, &mut ctx).unwrap();
+            let mut point = EcPoint::new(&curve).unwrap();
+            point
+                .set_affine_coordinates_gfp(&curve, r, &y, &mut ctx)
+                .unwrap();
+
+            // G' = k·R with k = s / (h + r·d').
+            let h = BigNum::from_slice(&sha256(tbs)).unwrap();
+            let mut d = BigNum::new().unwrap();
+            n.rand_range(&mut d).unwrap();
+            let mut rd = BigNum::new().unwrap();
+            rd.mod_mul(r, &d, &n, &mut ctx).unwrap();
+            let mut denominator = BigNum::new().unwrap();
+            denominator.mod_add(&h, &rd, &n, &mut ctx).unwrap();
+            let mut inverse = BigNum::new().unwrap();
+            inverse.mod_inverse(&denominator, &n, &mut ctx).unwrap();
+            let mut k = BigNum::new().unwrap();
+            k.mod_mul(s, &inverse, &n, &mut ctx).unwrap();
+            let mut generator = EcPoint::new(&curve).unwrap();
+            generator.mul2(&curve, &point, &k, &mut ctx).unwrap();
+
+            let mut forged = EcGroup::from_components(big(&p), big(&a), big(&b), &mut ctx).unwrap();
+            let (mut gx, mut gy) = (BigNum::new().unwrap(), BigNum::new().unwrap());
+            generator
+                .affine_coordinates_gfp(&curve, &mut gx, &mut gy, &mut ctx)
+                .unwrap();
+            let mut on_forged = EcPoint::new(&forged).unwrap();
+            on_forged
+                .set_affine_coordinates_gfp(&forged, &gx, &gy, &mut ctx)
+                .unwrap();
+            forged
+                .set_generator(on_forged, big(&n), BigNum::from_u32(1).unwrap())
+                .unwrap();
+            let mut public = EcPoint::new(&forged).unwrap();
+            public.mul_generator2(&forged, &d, &mut ctx).unwrap();
+            let key = EcKey::from_private_components(&forged, &d, &public).unwrap();
+            let key = PKey::from_ec_key(key).unwrap();
+            assert!(
+                cert.verify(&key).unwrap(),
+                "the forged key verifies the certificate"
+            );
+            key
+        }
+
+        /// A self-signed CA certificate named `cn` for `key`, valid now.
+        fn ca_for_key(cn: &str, key: &PKey<Private>) -> X509 {
+            ca_for_key_valid(cn, key, (0, 365))
+        }
+
+        /// The same, valid between these days from now.
+        fn ca_for_key_valid(cn: &str, key: &PKey<Private>, days: (i64, i64)) -> X509 {
+            let mut name = X509NameBuilder::new().unwrap();
+            name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
+            let name = name.build();
+            let mut builder = X509Builder::new().unwrap();
+            builder.set_version(2).unwrap();
+            builder.set_subject_name(&name).unwrap();
+            builder.set_issuer_name(&name).unwrap();
+            builder.set_pubkey(key).unwrap();
+            let day = |n: i64| Asn1Time::from_unix(now() + n * DAY).unwrap();
+            builder.set_not_before(&day(days.0)).unwrap();
+            builder.set_not_after(&day(days.1)).unwrap();
+            let constraints = BasicConstraints::new().critical().ca().build().unwrap();
+            builder.append_extension(constraints).unwrap();
+            builder.sign(key, MessageDigest::sha256()).unwrap();
+            builder.build()
+        }
+
+        #[test]
+        fn test_revocation_issuer_refuses_a_key_made_to_match_the_signature() {
+            let pki = pki();
+            let key = key_matching_signature_of(&pki.leaf.0);
+            let forged = ca_for_key("Test OCSP Intermediate", &key);
+            let chain = [
+                pki.leaf.0.clone(),
+                forged.clone(),
+                pki.intermediate.0.clone(),
+            ];
+            let issuer = revocation_issuer(&pki.leaf.0, &chain).unwrap();
+            assert_eq!(
+                issuer.to_der().unwrap(),
+                pki.intermediate.0.to_der().unwrap()
+            );
+            assert_eq!(
+                revocation_issuer(&pki.leaf.0, &chain[..2]),
+                Err(
+                    "the issuer in the presented chain has a key on a curve of its own".to_string()
+                )
+            );
+        }
+
+        /// A leaf of `pki`'s intermediate whose CRL is `crl(leaf)`, checked by
+        /// CRL with a certificate for a key made to match its signature placed
+        /// before the intermediate in the chain.
+        fn crl_status_with_a_forged_issuer(
+            crl: impl FnOnce(&X509, &Identity, &Identity) -> openssl::x509::X509Crl,
+        ) -> Result<RevocationStatus, String> {
+            use std::io::{Read, Write};
+            let pki = pki();
+            let (ca, ca_key) = &pki.intermediate;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/ca.crl", listener.local_addr().unwrap());
+            let leaf = super::make_test_leaf_with_crl_dp(ca, ca_key, &url);
+            let key = key_matching_signature_of(&leaf);
+            let forged = ca_for_key("Test OCSP Intermediate", &key);
+            let body = crl(&leaf, &pki.intermediate, &(forged.clone(), key));
+            let body = body.to_der().unwrap();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.read(&mut [0; 4096]);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+            });
+            crate::crl_revocation(
+                &leaf,
+                &[leaf.clone(), forged, ca.clone()],
+                &crate::RevocationLimits::new(crate::Reach::Loopback),
+            )
+        }
+
+        /// The same through the CRL check: a CRL signed with the made-up key
+        /// must not clear the certificate...
+        #[test]
+        fn test_crl_signed_with_a_key_made_to_match_the_signature_is_refused() {
+            let status = crl_status_with_a_forged_issuer(|_, _, (forged, key)| {
+                super::make_test_crl_signed_by(86_400, forged, key)
+            });
+            assert!(
+                status
+                    .as_ref()
+                    .is_err_and(|e| e.ends_with("CRL is not signed by the certificate's issuer")),
+                "{status:?}"
+            );
+        }
+
+        /// ...and the real one must still count.
+        #[test]
+        fn test_crl_of_the_real_issuer_counts_behind_a_forged_one() {
+            let status = crl_status_with_a_forged_issuer(|leaf, issuer, _| listing(leaf, issuer));
+            assert!(
+                matches!(status, Ok(RevocationStatus::Revoked(_))),
+                "{status:?}"
+            );
+        }
+
+        /// A current CRL of `issuer` that lists `cert`.
+        fn listing(cert: &X509, (issuer, key): &Identity) -> openssl::x509::X509Crl {
+            use openssl::x509::extension::AuthorityKeyIdentifier;
+            use openssl::x509::{CrlNumber, X509CrlBuilder, X509RevokedBuilder};
+            let mut entry = X509RevokedBuilder::new().unwrap();
+            entry.set_serial_number(cert.serial_number()).unwrap();
+            entry
+                .set_revocation_date(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            let mut builder = X509CrlBuilder::new().unwrap();
+            builder.set_issuer_name(issuer.subject_name()).unwrap();
+            builder
+                .set_last_update(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            builder
+                .set_next_update(&Asn1Time::days_from_now(7).unwrap())
+                .unwrap();
+            let dummy = X509Builder::new().unwrap();
+            let ctx = dummy.x509v3_context(Some(issuer.as_ref()), None);
+            let aki = AuthorityKeyIdentifier::new().issuer(true).build(&ctx);
+            builder.append_extension(aki.unwrap()).unwrap();
+            let number = CrlNumber::new(BigNum::from_u32(1).unwrap()).unwrap();
+            builder.append_extension(number.build().unwrap()).unwrap();
+            builder.add_revoked(entry.build()).unwrap();
+            builder.sign(key, MessageDigest::sha256()).unwrap();
+            builder.build().unwrap()
+        }
+
+        /// A store that trusts `pki`'s root.
+        fn trusting(root: &X509) -> openssl::x509::store::X509Store {
+            let mut store = openssl::x509::store::X509StoreBuilder::new().unwrap();
+            store.add_cert(root.clone()).unwrap();
+            store.build()
+        }
+
+        /// A trusted certificate gets the issuer of the path that trust
+        /// validation built, wherever it comes from. The forged issuer of the
+        /// attack in #274 has expired, so that path building passes it over
+        /// and the certificate is trusted, but it comes first, so that the
+        /// presented chain gives it.
+        #[test]
+        fn test_revocation_anchor_of_a_trusted_certificate_is_from_its_path() {
+            let pki = pki();
+            let store = trusting(&pki.root.0);
+            let key = key_matching_signature_of(&pki.leaf.0);
+            let forged = ca_for_key_valid("Test OCSP Intermediate", &key, (-30, -1));
+            let chain = [pki.leaf.0.clone(), forged, pki.intermediate.0.clone()];
+            let anchor = crate::revocation_anchor_with(Some(&store), &pki.leaf.0, &chain).unwrap();
+            assert!(anchor.trusted);
+            assert_eq!(
+                anchor.issuer.to_der().unwrap(),
+                pki.intermediate.0.to_der().unwrap()
+            );
+
+            // From the store, when the server does not present it.
+            let direct = issue("direct.example.com", Role::Leaf, Some(&pki.root));
+            let anchor = crate::revocation_anchor_with(
+                Some(&store),
+                &direct.0,
+                std::slice::from_ref(&direct.0),
+            )
+            .unwrap();
+            assert_eq!(
+                anchor.issuer.to_der().unwrap(),
+                pki.root.0.to_der().unwrap()
+            );
+            assert_eq!(
+                revocation_issuer(&direct.0, std::slice::from_ref(&direct.0)).map(|_| ()),
+                Err("issuer certificate is not in the presented chain".to_string())
+            );
+        }
+
+        /// Without a path to take it from, the issuer comes from the presented
+        /// chain, and the limits of a trusted certificate apply only when
+        /// there is no trust store.
+        #[test]
+        fn test_revocation_anchor_without_a_trusted_path() {
+            let pki = pki();
+            let chain = [pki.leaf.0.clone(), pki.intermediate.0.clone()];
+            let untrusted = trusting(&issue("Another Root", Role::Ca, None).0);
+            for (store, trusted) in [(Some(&untrusted), false), (None, true)] {
+                let anchor = crate::revocation_anchor_with(store, &pki.leaf.0, &chain).unwrap();
+                assert_eq!(anchor.trusted, trusted);
+                assert_eq!(
+                    anchor.issuer.to_der().unwrap(),
+                    pki.intermediate.0.to_der().unwrap()
+                );
+            }
+        }
+
+        /// An issuer from the presented chain must be a CA, as it would have
+        /// to be in a path. One valid now is preferred, but an expired copy of
+        /// the real issuer, which servers still send, is not refused.
+        #[test]
+        fn test_revocation_issuer_must_be_a_ca_and_one_valid_now_is_preferred() {
+            let pki = pki();
+            let (intermediate, key) = &pki.intermediate;
+            let reissued = |role: Role, days: (i64, i64)| {
+                let mut builder = X509Builder::new().unwrap();
+                builder.set_version(2).unwrap();
+                builder
+                    .set_subject_name(intermediate.subject_name())
+                    .unwrap();
+                builder
+                    .set_issuer_name(intermediate.subject_name())
+                    .unwrap();
+                builder.set_pubkey(key).unwrap();
+                let day = |n: i64| Asn1Time::from_unix(now() + n * DAY).unwrap();
+                builder.set_not_before(&day(days.0)).unwrap();
+                builder.set_not_after(&day(days.1)).unwrap();
+                if let Role::Ca = role {
+                    let constraints = BasicConstraints::new().critical().ca().build().unwrap();
+                    builder.append_extension(constraints).unwrap();
+                } else {
+                    let constraints = BasicConstraints::new().critical().build().unwrap();
+                    builder.append_extension(constraints).unwrap();
+                }
+                builder.sign(key, MessageDigest::sha256()).unwrap();
+                builder.build()
+            };
+            let chain = [pki.leaf.0.clone(), reissued(Role::Leaf, (-1, 30))];
+            assert_eq!(
+                revocation_issuer(&pki.leaf.0, &chain).map(|_| ()),
+                Err("the issuer in the presented chain is not a CA".to_string())
+            );
+            let expired = reissued(Role::Ca, (-30, -1));
+            let valid = reissued(Role::Ca, (-1, 30));
+            let der = |cert: &X509| cert.to_der().unwrap();
+            let chain = [pki.leaf.0.clone(), expired.clone()];
+            assert_eq!(
+                der(revocation_issuer(&pki.leaf.0, &chain).unwrap()),
+                der(&expired)
+            );
+            let chain = [pki.leaf.0.clone(), expired, valid.clone()];
+            assert_eq!(
+                der(revocation_issuer(&pki.leaf.0, &chain).unwrap()),
+                der(&valid)
+            );
+        }
+
+        /// A forged issuer that is valid now and comes first makes OpenSSL's
+        /// path fail, as it does not try the next candidate: each one is then
+        /// tried alone, and the real issuer leads to the trusted root.
+        #[test]
+        fn test_revocation_anchor_finds_the_path_behind_a_valid_forged_issuer() {
+            let pki = pki();
+            let store = trusting(&pki.root.0);
+            let key = key_matching_signature_of(&pki.leaf.0);
+            let forged = ca_for_key("Test OCSP Intermediate", &key);
+            let chain = [pki.leaf.0.clone(), forged, pki.intermediate.0.clone()];
+            assert!(matches!(
+                crate::validate_trust_with_store(&store, &pki.leaf.0, &chain),
+                crate::TrustStatus::Untrusted { .. }
+            ));
+            let anchor = crate::revocation_anchor_with(Some(&store), &pki.leaf.0, &chain).unwrap();
+            assert!(anchor.trusted);
+            assert_eq!(
+                anchor.issuer.to_der().unwrap(),
+                pki.intermediate.0.to_der().unwrap()
+            );
+        }
+
+        /// An issuer from the trust store, which the server did not present,
+        /// signing its response itself with no certificate attached.
+        #[test]
+        fn test_ocsp_response_of_an_issuer_from_the_store() {
+            let pki = pki();
+            let direct = issue("direct.example.com", Role::Leaf, Some(&pki.root));
+            let der = signed_response(&direct.0, &pki.root.0, &pki.root, Answer::good());
+            let status = ocsp_status_from_der(
+                &der,
+                "http://ocsp.test",
+                &direct.0,
+                &pki.root.0,
+                std::slice::from_ref(&direct.0),
+            );
+            assert_eq!(status, Ok(RevocationStatus::Good));
+        }
+
+        /// A library caller may give only the intermediates.
+        #[test]
+        fn test_trust_of_a_chain_given_without_its_leaf() {
+            let pki = pki();
+            let store = trusting(&pki.root.0);
+            let intermediates = [pki.intermediate.0.clone()];
+            assert_eq!(
+                crate::validate_trust_with_store(&store, &pki.leaf.0, &intermediates),
+                crate::TrustStatus::Trusted
+            );
+        }
+
+        fn now() -> i64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
         }
 
         // `revocation_issuer` picks the anchor `ocsp_status_from_der` and the
@@ -7717,7 +8287,7 @@ mod tests {
 
     #[test]
     fn test_a_dripping_crl_or_ocsp_response_times_out() {
-        let (ca_cert, ca_key) = make_test_x509("Drip CA");
+        let (ca_cert, ca_key) = make_test_ca("Drip CA");
         let url = spawn_dripping_http_server();
         for (oid, value) in [
             ("2.5.29.31", crl_dp_der(&[&url])),
@@ -7739,7 +8309,7 @@ mod tests {
 
     #[test]
     fn test_only_the_first_urls_of_a_certificate_are_queried() {
-        let (ca_cert, ca_key) = make_test_x509("Many URLs CA");
+        let (ca_cert, ca_key) = make_test_ca("Many URLs CA");
         for ocsp in [false, true] {
             let (base, hits) = spawn_http_server(404, Vec::new(), true, Duration::ZERO);
             // An LDAP URL, as Active Directory CAs list first, does not count.
@@ -7808,7 +8378,7 @@ mod tests {
         }
 
         // The same for OCSP.
-        let (ca_cert, ca_key) = make_test_x509("Reach CA");
+        let (ca_cert, ca_key) = make_test_ca("Reach CA");
         let aia = ocsp_aia_der(&[&url]);
         let leaf = make_test_leaf_with_extension(&ca_cert, &ca_key, "1.3.6.1.5.5.7.1.1", &aia);
         let limits = crate::RevocationLimits::new(crate::Reach::Internal);
@@ -7866,7 +8436,7 @@ mod tests {
     fn test_hosts_sharing_a_crl_download_it_once() {
         // End to end through the revocation check and the process-wide cache:
         // eight concurrent checks of certificates from one CA, one download.
-        let (ca_cert, ca_key) = make_test_x509("Shared CRL CA");
+        let (ca_cert, ca_key) = make_test_ca("Shared CRL CA");
         let crl = make_test_crl_signed_by(7 * 86_400, &ca_cert, &ca_key);
         let (base, hits) =
             spawn_http_server(200, crl.to_der().unwrap(), true, Duration::from_millis(150));
@@ -7898,8 +8468,9 @@ mod tests {
 
     #[test]
     fn test_revocation_detail_when_issuer_missing() {
-        let (ca_cert, ca_key) = make_test_x509("Detail CA");
-        let leaf = make_test_x509_signed_by("leaf.example.com", &ca_cert, &ca_key);
+        let (ca_cert, ca_key) = make_test_ca("Detail CA");
+        let url = format!("http://{}/ca.crl", dead_addr());
+        let leaf = make_test_leaf_with_crl_dp(&ca_cert, &ca_key, &url);
 
         let (status, detail) = crate::revocation_status_with_detail(
             &leaf,
@@ -7911,7 +8482,7 @@ mod tests {
         assert_eq!(
             detail.as_deref(),
             Some(
-                "OCSP: issuer certificate is not in the presented chain; \
+                "OCSP: certificate lists no OCSP responder; \
                  CRL: issuer certificate is not in the presented chain"
             )
         );
