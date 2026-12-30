@@ -1545,6 +1545,18 @@ fn query_ocsp_responder(
     ocsp_status_from_der(&body, url, cert, issuer, chain)
 }
 
+/// How old, in seconds, an OCSP response that names no `nextUpdate` may be
+/// when it says "good" or "on hold". RFC 6960 leaves that field out when newer
+/// information is always available, so such a response is made when asked for.
+/// Firefox allows a day too. A response that has the field holds until then:
+/// for CA certificates that can be months.
+const OCSP_MAX_AGE_WITHOUT_NEXT_UPDATE: u32 = 24 * 60 * 60;
+
+/// How old, in seconds, a CRL that names no `nextUpdate` may be. RFC 5280
+/// requires the field, and the CA/Browser Forum's Baseline Requirements a new
+/// CRL at least every seven days.
+const CRL_MAX_AGE_WITHOUT_NEXT_UPDATE: i64 = 7 * 24 * 60 * 60;
+
 /// Turns a DER-encoded OCSP response from `url` into the status of `cert`,
 /// once its signature checks out against `issuer`. Split from
 /// [`query_ocsp_responder`] so tests can feed it synthetic responses.
@@ -1556,7 +1568,9 @@ fn ocsp_status_from_der(
     chain: &[X509],
 ) -> Result<RevocationStatus, String> {
     use openssl::hash::MessageDigest;
-    use openssl::ocsp::{OcspCertId, OcspFlag, OcspResponse, OcspResponseStatus};
+    use openssl::ocsp::{
+        OcspCertId, OcspFlag, OcspResponse, OcspResponseStatus, OcspRevokedStatus,
+    };
     use openssl::x509::verify::X509VerifyFlags;
 
     let ocsp_response = OcspResponse::from_der(body)
@@ -1621,6 +1635,19 @@ fn ocsp_status_from_der(
         .ok_or_else(|| "response has no status for this certificate".to_string())?;
     if status.check_validity(300, None).is_err() {
         return Err("response is outside its validity window".to_string());
+    }
+    // Nothing in a response without nextUpdate says how long it holds, so an
+    // old one could be replayed: a "good" for a certificate revoked since, or
+    // a hold that was lifted since. A revocation is permanent, so that answer
+    // is believed at any age.
+    let undated_and_old = status.next_update().is_none()
+        && status
+            .check_validity(300, Some(OCSP_MAX_AGE_WITHOUT_NEXT_UPDATE))
+            .is_err();
+    let temporary = status.status == OcspCertStatus::GOOD
+        || status.reason == OcspRevokedStatus::STATUS_CERTIFICATE_HOLD;
+    if undated_and_old && temporary {
+        return Err("response has no nextUpdate and is more than a day old".to_string());
     }
     match status.status {
         OcspCertStatus::GOOD => Ok(RevocationStatus::Good),
@@ -2102,12 +2129,21 @@ fn is_crl_fresh(crl: &X509Crl, source: &str) -> bool {
                 true
             }
         }
+        // Such a CRL has no end of its own, so an old one could be replayed
+        // for a certificate revoked since.
         None => {
-            warn!(
-                "CRL from {} carries no nextUpdate; accepting it but freshness cannot be verified",
-                source
-            );
-            true
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs() as i64);
+            let issued = asn1_time_to_unix(crl.last_update());
+            if issued != 0 && now - issued <= CRL_MAX_AGE_WITHOUT_NEXT_UPDATE {
+                true
+            } else {
+                warn!(
+                    "CRL from {source} carries no nextUpdate and is more than 7 days old; ignoring it"
+                );
+                false
+            }
         }
     }
 }
@@ -4843,6 +4879,43 @@ mod tests {
         assert!(!crate::is_crl_fresh(&crl, "test"));
     }
 
+    /// A CRL without nextUpdate, issued `age` seconds ago. The crate's CRL
+    /// builder insists on the field.
+    fn undated_crl(age: i64) -> openssl::x509::X509Crl {
+        use foreign_types::{ForeignType, ForeignTypeRef};
+        let (issuer, key) = make_test_ca("Undated CRL CA");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let issued = Asn1Time::from_unix(now - age).unwrap();
+        // SAFETY: every pointer is alive for the calls, which copy what they
+        // set, and the new CRL is handed to its owner at the end.
+        unsafe {
+            let crl = openssl_sys::X509_CRL_new();
+            assert!(!crl.is_null());
+            let crl = openssl::x509::X509Crl::from_ptr(crl);
+            assert_eq!(openssl_sys::X509_CRL_set_version(crl.as_ptr(), 1), 1);
+            let name = issuer.subject_name().as_ptr();
+            assert_eq!(openssl_sys::X509_CRL_set_issuer_name(crl.as_ptr(), name), 1);
+            assert_eq!(
+                openssl_sys::X509_CRL_set1_lastUpdate(crl.as_ptr(), issued.as_ptr()),
+                1
+            );
+            let md = MessageDigest::sha256().as_ptr();
+            assert!(openssl_sys::X509_CRL_sign(crl.as_ptr(), key.as_ptr(), md) > 0);
+            crl
+        }
+    }
+
+    #[test]
+    fn test_crl_without_next_update_must_be_recent() {
+        let crl = undated_crl(86_400);
+        assert!(crl.next_update().is_none());
+        assert!(crate::is_crl_fresh(&crl, "test"));
+        assert!(!crate::is_crl_fresh(&undated_crl(8 * 86_400), "test"));
+    }
+
     #[test]
     fn test_fresh_crl_is_accepted() {
         // nextUpdate a week in the future -> fresh.
@@ -5102,8 +5175,10 @@ mod tests {
         #[derive(Clone, Copy)]
         struct Answer {
             status: c_int,
+            /// The revocation reason, when revoked.
+            reason: c_int,
             /// thisUpdate and nextUpdate, in seconds from now.
-            window: (i64, i64),
+            window: (i64, Option<i64>),
             /// Attach the signer's certificate, as delegated responders do.
             include_signer: bool,
             /// Name the signer by its subject (byName) rather than by the
@@ -5118,7 +5193,8 @@ mod tests {
             fn good() -> Self {
                 Answer {
                     status: openssl_sys::V_OCSP_CERTSTATUS_GOOD,
-                    window: (0, 7 * DAY),
+                    reason: openssl_sys::OCSP_REVOKED_STATUS_NOSTATUS,
+                    window: (0, Some(7 * DAY)),
                     include_signer: false,
                     signer_by_name: false,
                 }
@@ -5153,7 +5229,10 @@ mod tests {
                 .unwrap()
                 .as_secs() as i64;
             let this_update = Asn1Time::from_unix(now + answer.window.0).unwrap();
-            let next_update = Asn1Time::from_unix(now + answer.window.1).unwrap();
+            let next_update = answer
+                .window
+                .1
+                .map(|end| Asn1Time::from_unix(now + end).unwrap());
             let revocation_time = if answer.status == openssl_sys::V_OCSP_CERTSTATUS_REVOKED {
                 this_update.as_ptr()
             } else {
@@ -5177,10 +5256,12 @@ mod tests {
                     basic.as_ptr(),
                     id.as_ptr(),
                     answer.status,
-                    openssl_sys::OCSP_REVOKED_STATUS_NOSTATUS,
+                    answer.reason,
                     revocation_time,
                     this_update.as_ptr(),
-                    next_update.as_ptr(),
+                    next_update
+                        .as_ref()
+                        .map_or(std::ptr::null_mut(), |t| t.as_ptr()),
                 );
                 assert!(!single.is_null());
                 let signed = OCSP_basic_sign(
@@ -5362,7 +5443,7 @@ mod tests {
         fn test_ocsp_response_outside_its_validity_window_is_not_a_result() {
             let pki = pki();
             let stale = Answer {
-                window: (-10 * DAY, -3 * DAY),
+                window: (-10 * DAY, Some(-3 * DAY)),
                 ..Answer::good()
             };
             let der = about_leaf(&pki, &pki.intermediate, stale);
@@ -5370,6 +5451,77 @@ mod tests {
                 evaluate(&pki, &der),
                 Err("response is outside its validity window".to_string())
             );
+        }
+
+        /// Without nextUpdate a response has no end of its own, so an old one
+        /// could be replayed for a certificate revoked since (#276).
+        #[test]
+        fn test_ocsp_good_response_without_next_update_must_be_recent() {
+            let pki = pki();
+            let aged = |age: i64| {
+                let answer = Answer {
+                    window: (-age, None),
+                    ..Answer::good()
+                };
+                evaluate(&pki, &about_leaf(&pki, &pki.intermediate, answer))
+            };
+            assert_eq!(aged(60), Ok(RevocationStatus::Good));
+            assert_eq!(aged(DAY - 60), Ok(RevocationStatus::Good));
+            for age in [DAY + 600, 365 * DAY] {
+                assert_eq!(
+                    aged(age),
+                    Err("response has no nextUpdate and is more than a day old".to_string())
+                );
+            }
+        }
+
+        /// A nextUpdate says how long the CA stands by an answer, so one that
+        /// has it may be older than a day.
+        #[test]
+        fn test_ocsp_good_response_with_next_update_may_be_older_than_a_day() {
+            let pki = pki();
+            let answer = Answer {
+                window: (-30 * DAY, Some(DAY)),
+                ..Answer::good()
+            };
+            let der = about_leaf(&pki, &pki.intermediate, answer);
+            assert_eq!(evaluate(&pki, &der), Ok(RevocationStatus::Good));
+        }
+
+        /// A hold can be lifted, so an old one is no answer either.
+        #[test]
+        fn test_ocsp_hold_without_next_update_must_be_recent() {
+            let pki = pki();
+            let hold = |age: i64| {
+                let answer = Answer {
+                    reason: openssl_sys::OCSP_REVOKED_STATUS_CERTIFICATEHOLD,
+                    window: (-age, None),
+                    ..Answer::revoked()
+                };
+                evaluate(&pki, &about_leaf(&pki, &pki.intermediate, answer))
+            };
+            assert!(matches!(hold(60), Ok(RevocationStatus::Revoked(_))));
+            assert_eq!(
+                hold(365 * DAY),
+                Err("response has no nextUpdate and is more than a day old".to_string())
+            );
+        }
+
+        /// A revoked certificate stays revoked, so the age of that answer must
+        /// not turn it into "unknown".
+        #[test]
+        fn test_ocsp_revoked_response_without_next_update_counts_at_any_age() {
+            let pki = pki();
+            let answer = Answer {
+                status: openssl_sys::V_OCSP_CERTSTATUS_REVOKED,
+                window: (-365 * DAY, None),
+                ..Answer::good()
+            };
+            let der = about_leaf(&pki, &pki.intermediate, answer);
+            assert!(matches!(
+                evaluate(&pki, &der),
+                Ok(RevocationStatus::Revoked(_))
+            ));
         }
 
         #[test]
