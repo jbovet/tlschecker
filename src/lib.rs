@@ -1476,7 +1476,7 @@ fn chain_revocation(
                         let issuer = issuer.clone();
                         Anchor::known(cert, chain, Ok(RevocationAnchor { issuer, trusted }))
                     }
-                    None => Anchor::new(cert, chain),
+                    None => Anchor::with_store(store, cert, chain),
                 };
                 intermediate_revocation(&anchor, &RevocationLimits::new(reach).ending_by(by))
             })
@@ -1687,7 +1687,7 @@ impl RevocationLimits {
 /// forger's key. Nor is a matching signature enough: the key must not be one
 /// that can be made to match it, and the issuer must be a CA
 /// ([`unfit_issuer`]); one valid now is preferred. Used when trust validation
-/// found no path to take the issuer from ([`revocation_anchor`]).
+/// found no path to take the issuer from ([`revocation_anchor_with`]).
 fn revocation_issuer<'a>(cert: &X509, chain: &'a [X509]) -> Result<&'a X509, String> {
     let signed_cert = |candidate: &X509| {
         candidate
@@ -1771,27 +1771,30 @@ struct RevocationAnchor {
     trusted: bool,
 }
 
-/// Takes the issuer from the path that trust validation built, when the
-/// certificate is trusted: it was checked as a CA, in its validity period and
-/// for the signature, and leads to a trusted root. A certificate in the
-/// presented chain could have a key made up to verify the signature, as RSA
-/// and ECDSA allow (#274).
-fn revocation_anchor(cert: &X509, chain: &[X509]) -> Result<RevocationAnchor, String> {
-    revocation_anchor_with(system_trust_store(), cert, chain)
-}
-
 /// The issuer a certificate's OCSP responses and CRLs must be signed by
-/// ([`revocation_anchor`]), worked out when one of them first needs it and
-/// kept for the other, or given when a trusted path already names it (#270).
+/// ([`revocation_anchor_with`] its `store`), worked out when one of them first
+/// needs it and kept for the other, or given when a trusted path already names
+/// it (#270).
 struct Anchor<'a> {
+    store: Option<&'a openssl::x509::store::X509Store>,
     cert: &'a X509,
     chain: &'a [X509],
     found: std::cell::OnceCell<Result<RevocationAnchor, String>>,
 }
 
 impl<'a> Anchor<'a> {
+    /// The anchor of `cert` in the system trust store.
     fn new(cert: &'a X509, chain: &'a [X509]) -> Self {
+        Anchor::with_store(system_trust_store(), cert, chain)
+    }
+
+    fn with_store(
+        store: Option<&'a openssl::x509::store::X509Store>,
+        cert: &'a X509,
+        chain: &'a [X509],
+    ) -> Self {
         Anchor {
+            store,
             cert,
             chain,
             found: std::cell::OnceCell::new(),
@@ -1800,6 +1803,7 @@ impl<'a> Anchor<'a> {
 
     fn known(cert: &'a X509, chain: &'a [X509], anchor: Result<RevocationAnchor, String>) -> Self {
         Anchor {
+            store: None,
             cert,
             chain,
             found: anchor.into(),
@@ -1809,7 +1813,7 @@ impl<'a> Anchor<'a> {
     fn get(&self) -> Result<&RevocationAnchor, String> {
         let found = self
             .found
-            .get_or_init(|| revocation_anchor(self.cert, self.chain));
+            .get_or_init(|| revocation_anchor_with(self.store, self.cert, self.chain));
         found.as_ref().map_err(String::clone)
     }
 }
@@ -1954,6 +1958,11 @@ fn issuer_walk(chain: &[X509]) -> (Vec<usize>, bool) {
     (walk, cut)
 }
 
+/// Takes the issuer from the path that trust validation built, when the
+/// certificate is trusted: it was checked as a CA, in its validity period and
+/// for the signature, and leads to a trusted root. A certificate in the
+/// presented chain could have a key made up to verify the signature, as RSA
+/// and ECDSA allow (#274).
 fn revocation_anchor_with(
     store: Option<&openssl::x509::store::X509Store>,
     cert: &X509,
