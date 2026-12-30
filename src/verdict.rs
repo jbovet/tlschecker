@@ -426,8 +426,12 @@ enum Window {
 /// hour, so a Let's Encrypt `90 days - 1 s` span is exactly 2160), or `None`
 /// when the validity timestamps are unknown or inverted.
 fn lifetime_hours(c: &CertificateInfo) -> Option<i64> {
-    (c.valid_from_unix > 0 && c.valid_to_unix > c.valid_from_unix)
-        .then(|| (c.valid_to_unix - c.valid_from_unix).saturating_add(1800) / 3600)
+    (c.valid_from_unix > 0 && c.valid_to_unix > c.valid_from_unix).then_some(
+        c.valid_to_unix
+            .saturating_sub(c.valid_from_unix)
+            .saturating_add(1800)
+            / 3600,
+    )
 }
 
 /// The default window: `days`, or the last `1/fraction` of the lifetime when

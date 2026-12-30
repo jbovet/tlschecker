@@ -752,7 +752,7 @@ pub fn scan_tls(host: &str, port: Option<u16>) -> Result<TlsScan, TLSError> {
 
 /// [`scan_tls`] with a caller-supplied per-handshake timeout.
 ///
-/// The timeout is capped at [`PROBE_TIMEOUT`]: a scan issues on the order of a
+/// The timeout is capped at 10 seconds: a scan issues on the order of a
 /// hundred handshakes, so a long connect budget that is reasonable for a single
 /// check would make a scan of a black-holed host take minutes. Lowering the
 /// timeout below the cap does take effect, which is how `--connect-timeout` speeds up
