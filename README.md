@@ -290,6 +290,7 @@ there are none):
 | Issuance best-practice violation | `misissuance` | Warning | `MISISSUANCE` | yes |
 | Not in public CT logs (`--ct-check`) | `not-in-ct` | Info | `NOT IN CT LOG` | yes |
 | Key exchange not post-quantum (`--pq-check`) | `classical-key-exchange` | Info (Warning with `--require-pq`) | `NOT POST-QUANTUM` | yes |
+| Quantum-vulnerable certificate key (`--crypto-transition`) | `quantum-vulnerable-key` | Info | `QUANTUM-VULNERABLE KEY` | yes |
 
 **Never a finding**, at any level: a revocation or CT check that came back
 `Unknown` (or was not requested), trust `Unknown` (no trust store), and the
@@ -844,6 +845,33 @@ yet. A key exchange tlschecker could not identify is never a finding, so it
 cannot fail the run either; such hosts are counted in a note on stderr. The
 grade is unchanged.
 
+### Quantum-vulnerable certificate keys
+
+NIST's [Cryptographic Algorithm Transitions](https://csrc.nist.gov/projects/crypto-transitions)
+page (December 2026, superseding SP 800-131A and NIST IR 8547) sets dates for
+the public-key algorithms a quantum computer could break, signatures included.
+`--crypto-transition` lists the leaf's and the intermediates' keys as
+informational `QUANTUM-VULNERABLE KEY` findings, with the status NIST gives
+them:
+
+| Key | NIST status |
+|---|---|
+| P-224, P-256, Ed25519 (curves below 384 bits) | deprecated now, disallowed for new signatures after 2027-12-31 |
+| RSA 2048 bits or more, P-384, P-521, Ed448 | acceptable through 2028-12-31, then deprecated; planned to be disallowed after 2032-12-31 |
+
+```sh
+➜ tlschecker --crypto-transition --hosts-file hosts.txt
+```
+
+Verifying what was signed before stays allowed. Public certificates are still
+classical everywhere, so nearly every host has such a finding: it says how
+long a key may stay in use, not that it is misconfigured, and it affects
+neither the status nor the grade. A self-signed root the server sends is not
+listed, since clients use their own copy, and a key already reported as weak
+(RSA under 2048 bits, DSA) is left to that finding. The key exchange is the
+other half: `--pq-check` above. NIST accepts a classical key exchange as one
+input to a hybrid with ML-KEM, such as `X25519MLKEM768`.
+
 ### Security Warnings
 
 In addition to revocation and grading, tlschecker surfaces certificate problems as security warnings in all output formats. Each is a finding with a severity (see [*Status & exit codes*](#status--exit-codes)):
@@ -862,6 +890,7 @@ In addition to revocation and grading, tlschecker surfaces certificate problems 
 - **Misissuance** (Warning) — the leaf deviates from issuance best practice (see *Certificate Metadata*)
 - **Not in CT log** (Info, `--ct-check`) — the presented certificate was not found in any public Certificate Transparency log
 - **Not post-quantum** (Info, `--pq-check`; Warning with `--require-pq`) — the negotiated key exchange is classical (see *Post-quantum key exchange*)
+- **Quantum-vulnerable key** (Info, `--crypto-transition`) — the certificate or an intermediate has a key a quantum computer could break, with NIST's transition dates (see *Quantum-vulnerable certificate keys*)
 
 A hostname mismatch, an untrusted chain, an invalid chain signature, a weak key, a weak key exchange (scanned or negotiated), support for an obsolete protocol (SSLv3/TLS 1.0), or acceptance of a weak cipher (scanned or negotiated) each cap the TLS grade at C, the same as a self-signed certificate.
 

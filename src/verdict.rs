@@ -51,6 +51,7 @@
 //! | `CertificateMisissuance` | `misissuance` | Warning | `MISISSUANCE` | yes |
 //! | `NotInCertificateTransparency` | `not-in-ct` | Info | `NOT IN CT LOG` | yes |
 //! | `ClassicalKeyExchange` | `classical-key-exchange` | Info (Warning with `--require-pq`) | `NOT POST-QUANTUM` | yes |
+//! | `QuantumVulnerableKey` | `quantum-vulnerable-key` | Info | `QUANTUM-VULNERABLE KEY` | yes |
 //!
 //! # Expiry windows
 //!
@@ -212,6 +213,9 @@ pub enum FindingCode {
     NotInCt,
     /// The negotiated key exchange is not post-quantum (`--pq-check`).
     ClassicalKeyExchange,
+    /// A certificate key a quantum computer could break, with NIST's
+    /// transition status (`--crypto-transition`).
+    QuantumVulnerableKey,
 }
 
 impl FindingCode {
@@ -236,6 +240,7 @@ impl FindingCode {
         FindingCode::Misissuance,
         FindingCode::NotInCt,
         FindingCode::ClassicalKeyExchange,
+        FindingCode::QuantumVulnerableKey,
     ];
 
     /// Kebab-case identifier, identical to the serde form and to the value
@@ -261,6 +266,7 @@ impl FindingCode {
             FindingCode::Misissuance => "misissuance",
             FindingCode::NotInCt => "not-in-ct",
             FindingCode::ClassicalKeyExchange => "classical-key-exchange",
+            FindingCode::QuantumVulnerableKey => "quantum-vulnerable-key",
         }
     }
 
@@ -287,6 +293,7 @@ impl FindingCode {
             FindingCode::Misissuance => "MISISSUANCE",
             FindingCode::NotInCt => "NOT IN CT LOG",
             FindingCode::ClassicalKeyExchange => "NOT POST-QUANTUM",
+            FindingCode::QuantumVulnerableKey => "QUANTUM-VULNERABLE KEY",
         }
     }
 
@@ -416,6 +423,9 @@ pub fn classify(w: &SecurityWarning) -> (FindingCode, Severity) {
         SecurityWarning::NotInCertificateTransparency(_) => (FindingCode::NotInCt, Severity::Info),
         SecurityWarning::ClassicalKeyExchange(_) => {
             (FindingCode::ClassicalKeyExchange, Severity::Info)
+        }
+        SecurityWarning::QuantumVulnerableKey(_) => {
+            (FindingCode::QuantumVulnerableKey, Severity::Info)
         }
     }
 }
@@ -903,6 +913,11 @@ mod tests {
                 Severity::Info,
             ),
             (
+                SecurityWarning::QuantumVulnerableKey(s()),
+                FindingCode::QuantumVulnerableKey,
+                Severity::Info,
+            ),
+            (
                 SecurityWarning::Untrusted(s()),
                 FindingCode::Untrusted,
                 Severity::Warning,
@@ -1334,7 +1349,7 @@ mod tests {
     // 17
     #[test]
     fn test_finding_code_strings() {
-        assert_eq!(FindingCode::ALL.len(), 19);
+        assert_eq!(FindingCode::ALL.len(), 20);
         for code in FindingCode::ALL {
             assert_eq!(code.as_str().parse::<FindingCode>(), Ok(*code));
             assert_eq!(
@@ -1375,6 +1390,10 @@ mod tests {
         assert_eq!(
             FindingCode::ClassicalKeyExchange.label(),
             "NOT POST-QUANTUM"
+        );
+        assert_eq!(
+            FindingCode::QuantumVulnerableKey.label(),
+            "QUANTUM-VULNERABLE KEY"
         );
     }
 
