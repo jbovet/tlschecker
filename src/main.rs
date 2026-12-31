@@ -13,7 +13,8 @@ mod json;
 mod metrics;
 mod tui;
 
-use clap::{Parser, ValueEnum};
+use clap::error::{ContextKind, ContextValue};
+use clap::{CommandFactory, Parser, ValueEnum};
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Attribute, Cell, CellAlignment, Color, ContentArrangement, Table};
 
@@ -160,6 +161,10 @@ struct Args {
     prometheus: bool,
 
     /// Prometheus Push Gateway URL [default: http://localhost:9091]
+    ///
+    /// For a gateway behind basic authentication, set the environment variables
+    /// TLSCHECKER_PROMETHEUS_USERNAME and TLSCHECKER_PROMETHEUS_PASSWORD rather
+    /// than putting the credentials in this URL.
     #[arg(long)]
     prometheus_address: Option<String>,
 
@@ -1144,7 +1149,12 @@ struct FinalConfig {
 
 impl FinalConfig {
     fn from_merged_config(config: Config) -> Result<Self, ConfigError> {
-        let addresses = config.hosts.unwrap_or_default();
+        let addresses: Vec<String> = config
+            .hosts
+            .unwrap_or_default()
+            .iter()
+            .map(|address| without_credentials(address))
+            .collect();
 
         if addresses.is_empty() {
             return Err(ConfigError::Validation(
@@ -1517,9 +1527,33 @@ fn use_dashboard(
     stdout_is_tty && !output_explicit && !export_pem && !no_dashboard
 }
 
+/// [`Args::parse`], except that a usage error does not quote a value that may
+/// hold credentials, as in `--prometheus=http://user:password@gateway` (#272).
+fn parse_args() -> Args {
+    Args::try_parse().unwrap_or_else(|error| {
+        // `--help` and `--version` come as errors too. The arguments are looked
+        // at as well because `--allow` splits its value at commas, and the
+        // error may quote a piece without the `@`.
+        let quotes_value = error.get(ContextKind::InvalidValue).is_some();
+        let credentials = std::env::args_os().any(|a| a.to_string_lossy().contains('@'));
+        if !error.use_stderr() || !(error.to_string().contains('@') || quotes_value && credentials)
+        {
+            error.exit();
+        }
+        let argument = match error.get(ContextKind::InvalidArg) {
+            Some(ContextValue::String(argument)) if !argument.contains('@') => argument,
+            _ => "an argument",
+        };
+        let message = format!(
+            "unexpected value for '{argument}' (not shown because it may hold credentials)"
+        );
+        Args::command().error(error.kind(), message).exit()
+    })
+}
+
 fn main() -> std::process::ExitCode {
     // clap exits on its own: 2 for usage errors, 0 for --help / --version.
-    let cli = Args::parse();
+    let cli = parse_args();
 
     // Diagnostics (errors, warnings) go to stderr so stdout stays a clean
     // machine-readable stream — e.g. `-o json ... | jq` is not corrupted by
@@ -1812,8 +1846,12 @@ fn cli_hosts(addresses: &[String], hosts_file: Option<&str>) -> Result<Vec<Strin
     match hosts_file {
         Some("-") => hosts.extend(read_stdin()?),
         Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| ConfigError::Io(format!("cannot read hosts file '{path}': {e}")))?;
+            let text = std::fs::read_to_string(path).map_err(|e| {
+                // A URL with credentials, given to the wrong flag.
+                let hide = path.contains("://") && path.contains('@');
+                let path = if hide { HIDDEN_ADDRESS } else { path };
+                ConfigError::Io(format!("cannot read hosts file '{path}': {e}"))
+            })?;
             hosts.extend(parse_host_list(&text));
         }
         None => {}
@@ -1936,6 +1974,42 @@ fn written_default_port(address: &str, url: &Url) -> Option<u16> {
         .then_some(default)
 }
 
+/// A host as given, without the credentials of a URL (`https://user:pw@host`).
+/// A check never uses them, and the address is shown wherever the host is: a
+/// Push Gateway's address lands here when it follows `--prometheus`, which
+/// takes no value, instead of `--prometheus-address` (#272).
+///
+/// An address with an `@` also loses its path, which a check does not use
+/// either: a password with a `/`, `?`, `#` or `\` ends the host there, and
+/// the rest of it would be shown as the path. When what comes before that may
+/// be the start of the credentials, because it has a `:` or an `@`, nothing
+/// says which part is the host, and the result is [`HIDDEN_ADDRESS`].
+fn without_credentials(address: &str) -> String {
+    if !address.contains('@') {
+        return address.to_string();
+    }
+    let is_scheme = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    };
+    let start = match address.find("://") {
+        Some(end) if is_scheme(&address[..end]) => end + 3,
+        _ => 0,
+    };
+    let (scheme, rest) = address.split_at(start);
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    if path.contains('@') && authority.contains([':', '@']) {
+        return HIDDEN_ADDRESS.to_string();
+    }
+    let host = authority.rfind('@').map_or(0, |at| at + 1);
+    format!("{scheme}{}", &authority[host..])
+}
+
+/// Stands for an address that cannot be shown; [`parse_host_port`] refuses it.
+const HIDDEN_ADDRESS: &str = "***";
+
 /// Parses a hostname/address specification that may include a port.
 ///
 /// Supports multiple input formats:
@@ -1964,6 +2038,14 @@ fn written_default_port(address: &str, url: &Url) -> Option<u16> {
 /// - If no port is specified, returns `None` for the port (defaults to 443)
 /// - URL schemes (http://, https://) are stripped and ignored
 fn parse_host_port(address: &str) -> Result<HostPort, String> {
+    if address == HIDDEN_ADDRESS {
+        return Err(
+            "Invalid address: it has an '@' after its host, so it may hold credentials and is \
+             not shown; give the host and port alone"
+                .to_string(),
+        );
+    }
+
     // Try to fix common user mistakes by adding https:// if missing a scheme
     let address_with_scheme = if !address.contains("://") {
         format!("https://{}", address)
@@ -2032,6 +2114,32 @@ pub(crate) mod tests {
             connect_timeout: Duration::from_secs(1),
             concurrency: DEFAULT_CONCURRENCY,
         }
+    }
+
+    #[test]
+    fn test_hosts_lose_their_credentials_and_nothing_else() {
+        for (address, expected) in [
+            ("https://user:s3cret@a.com:8443/x", "https://a.com:8443"),
+            ("https://user:s3@cret@a.com", "https://a.com"),
+            ("user@a.com:443", "a.com:443"),
+            ("http://user:pw@[::1]:80", "http://[::1]:80"),
+            // An '@' in the path leaves the host alone.
+            ("https://a.com/path@b.com", "https://a.com"),
+            ("https://a.com?q=x@b.com", "https://a.com"),
+            // A password with one of the characters that end the host.
+            ("http://bob:s3/cret@a.com:1/x", HIDDEN_ADDRESS),
+            ("http://bob:12#cret@a.com:1", HIDDEN_ADDRESS),
+            ("http://bob:s3?cret@a.com:1", HIDDEN_ADDRESS),
+            ("http://bob:s3\\cret@a.com:1", HIDDEN_ADDRESS),
+            ("http://bob:s@3/cret@a.com:1", HIDDEN_ADDRESS),
+            ("bob:s3cret://x@a.com:1", HIDDEN_ADDRESS),
+            ("https://a.com/path?q#f", "https://a.com/path?q#f"),
+            ("a.com:8443", "a.com:8443"),
+            ("[::1]:8443", "[::1]:8443"),
+        ] {
+            assert_eq!(without_credentials(address), expected);
+        }
+        assert!(parse_host_port(HIDDEN_ADDRESS).is_err());
     }
 
     #[test]

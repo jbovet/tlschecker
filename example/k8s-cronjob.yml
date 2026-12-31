@@ -139,6 +139,12 @@ spec:
             - "http://prometheus-pushgateway.monitoring.svc:9091"
             - "-o"
             - "summary"              # readable `kubectl logs`; the metrics carry the data
+            # For a Pushgateway behind basic authentication:
+            # env:
+            # - name: TLSCHECKER_PROMETHEUS_USERNAME
+            #   valueFrom: {secretKeyRef: {name: pushgateway, key: username}}
+            # - name: TLSCHECKER_PROMETHEUS_PASSWORD
+            #   valueFrom: {secretKeyRef: {name: pushgateway, key: password}}
             volumeMounts:
             - name: hosts
               mountPath: /etc/tlschecker

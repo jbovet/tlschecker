@@ -2818,6 +2818,7 @@ dependencies = [
  "openssl",
  "openssl-probe",
  "openssl-sys",
+ "percent-encoding",
  "prometheus",
  "ratatui",
  "reqwest 0.13.5",

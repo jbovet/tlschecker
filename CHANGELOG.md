@@ -8,6 +8,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- Credentials in the Push Gateway's address are no longer printed (#272). A
+  push that failed, as with a wrong password, logged the whole URL. So did an
+  error in the configuration file at that line: no line is quoted now if the
+  file has an `@`. And so did giving the address by mistake to `--prometheus`,
+  which takes no value, or to another option. The credentials can now be given
+  in the environment instead, as `TLSCHECKER_PROMETHEUS_USERNAME` and
+  `TLSCHECKER_PROMETHEUS_PASSWORD`. If your gateway needs them, check the logs
+  of past runs, and change the password if they show it.
 - `--check-revocation` now checks the intermediate certificates too (#270).
   Each one is checked against its own issuer, one at a time from the leaf up,
   and from its CRL first, which is downloaded once for every host that
@@ -146,6 +154,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `--scan` no longer takes an `internal_error` alert for a refusal, and lists
   RSA key transport, or marks the key exchanges as possibly incomplete, when
   only a suite OpenSSL cannot offer uses them.
+
+### Fixed
+
+- A `--prometheus-address` that is not a URL crashed the run after the checks,
+  with exit code 101. It is now a warning, and the exit code says how the
+  checks went. An `@` in the address's path must now be written `%40`: it is
+  what is left of a password that was not percent-encoded.
+- A host given as a URL is shown without its credentials, and without its path
+  if the URL has an `@`. One with a port or credentials and an `@` in its path
+  is refused as an invalid address, since it may be a URL whose password was
+  not percent-encoded.
 
 ### Changed
 
