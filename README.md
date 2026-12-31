@@ -202,20 +202,24 @@ says what is on, the title counts what is left (`3/12 of 40`), and the selection
 stays on the same host. `Esc` clears a search or filter before it quits. Only
 the list changes: the exit status, JSON and exports are unaffected.
 
-**Detail pane.** For the selected host:
+**Detail pane.** For the selected host, top to bottom:
 
+- **Findings** — every finding behind the host's status, as in the text
+  output, marked by severity (`✗` critical, `⚠` warning, `·` info) and
+  `(allowed)` when accepted with `--allow`. They take at most half the pane;
+  past that, `… more · ⏎ shows all` points to the explorer.
 - **Facts** — negotiated protocol, cipher and ALPN; issuer; key; `Revocation`
-  (`Not revoked`, `Revoked (via CRL)`, `Unknown`, `Not checked`); `CT`
-  (`Logged · <crt.sh link>`, `Not logged`, `Unknown` — shown once CT was
+  (`Not revoked`, `Revoked (via CRL)`, `Unknown`, `Not checked · r to check`);
+  `CT` (`Logged · <crt.sh link>`, `Not logged`, `Unknown` — shown once CT was
   checked); chain `Trust`; SHA-256 fingerprint.
 - **Expiry gauge** — how much of the certificate's lifetime has elapsed.
-- **Grade** with a gauge per category.
 - **Not verified** — why a requested revocation or CT check came back
   `Unknown`, e.g. `OCSP: http://ocsp.example: response signature verification
   failed; CRL: certificate lists no CRL distribution point`.
-- **Findings** — every finding behind the host's status, as in the text
-  output, marked by severity (`✗` critical, `⚠` warning, `·` info) and
-  `(allowed)` when accepted with `--allow`.
+- **Grade**, with a gauge for each category that cost points.
+
+On a short terminal each section is cut at its end, with `… more · ⏎ shows
+all`, the facts first to stay.
 
 **Certificate explorer.** Press `Enter` on a host for the full report: its
 findings first, then subject and issuer (only the name attributes the

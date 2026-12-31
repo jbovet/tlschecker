@@ -644,11 +644,16 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let grade_rows = tls
+    // Only the categories that cost points: a perfect one says nothing.
+    let short_of_full: Vec<_> = tls
         .grade
-        .as_ref()
-        .map(|g| g.categories.len() as u16 + 1)
-        .unwrap_or(0);
+        .iter()
+        .flat_map(|g| &g.categories)
+        .filter(|c| c.score < 100)
+        .collect();
+    let width = usize::from(inner.width);
+    let findings_rows = pane_findings_rows(app, tls, width);
+    let unverified_rows = pane_unverified_rows(tls, width);
     let ct = ct_label(tls);
     let ct_checking = checking(OnDemand::Ct);
 
@@ -697,6 +702,14 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
             } else {
                 Span::styled(status_text(&revocation), tone_style(revocation.tone))
             },
+            // The way to an answer, where the line asks the question.
+            if cert.revocation_status == tlschecker::RevocationStatus::NotChecked
+                && app.check_hints().contains(&OnDemand::Revocation)
+            {
+                Span::styled(" · r to check", DIM)
+            } else {
+                Span::raw("")
+            },
         ]),
         Line::from(vec![
             fact_key("Trust"),
@@ -718,15 +731,21 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
         let at = info.len() - 2;
         info.insert(at, Line::from(vec![fact_key("CT"), value]));
     }
-    let info_rows = info.len() as u16;
-    let [info_area, gauge_area, grade_area, warn_area] = Layout::vertical([
-        Constraint::Length(info_rows),
-        Constraint::Length(1),
-        Constraint::Length(grade_rows),
-        Constraint::Min(0),
-    ])
-    .areas(inner);
-    frame.render_widget(Paragraph::new(info), info_area);
+    // Rows by priority, so that what does not fit is cut from its end and
+    // says so, never dropped by the layout from the middle of a section.
+    let budget = pane_budget(
+        inner.height,
+        PaneNeeds {
+            facts: info.len(),
+            graded: tls.grade.is_some(),
+            findings: findings_rows.len(),
+            unverified: unverified_rows.len(),
+            categories: short_of_full.len(),
+        },
+    );
+    let mut rows = RowCursor::new(inner);
+    rows.lines(frame, fit_rows(findings_rows, budget.findings));
+    rows.lines(frame, info);
 
     // Lifetime gauge: how much of notBefore→notAfter has elapsed.
     let gauge = LineGauge::default()
@@ -734,57 +753,182 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
         .label(expiry_text(tls))
         .filled_style(Style::new().fg(color))
         .unfilled_style(DIM);
-    frame.render_widget(gauge, gauge_area);
+    rows.widget(frame, gauge);
 
-    // Grade breakdown, one mini-gauge per category.
+    // Requested checks that could not complete, next to the facts they are
+    // about and apart from the findings: "not verified" says nothing about
+    // the certificate.
+    rows.lines(frame, fit_rows(unverified_rows, budget.unverified));
+
+    // The grade, then a mini-gauge per category short of full marks.
     if let Some(grade) = &tls.grade {
-        let mut constraints = vec![Constraint::Length(1); grade.categories.len() + 1];
-        constraints[0] = Constraint::Length(1);
-        let rows = Layout::vertical(constraints).split(grade_area);
-        frame.render_widget(
-            Line::from(format!("Grade {} ({}/100)", grade.grade, grade.score))
-                .style(Style::new().fg(color).add_modifier(Modifier::BOLD)),
-            rows[0],
+        rows.lines(
+            frame,
+            vec![
+                Line::from(format!("Grade {} ({}/100)", grade.grade, grade.score))
+                    .style(Style::new().fg(color).add_modifier(Modifier::BOLD)),
+            ],
         );
-        for (i, cat) in grade.categories.iter().enumerate() {
+        let shown = if budget.categories < short_of_full.len() {
+            budget.categories.saturating_sub(1)
+        } else {
+            budget.categories
+        };
+        for cat in &short_of_full[..shown] {
             let cat_gauge = LineGauge::default()
                 .ratio(f64::from(cat.score) / 100.0)
                 .label(format!("{:<22} {:>3}", cat.category, cat.score))
                 .filled_style(Style::new().fg(score_color(cat.score)))
                 .unfilled_style(DIM);
-            frame.render_widget(cat_gauge, rows[i + 1]);
+            rows.widget(frame, cat_gauge);
+        }
+        if shown < short_of_full.len() && budget.categories > 0 {
+            rows.lines(frame, vec![more_row()]);
+        }
+    }
+}
+
+/// What the detail pane would show, in rows: each wrapped to its width.
+#[derive(Debug, Clone, Copy)]
+struct PaneNeeds {
+    facts: usize,
+    graded: bool,
+    findings: usize,
+    unverified: usize,
+    categories: usize,
+}
+
+/// The rows each section of the detail pane gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PaneBudget {
+    findings: usize,
+    unverified: usize,
+    categories: usize,
+}
+
+/// Shares the detail pane's `height` by priority. The facts, the expiry
+/// gauge and the grade line come first. The findings get what they need up
+/// to half the pane (three rows at least), leaving two rows for "Not
+/// verified" when there is any. Then "Not verified" gets the rest of what it
+/// needs, and the grade's categories whatever is left. No section is given
+/// more than it needs, and together they never exceed `height`.
+fn pane_budget(height: u16, needs: PaneNeeds) -> PaneBudget {
+    let height = usize::from(height);
+    let fixed = needs.facts + 1 + usize::from(needs.graded);
+    let mut left = height.saturating_sub(fixed);
+    let unverified_floor = needs.unverified.min(2).min(left);
+    let findings = needs
+        .findings
+        .min((height / 2).max(3))
+        .min(left - unverified_floor);
+    left -= findings;
+    let unverified = needs.unverified.min(left);
+    left -= unverified;
+    let categories = if needs.graded {
+        needs.categories.min(left)
+    } else {
+        0
+    };
+    PaneBudget {
+        findings,
+        unverified,
+        categories,
+    }
+}
+
+/// `rows` cut to `room`: when they do not fit, the last row left says so
+/// and where to read them all.
+fn fit_rows(mut rows: Vec<Line<'static>>, room: usize) -> Vec<Line<'static>> {
+    if rows.len() > room {
+        rows.truncate(room.saturating_sub(1));
+        if room > 0 {
+            rows.push(more_row());
+        }
+    }
+    rows
+}
+
+/// The row that stands for what the pane had no room for.
+fn more_row() -> Line<'static> {
+    Line::from(Span::styled("… more · ⏎ shows all", DIM))
+}
+
+/// Draws one row after another down an area, each at most one row, and
+/// nothing past its bottom.
+struct RowCursor {
+    area: Rect,
+    y: u16,
+}
+
+impl RowCursor {
+    fn new(area: Rect) -> Self {
+        RowCursor { area, y: area.y }
+    }
+
+    /// The next row, or `None` past the area's bottom.
+    fn next(&mut self) -> Option<Rect> {
+        if self.y >= self.area.bottom() {
+            return None;
+        }
+        let row = Rect::new(self.area.x, self.y, self.area.width, 1);
+        self.y += 1;
+        Some(row)
+    }
+
+    fn lines(&mut self, frame: &mut Frame, lines: Vec<Line<'static>>) {
+        for line in lines {
+            let Some(row) = self.next() else { return };
+            frame.render_widget(line, row);
         }
     }
 
-    // Requested checks that could not complete, then warnings. Kept apart:
-    // "not verified" is not a finding about the certificate.
-    let mut lines = Vec::new();
+    fn widget(&mut self, frame: &mut Frame, widget: impl ratatui::widgets::Widget) {
+        if let Some(row) = self.next() {
+            frame.render_widget(widget, row);
+        }
+    }
+}
+
+/// The detail pane's "Not verified" rows: why a requested revocation or CT
+/// check came back Unknown, wrapped two columns in.
+fn pane_unverified_rows(tls: &TLS, width: usize) -> Vec<Line<'static>> {
     let unverified = unverified_checks(tls);
-    if !unverified.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "Not verified",
-            UNVERIFIED.add_modifier(Modifier::BOLD),
-        )));
-        for check in &unverified {
-            lines.push(Line::from(vec![
+    if unverified.is_empty() {
+        return Vec::new();
+    }
+    let heading = Line::from(Span::styled(
+        "Not verified",
+        UNVERIFIED.add_modifier(Modifier::BOLD),
+    ));
+    std::iter::once(heading)
+        .chain(unverified.iter().map(|check| {
+            Line::from(vec![
                 Span::styled(format!("? {}: ", check.check), UNVERIFIED),
                 Span::raw(check.reason.unwrap_or("no reason recorded").to_string()),
-            ]));
-        }
-    }
+            ])
+        }))
+        .flat_map(|line| wrap_line_hanging(line, width, 2))
+        .collect()
+}
+
+/// The detail pane's findings, first since they are what to act on: a
+/// heading and each finding, wrapped to the pane's `width`. How many rows
+/// they get is [`pane_budget`]'s to say.
+fn pane_findings_rows(app: &App, tls: &TLS, width: usize) -> Vec<Line<'static>> {
     let findings = app.assessment_of(tls).findings;
-    if !findings.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "Findings",
-            Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-        )));
-        for finding in &findings {
-            lines.push(finding_line(finding, ""));
-        }
+    if findings.is_empty() {
+        return Vec::new();
     }
-    if !lines.is_empty() {
-        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), warn_area);
-    }
+    let heading = Line::from(Span::styled(
+        "Findings",
+        Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+    ));
+    std::iter::once(heading)
+        .chain(findings.iter().map(|f| finding_line(f, "")))
+        // Two columns in: under the label, the pane is too narrow for the
+        // message to read as more than a word or two per row.
+        .flat_map(|line| wrap_line_hanging(line, width, 2))
+        .collect()
 }
 
 /// Explorer lines for a "why unverified" reason, one per `; `-separated
@@ -861,10 +1005,16 @@ fn hanging_indent(line: &Line, width: usize) -> usize {
 /// [`hanging_indent`]. The explorer scrolls by row, so it wraps here rather
 /// than with `Paragraph::wrap`, whose row count it could not know.
 fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    let hang = hanging_indent(&line, width);
+    wrap_line_hanging(line, width, hang)
+}
+
+/// [`wrap_line`] with continuation rows indented by `hang` columns.
+fn wrap_line_hanging(line: Line<'static>, width: usize, hang: usize) -> Vec<Line<'static>> {
     if width == 0 || line.width() <= width {
         return vec![line];
     }
-    let hang = hanging_indent(&line, width);
+    let hang = hang.min(width / 2);
     let line_style = line.style;
     // One cell per character, with its span's style.
     let cells: Vec<(char, Style, usize)> = line
@@ -1862,11 +2012,18 @@ mod tests {
         tls.grade = Some(tlschecker::grading::TLSGrade {
             grade: "A+".to_string(),
             score: 97,
-            categories: vec![tlschecker::grading::CategoryScore {
-                category: "Protocol Version".to_string(),
-                score: 100,
-                reason: "TLS 1.3".to_string(),
-            }],
+            categories: vec![
+                tlschecker::grading::CategoryScore {
+                    category: "Protocol Version".to_string(),
+                    score: 100,
+                    reason: "TLS 1.3".to_string(),
+                },
+                tlschecker::grading::CategoryScore {
+                    category: "Certificate Key Size".to_string(),
+                    score: 90,
+                    reason: "EC 256-bit".to_string(),
+                },
+            ],
         });
         let app = app_with(
             vec![(0, HostOutcome::Checked(Box::new(tls)))],
@@ -1876,7 +2033,9 @@ mod tests {
         assert!(content.contains("1 hosts checked"));
         assert!(content.contains("test.example.com"));
         assert!(content.contains("Grade A+ (97/100)"));
-        assert!(content.contains("Protocol Version"));
+        // Only the category that cost points gets a gauge.
+        assert!(content.contains("Certificate Key Size    90"), "{content}");
+        assert!(!content.contains("Protocol Version"), "{content}");
         assert!(content.contains("TLSv1.3"));
         assert!(content.contains("1 healthy"));
         assert!(content.contains("Healthy"));
@@ -2258,6 +2417,167 @@ mod tests {
         assert!(
             issuer.iter().any(|l| l.contains("Organization")),
             "{issuer:#?}"
+        );
+    }
+
+    #[test]
+    fn test_pane_lists_findings_before_the_facts() {
+        let mut tls = make_test_tls();
+        tls.certificate.is_self_signed = true;
+        let app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(tls)))],
+            &["self.example"],
+        );
+        let screen = render_sized(&app, 100, 30);
+        let at = |text: &str| {
+            screen
+                .find(text)
+                .unwrap_or_else(|| panic!("no {text:?} in {screen}"))
+        };
+        assert!(at("⚠ SELF-SIGNED") < at("Protocol   "), "{screen}");
+        // Revocation not checked says how to check it.
+        assert!(screen.contains("Not checked · r to check"), "{screen}");
+    }
+
+    /// A host with `findings` chain findings, `categories` grade categories
+    /// short of full marks, and, if `unverified`, a revocation check that
+    /// came back Unknown.
+    fn crowded_host(findings: usize, categories: usize, unverified: bool) -> App {
+        let mut tls = make_test_tls();
+        tls.certificate.security_warnings = (0..findings)
+            .map(|i| tlschecker::SecurityWarning::IncompleteChain(format!("issuer {i} missing")))
+            .collect();
+        tls.grade = Some(tlschecker::grading::TLSGrade {
+            grade: "C".to_string(),
+            score: 60,
+            categories: (0..categories)
+                .map(|i| tlschecker::grading::CategoryScore {
+                    category: format!("Cat{i}"),
+                    score: 40,
+                    reason: String::new(),
+                })
+                .collect(),
+        });
+        if unverified {
+            tls.certificate.revocation_status = tlschecker::RevocationStatus::Unknown;
+            tls.certificate.revocation_detail = Some("OCSP: responder down".to_string());
+        }
+        app_with(
+            vec![(0, HostOutcome::Checked(Box::new(tls)))],
+            &["crowded.example"],
+        )
+    }
+
+    #[test]
+    fn test_pane_budget_never_exceeds_the_pane_nor_what_is_needed() {
+        for height in 0..40 {
+            for findings in [0, 2, 13, 40] {
+                for unverified in [0, 2, 6] {
+                    for categories in [0, 1, 5] {
+                        let needs = PaneNeeds {
+                            facts: 7,
+                            graded: true,
+                            findings,
+                            unverified,
+                            categories,
+                        };
+                        let b = pane_budget(height, needs);
+                        let fixed = 7 + 1 + 1;
+                        let total = b.findings + b.unverified + b.categories;
+                        assert!(
+                            total <= usize::from(height).saturating_sub(fixed),
+                            "{height} {needs:?} → {b:?}"
+                        );
+                        assert!(b.findings <= findings && b.unverified <= unverified);
+                        assert!(b.categories <= categories);
+                        // "Not verified" is never crowded out by the findings.
+                        if usize::from(height) >= fixed + 2 {
+                            assert!(
+                                b.unverified >= unverified.min(2),
+                                "{height} {needs:?} → {b:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Room for everything: everything.
+        let all = PaneNeeds {
+            facts: 7,
+            graded: true,
+            findings: 3,
+            unverified: 2,
+            categories: 2,
+        };
+        assert_eq!(
+            pane_budget(40, all),
+            PaneBudget {
+                findings: 3,
+                unverified: 2,
+                categories: 2
+            }
+        );
+    }
+
+    #[test]
+    fn test_crowded_pane_cuts_sections_at_their_end_and_says_so() {
+        // 12 findings and 5 categories on a short terminal.
+        let screen = render_sized(&crowded_host(12, 5, false), 100, 20);
+        assert!(screen.contains("… more · ⏎ shows all"), "{screen}");
+        for fact in ["Revocation ", "Trust ", "SHA-256 ", "Grade C (60/100)"] {
+            assert!(screen.contains(fact), "{fact} missing: {screen}");
+        }
+        // Shorter still: the facts before the findings.
+        let screen = render_sized(&crowded_host(12, 5, false), 100, 14);
+        for fact in ["Revocation ", "Trust ", "SHA-256 "] {
+            assert!(screen.contains(fact), "{fact} missing: {screen}");
+        }
+
+        // Categories are never dropped from the middle: a prefix, then a mark.
+        for height in [24, 26, 28, 30] {
+            let screen = render_sized(&crowded_host(12, 5, false), 100, height);
+            let shown: Vec<usize> = (0..5)
+                .filter(|i| screen.contains(&format!("Cat{i} ")))
+                .collect();
+            assert_eq!(
+                shown,
+                (0..shown.len()).collect::<Vec<_>>(),
+                "{height}: {screen}"
+            );
+            assert!(screen.contains("Grade C (60/100)"), "{height}: {screen}");
+        }
+    }
+
+    #[test]
+    fn test_crowded_pane_keeps_not_verified() {
+        let screen = render_sized(&crowded_host(8, 5, true), 100, 30);
+        assert!(screen.contains("Not verified"), "{screen}");
+        assert!(
+            screen.contains("? Revocation: OCSP: responder down"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn test_pane_findings_wrap_two_columns_in() {
+        // In a narrow pane a message wraps two columns in, not under its
+        // label, which would leave it a word or two per row.
+        let mismatch = Finding {
+            code: tlschecker::verdict::FindingCode::HostnameMismatch,
+            severity: Severity::Critical,
+            allowed: false,
+            message: "Certificate is not valid for 'wrong.host.badssl.com' (no matching \
+                      Subject Alternative Name or Common Name)"
+                .to_string(),
+        };
+        let rows: Vec<String> = wrap_line_hanging(finding_line(&mismatch, ""), 40, 2)
+            .iter()
+            .map(|r| r.to_string())
+            .collect();
+        assert!(rows.len() <= 4, "{rows:#?}");
+        assert!(
+            rows[1].starts_with("  ") && !rows[1].starts_with("   "),
+            "{rows:#?}"
         );
     }
 
