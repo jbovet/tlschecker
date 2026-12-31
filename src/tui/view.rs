@@ -22,6 +22,12 @@ use crate::{
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 
+/// A host that could not be checked: its own mark and colour, never the
+/// critical `✗`, because "no answer" says nothing about the certificate and
+/// a revoked certificate must not hide among unreachable hosts.
+const FAILED_MARK: &str = "⊘";
+const FAILED: Style = Style::new().fg(Color::Magenta);
+
 /// The mark a warning line starts with, by the severity of its finding.
 fn severity_mark(severity: Severity) -> (&'static str, Style) {
     match severity {
@@ -204,6 +210,15 @@ fn failure_lines(detail: &str) -> Vec<Line<'static>> {
     }
 }
 
+/// The first line about a host that could not be checked, in the pane and
+/// the explorer.
+fn failed_headline(kind: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        format!("{FAILED_MARK} Could not check ({kind})"),
+        FAILED.add_modifier(Modifier::BOLD),
+    ))
+}
+
 /// One list row: state symbol + label + grade letter, plus a `?` when a
 /// requested check could not be verified.
 fn host_row(app: &App, index: usize) -> Line<'_> {
@@ -211,9 +226,9 @@ fn host_row(app: &App, index: usize) -> Line<'_> {
     match &app.slots[index] {
         None => Line::from(vec![Span::styled("⋯ ", DIM), Span::styled(label, DIM)]),
         Some(HostOutcome::Failed { kind, .. }) => Line::from(vec![
-            Span::styled("✗ ", Style::new().fg(Color::Red)),
+            Span::styled(format!("{FAILED_MARK} "), FAILED),
             Span::raw(label),
-            Span::styled(format!("  ({})", kind), Style::new().fg(Color::Red)),
+            Span::styled(format!("  ({})", kind), FAILED),
         ]),
         Some(HostOutcome::Checked(tls)) => {
             let v = app.verdict_of(tls);
@@ -252,7 +267,7 @@ fn draw_host_list(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, list_area, &mut list_state);
 
     let tally = app.tally();
-    let mut lines = vec![
+    let lines = vec![
         Line::from(vec![
             Span::styled("  ✓ ", Style::new().fg(Color::Green)),
             Span::raw(format!("{} healthy", tally.healthy)),
@@ -269,18 +284,20 @@ fn draw_host_list(frame: &mut Frame, app: &App, area: Rect) {
         ]),
         Line::from(vec![
             Span::styled("  ✗ ", Style::new().fg(Color::Red)),
-            Span::raw(format!(
-                "{} critical · {} failed",
-                tally.critical, tally.failed
-            )),
+            Span::raw(format!("{} critical", tally.critical)),
+        ]),
+        Line::from(vec![
+            Span::styled(format!("  {FAILED_MARK} "), FAILED),
+            Span::raw(format!("{} failed", tally.failed)),
+            // Not checked, or not yet: shares the line, so the box keeps its
+            // fixed height.
+            if tally.pending > 0 {
+                Span::styled(format!(" · ⋯ {} pending", tally.pending), DIM)
+            } else {
+                Span::raw("")
+            },
         ]),
     ];
-    if tally.pending > 0 {
-        lines.push(Line::from(Span::styled(
-            format!("  ⋯ {} pending", tally.pending),
-            DIM,
-        )));
-    }
     frame.render_widget(
         Paragraph::new(lines).block(Block::bordered().title(" Tally ")),
         tally_area,
@@ -299,18 +316,15 @@ fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
             );
         }
         Some(HostOutcome::Failed { kind, detail }) => {
-            let mut lines = vec![
-                Line::from(Span::styled(
-                    format!("✗ Could not check ({})", kind),
-                    Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-                )),
-                Line::default(),
-            ];
+            let mut lines = vec![failed_headline(kind), Line::default()];
             lines.extend(failure_lines(detail));
+            let block = Block::bordered().title(format!(" {} ", label)).title(
+                Line::from(format!(" {FAILED_MARK} Not checked "))
+                    .style(FAILED.add_modifier(Modifier::BOLD))
+                    .right_aligned(),
+            );
             frame.render_widget(
-                Paragraph::new(lines)
-                    .wrap(Wrap { trim: true })
-                    .block(Block::bordered().title(format!(" {} ", label))),
+                Paragraph::new(lines).wrap(Wrap { trim: true }).block(block),
                 area,
             );
         }
@@ -658,10 +672,7 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
     match app.slots.get(app.selected).and_then(|s| s.as_ref()) {
         None => lines.push(Line::from(Span::styled("⋯ checking…", DIM))),
         Some(HostOutcome::Failed { kind, detail }) => {
-            lines.push(Line::from(Span::styled(
-                format!("✗ Could not check ({})", kind),
-                Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
-            )));
+            lines.push(failed_headline(kind));
             lines.push(Line::default());
             lines.extend(failure_lines(detail));
         }
@@ -1536,6 +1547,59 @@ mod tests {
         assert!(content.contains("Could not check (DNS)"));
         assert!(content.contains("no such host"));
         assert!(content.contains("1 failed"));
+    }
+
+    #[test]
+    fn test_failed_and_critical_hosts_look_different() {
+        let mut revoked = make_test_tls();
+        revoked.certificate.revocation_status =
+            tlschecker::RevocationStatus::Revoked("keyCompromise".to_string());
+        let mut app = app_with(
+            vec![
+                (0, HostOutcome::Checked(Box::new(revoked))),
+                (
+                    1,
+                    HostOutcome::Failed {
+                        kind: "DNS",
+                        detail: "no such host".to_string(),
+                    },
+                ),
+            ],
+            &["revoked.example", "nope.invalid"],
+        );
+        app.select_next(); // the failed host's pane
+
+        let backend = TestBackend::new(110, 32);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, &app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let row_text = |y: u16| -> String {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect()
+        };
+        // The colour of the first cell holding `mark` on the row with `text`.
+        let mark_color = |text: &str, mark: &str| {
+            let y = (0..buffer.area.height)
+                .find(|&y| row_text(y).contains(text))
+                .unwrap_or_else(|| panic!("no row with {text:?}"));
+            let x = (0..buffer.area.width)
+                .find(|&x| buffer[(x, y)].symbol() == mark)
+                .unwrap_or_else(|| panic!("no {mark:?} on {:?}", row_text(y)));
+            buffer[(x, y)].fg
+        };
+
+        // List rows: the failed host has its own mark and colour.
+        assert_eq!(mark_color("revoked.example", "✗"), Color::Red);
+        assert_eq!(mark_color("nope.invalid  (DNS)", "⊘"), Color::Magenta);
+        // Tally: one line each, so neither count hides the other.
+        assert_eq!(mark_color("1 critical", "✗"), Color::Red);
+        assert_eq!(mark_color("1 failed", "⊘"), Color::Magenta);
+        let screen: String = (0..buffer.area.height).map(row_text).collect();
+        assert!(!screen.contains("critical ·"), "{screen}");
+        // The pane says so in its title, as a checked host gives its verdict.
+        assert!(screen.contains("⊘ Not checked"), "{screen}");
+        assert!(screen.contains("⊘ Could not check (DNS)"), "{screen}");
     }
 
     #[test]
