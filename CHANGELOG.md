@@ -34,6 +34,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   among the algorithms to replace first. A 2048-bit RFC 5114 group used to
   read as a sound one (#305).
 
+### Fixed
+
+- Text output and the dashboard give the certificate's X.509 version, 3, as
+  the JSON does; they showed OpenSSL's value, which counts from 0, so a v3
+  certificate read as version 2.
+- In text output, the chain's fields are no longer in quotes, and the chain is
+  headed "Certificate chain (as presented)": it lists the leaf too, so it was
+  not only "Additional Certificates". "Subject Name :" lost its stray space.
+- `--help` says that `--wide` also adds the key exchange column.
+
 ## [3.3.0] - 2026-12-31
 
 Mostly security fixes, from a review of what a checked host can make

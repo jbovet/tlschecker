@@ -645,7 +645,11 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
 
             lines.push(section("Certificate"));
             lines.push(kv("Serial Number", cert.cert_sn.clone()));
-            lines.push(kv("Version", cert.cert_ver.clone()));
+            lines.push(kv(
+                "Version",
+                cert.x509_version()
+                    .map_or_else(|| "unknown".to_string(), |v| v.to_string()),
+            ));
             lines.push(kv("Signature Alg.", cert.cert_alg.clone()));
             lines.push(kv(
                 "Public Key",
@@ -1236,6 +1240,22 @@ mod tests {
         let content = render(&app);
         assert!(content.contains("Revocation Not checked"));
         assert!(!content.contains("│CT "));
+    }
+
+    /// The explorer gives the X.509 version, as JSON and text do: 3, not 2.
+    #[test]
+    fn test_explorer_shows_the_x509_version() {
+        let mut app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(unverified_tls())))],
+            &["unverified.example"],
+        );
+        app.open_detail();
+        let version = detail_lines(&app)
+            .iter()
+            .map(|line| line.to_string())
+            .find(|line| line.contains("Version"))
+            .expect("a Version line");
+        assert!(version.trim_end().ends_with(" 3"), "{version}");
     }
 
     #[test]
