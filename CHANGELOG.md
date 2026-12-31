@@ -8,6 +8,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Each row of the dashboard's fleet list ends with the certificate's time
+  left (`52d`, `5h` under a day, `expired`), red or yellow when its expiry
+  finding is critical or a warning, so the next certificate to renew can be
+  seen without opening every host.
 - The dashboard's fleet list can be sorted, filtered and searched: `s`
   sorts it by severity and then by expiry, `f` shows only hosts with a
   problem (a warning, a critical finding, or no check), and `/` narrows it

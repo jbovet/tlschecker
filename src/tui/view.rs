@@ -12,7 +12,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use tlschecker::verdict::{Finding, Severity};
+use tlschecker::verdict::{Assessment, Finding, FindingCode, Severity};
 use tlschecker::TLS;
 
 use super::state::{unverified_checks, App, ExportPrompt, FlashKind, OnDemand, Screen, Verdict};
@@ -309,23 +309,36 @@ fn fit_label(label: &str, room: usize) -> String {
 /// a check failed) stays on screen.
 fn host_row(app: &App, index: usize, width: usize) -> Line<'static> {
     let label = app.labels[index].as_str();
-    // The mark and what follows the label, to fit the label between.
-    let row = |mark: Span<'static>, label_style: Style, suffix: Vec<Span<'static>>| {
-        let taken = mark.width() + suffix.iter().map(Span::width).sum::<usize>();
+    // The mark and what follows the label, to fit the label between, then
+    // what is right-aligned at the row's end, at least a space away.
+    let row = |mark: Span<'static>,
+               label_style: Style,
+               suffix: Vec<Span<'static>>,
+               right: Option<Span<'static>>| {
+        let right_width = right.as_ref().map_or(0, |r| r.width() + 1);
+        let taken = mark.width() + suffix.iter().map(Span::width).sum::<usize>() + right_width;
         let label = fit_label(label, width.saturating_sub(taken));
         let mut spans = vec![mark, Span::styled(label, label_style)];
         spans.extend(suffix);
+        if let Some(right) = right {
+            let used: usize = spans.iter().map(Span::width).sum();
+            let gap = width.saturating_sub(used + right.width()).max(1);
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(right);
+        }
         Line::from(spans)
     };
     match &app.slots[index] {
-        None => row(Span::styled("⋯ ", DIM), DIM, vec![]),
+        None => row(Span::styled("⋯ ", DIM), DIM, vec![], None),
         Some(HostOutcome::Failed { kind, .. }) => row(
             Span::styled(format!("{FAILED_MARK} "), FAILED),
             Style::new(),
             vec![Span::styled(format!("  ({})", kind), FAILED)],
+            None,
         ),
         Some(HostOutcome::Checked(tls)) => {
-            let v = app.verdict_of(tls);
+            let assessment = app.assessment_of(tls);
+            let v = assessment.verdict;
             let color = verdict_color(v);
             let grade = tls
                 .grade
@@ -344,9 +357,41 @@ fn host_row(app: &App, index: usize, width: usize) -> Line<'static> {
                     Span::styled(grade, Style::new().fg(color).add_modifier(Modifier::BOLD)),
                     unverified,
                 ],
+                days_left(tls, &assessment),
             )
         }
     }
+}
+
+/// A fleet row's time left: `52d`, `5h` under a day, `expired`; `None` when
+/// the end of validity could not be read. Coloured by the expiry finding of
+/// the host's assessment, so it agrees with the status whatever the window
+/// (scaled to a short lifetime, or `--min-validity`): red when it is
+/// critical, yellow when it is a warning, dimmed when there is none.
+fn days_left(tls: &TLS, assessment: &Assessment) -> Option<Span<'static>> {
+    let cert = &tls.certificate;
+    if cert.valid_to_unix == 0 {
+        return None;
+    }
+    let text = if cert.is_expired || cert.validity_hours < 0 {
+        "expired".to_string()
+    } else if cert.validity_days == 0 {
+        format!("{}h", cert.validity_hours)
+    } else {
+        format!("{}d", cert.validity_days)
+    };
+    let severity = assessment
+        .findings
+        .iter()
+        .filter(|f| matches!(f.code, FindingCode::Expired | FindingCode::ExpiresSoon))
+        .map(|f| f.severity)
+        .max();
+    let style = match severity {
+        Some(Severity::Critical) => Style::new().fg(Color::Red),
+        Some(Severity::Warning) => Style::new().fg(Color::Yellow),
+        _ => DIM,
+    };
+    Some(Span::styled(text, style))
 }
 
 /// The Tally box's height, borders included.
@@ -1993,6 +2038,76 @@ mod tests {
         app.select_last(); // host29, input index 28
         let screen = render_sized(&app, 80, 16);
         assert!(screen.contains(" 12/12 "), "{screen}");
+    }
+
+    /// A checked host whose certificate has `days` (and `hours`) left; its
+    /// lifetime is two years, so the fixed 15/30-day windows apply.
+    fn tls_with_days_left(days: i32, hours: i32) -> TLS {
+        let mut tls = make_test_tls();
+        tls.certificate.validity_days = days;
+        tls.certificate.validity_hours = hours;
+        tls.certificate.is_expired = hours < 0;
+        tls
+    }
+
+    #[test]
+    fn test_rows_end_with_the_time_left_coloured_by_the_verdict() {
+        let cases = [
+            (tls_with_days_left(365, 8760), "365d", DIM),
+            (
+                tls_with_days_left(20, 480),
+                "20d",
+                Style::new().fg(Color::Yellow),
+            ),
+            (
+                tls_with_days_left(10, 240),
+                "10d",
+                Style::new().fg(Color::Red),
+            ),
+            (tls_with_days_left(0, 5), "5h", Style::new().fg(Color::Red)),
+            (
+                tls_with_days_left(-3, -72),
+                "expired",
+                Style::new().fg(Color::Red),
+            ),
+        ];
+        for (tls, text, style) in cases {
+            let app = app_with(
+                vec![(0, HostOutcome::Checked(Box::new(tls)))],
+                &["host.example"],
+            );
+            let row = host_row(&app, 0, 34);
+            let last = row.spans.last().unwrap();
+            assert_eq!(last.content, text);
+            assert_eq!(last.style, style, "{text}");
+            // Right-aligned: the row fills its width exactly.
+            assert_eq!(row.width(), 34, "{:?}", row.to_string());
+        }
+    }
+
+    #[test]
+    fn test_the_name_gives_way_to_the_time_left() {
+        let long = "a-rather-long-host-name.subdomain.example.com";
+        let mut tls = tls_with_days_left(52, 1248);
+        tls.grade = Some(tlschecker::grading::TLSGrade {
+            grade: "A+".to_string(),
+            score: 98,
+            categories: vec![],
+        });
+        let app = app_with(vec![(0, HostOutcome::Checked(Box::new(tls)))], &[long]);
+        let text = host_row(&app, 0, 34).to_string();
+        assert!(text.ends_with(" 52d"), "{text}");
+        assert!(text.contains("…  A+"), "{text}");
+        assert_eq!(Span::raw(text.as_str()).width(), 34);
+
+        // No readable end of validity: no time left, and nothing pads the row.
+        let mut unknown = make_test_tls();
+        unknown.certificate.valid_to_unix = 0;
+        let app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(unknown)))],
+            &["host.example"],
+        );
+        assert_eq!(host_row(&app, 0, 34).to_string(), "✓ host.example");
     }
 
     #[test]

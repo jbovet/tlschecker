@@ -171,13 +171,16 @@ default. Hosts stream in as they are checked:
 
 ![Dashboard: fleet list and tally on the left, the selected host's detail pane on the right](/img/dashboard.webp)
 
-**Fleet list.** Every host with its verdict and grade:
+**Fleet list.** Every host with its verdict, grade and time left:
 
 - `✓` healthy · `⚠` warning · `✗` critical — the same status the summary
   table, JSON, Prometheus and the exit code report (see
   [*Status & exit codes*](#status--exit-codes)). A host that could not be
   checked has a magenta `⊘` and says why, e.g. `⊘ host (DNS)`: it says
   nothing about the certificate, so it never looks like a critical one.
+- The time left ends each row (`52d`, `5h` under a day, `expired`): red when
+  its expiry finding is critical, yellow when it is a warning, the same windows
+  as the status (scaled to short-lived certificates, or `--min-validity`).
 - A yellow `?` after the grade means a revocation or CT check you asked for
   could not reach a verdict (see *Not verified* below). It does not change the
   verdict: an unreachable OCSP responder or a crt.sh outage says nothing bad
