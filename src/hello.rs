@@ -21,14 +21,23 @@ use std::net::IpAddr;
 /// securely.
 const EMPTY_RENEGOTIATION_INFO_SCSV: u16 = 0x00ff;
 
-/// Groups for the ECDHE suites: x25519, secp256r1, secp384r1, secp521r1.
-const GROUPS: [u16; 4] = [0x001d, 0x0017, 0x0018, 0x0019];
+/// Groups for the ECDHE suites, those the scan offers through OpenSSL at TLS
+/// 1.2 (`TLS12_CURVES` in `probe.rs`): x25519, secp256r1, x448, secp384r1,
+/// secp521r1, the brainpool curves, then the older ones of RFC 4492.
+const GROUPS: [u16; 30] = [
+    0x001d, 0x0017, 0x001e, 0x0018, 0x0019, 0x001a, 0x001b, 0x001c, 0x0016, 0x0015, 0x0014, 0x0013,
+    0x0012, 0x0010, 0x0011, 0x000f, 0x000e, 0x000d, 0x000c, 0x000b, 0x000a, 0x0009, 0x0008, 0x0007,
+    0x0006, 0x0005, 0x0004, 0x0003, 0x0002, 0x0001,
+];
 
-/// Signature algorithms offered at TLS 1.2, whose servers need them to pick
-/// a certificate: RSA PKCS#1, RSA-PSS and ECDSA with SHA-256/384/512, and
-/// with SHA-1 for older servers.
-const SIGNATURE_ALGORITHMS: [u16; 11] = [
-    0x0403, 0x0503, 0x0603, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0203, 0x0201,
+/// Signature algorithms offered at TLS 1.2, those OpenSSL offers: a server
+/// picks a certificate by them, so one missing here reads as its suites being
+/// refused. ECDSA, Ed25519, Ed448, RSA-PSS (both kinds of key) and RSA
+/// PKCS#1, then SHA-224 and SHA-1 for older servers, and DSA for the DSS
+/// suites.
+const SIGNATURE_ALGORITHMS: [u16; 23] = [
+    0x0403, 0x0503, 0x0603, 0x0807, 0x0808, 0x0809, 0x080a, 0x080b, 0x0804, 0x0805, 0x0806, 0x0401,
+    0x0501, 0x0601, 0x0303, 0x0301, 0x0203, 0x0201, 0x0302, 0x0202, 0x0402, 0x0502, 0x0602,
 ];
 
 /// The largest record a server may send (RFC 5246 §6.2.3: 2^14 plus 2048 of

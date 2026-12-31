@@ -126,13 +126,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   anonymous suites at all, so a server accepting them read as clean (#268).
   They are now offered in a ClientHello that tlschecker builds itself, which
   needs no support from OpenSSL, since the server's answer names the suite it
-  takes. A version at which the server takes only weak suites now counts as
-  supported. Public hosts that still take 3DES, google.com among them, now
-  get the weak cipher finding. A probe that got no answer used to read as a
-  refusal; it is now tried once more, and a cipher list that may be missing
-  suites says so: in text, in the dashboard, on stderr and in the new JSON key
+  takes. A version now counts as supported once the server chooses a suite at
+  it, so also when it takes only weak suites there, or when a TLS 1.2 server
+  then asks for a client certificate, which read as not supported. Public
+  hosts that still take 3DES, google.com among them, now get the weak cipher
+  finding. A probe that got no answer used to read as a refusal; it is now
+  tried once more, and a cipher list that may be missing suites says so: in
+  text, in the dashboard, on stderr and in the new JSON key
   `scan.protocols[].ciphers_complete`. Suites are now found by offering all of
-  them and dropping the one the server picks, which takes fewer connections.
+  them and dropping the one the server picks; those that need an ECDSA
+  certificate are offered apart, because a server may choose its certificate
+  before the suite. The scan now asks for every suite OpenSSL has, such as
+  `ECDHE-RSA-AES256-SHA384`, and for the CAMELLIA, SEED and IDEA ones, which
+  our build of OpenSSL lacks, but not for those that need a pre-shared key or
+  a password. It offers every curve with them, so that a server with only an
+  uncommon one no longer reads as refusing them. Asking for more takes more
+  connections: 81 instead of 46 for a server that takes 24 suites at TLS 1.2
+  and three at TLS 1.3.
+- `--scan` no longer takes an `internal_error` alert for a refusal, and lists
+  RSA key transport, or marks the key exchanges as possibly incomplete, when
+  only a suite OpenSSL cannot offer uses them.
 
 ### Changed
 
