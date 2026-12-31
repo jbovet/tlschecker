@@ -534,6 +534,12 @@ impl App {
         self.detail_scroll = (self.detail_scroll + lines).min(max);
     }
 
+    /// Brings the explorer's offset back to `max` when its content got
+    /// shorter (a wider terminal, a new result) and left it past the end.
+    pub fn clamp_scroll(&mut self, max: usize) {
+        self.detail_scroll = self.detail_scroll.min(max);
+    }
+
     /// Scrolls the explorer up.
     pub fn scroll_up(&mut self, lines: usize) {
         self.detail_scroll = self.detail_scroll.saturating_sub(lines);
