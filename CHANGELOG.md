@@ -60,6 +60,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The dashboard's certificate explorer lists the findings first, right under
+  the verdict, instead of after some 70 lines of facts, and leaves out the
+  name attributes a certificate does not have rather than listing them as
+  `None`; an absent Common Name reads `(none)`.
 - In the dashboard, a host that could not be checked has a magenta `⊘`
   rather than the red `✗` of a critical one, in the fleet list, the detail
   pane (whose title says "Not checked") and the explorer, and the Tally
