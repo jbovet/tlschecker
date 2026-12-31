@@ -47,6 +47,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The dashboard's detail pane lists the findings first, taking at most half
+  of it, then the facts; the grade gets a gauge only for the categories that
+  cost points, so a host with nothing to fix no longer fills the pane with
+  full bars; and an unchecked revocation reads `Not checked · r to check`.
 - The dashboard's certificate explorer lists the findings first, right under
   the verdict, instead of after some 70 lines of facts, and leaves out the
   name attributes a certificate does not have rather than listing them as
