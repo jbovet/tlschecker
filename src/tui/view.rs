@@ -3,11 +3,12 @@
 //! Every function here takes `&App` and draws into a `Frame`, with no I/O or
 //! state mutation, so the whole view is testable with `TestBackend`.
 
-use ratatui::layout::{Constraint, Layout, Rect, Size};
+use ratatui::layout::{Constraint, Layout, Margin, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Clear, Gauge, LineGauge, List, ListItem, ListState, Paragraph, Wrap,
+    Block, Clear, Gauge, LineGauge, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use ratatui::Frame;
 
@@ -219,17 +220,46 @@ fn failed_headline(kind: &str) -> Line<'static> {
     ))
 }
 
-/// One list row: state symbol + label + grade letter, plus a `?` when a
-/// requested check could not be verified.
-fn host_row(app: &App, index: usize) -> Line<'_> {
+/// `label` cut to `room` columns, ending in `…` when it had to be cut.
+fn fit_label(label: &str, room: usize) -> String {
+    if Span::raw(label).width() <= room {
+        return label.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in label.chars() {
+        let w = Span::raw(c.to_string()).width();
+        if used + w + 1 > room {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// One list row, at most `width` columns: state symbol + label + grade
+/// letter, plus a `?` when a requested check could not be verified. A label
+/// too long for the row is cut with `…`, so what follows it (the grade, why
+/// a check failed) stays on screen.
+fn host_row(app: &App, index: usize, width: usize) -> Line<'static> {
     let label = app.labels[index].as_str();
+    // The mark and what follows the label, to fit the label between.
+    let row = |mark: Span<'static>, label_style: Style, suffix: Vec<Span<'static>>| {
+        let taken = mark.width() + suffix.iter().map(Span::width).sum::<usize>();
+        let label = fit_label(label, width.saturating_sub(taken));
+        let mut spans = vec![mark, Span::styled(label, label_style)];
+        spans.extend(suffix);
+        Line::from(spans)
+    };
     match &app.slots[index] {
-        None => Line::from(vec![Span::styled("⋯ ", DIM), Span::styled(label, DIM)]),
-        Some(HostOutcome::Failed { kind, .. }) => Line::from(vec![
+        None => row(Span::styled("⋯ ", DIM), DIM, vec![]),
+        Some(HostOutcome::Failed { kind, .. }) => row(
             Span::styled(format!("{FAILED_MARK} "), FAILED),
-            Span::raw(label),
-            Span::styled(format!("  ({})", kind), FAILED),
-        ]),
+            Style::new(),
+            vec![Span::styled(format!("  ({})", kind), FAILED)],
+        ),
         Some(HostOutcome::Checked(tls)) => {
             let v = app.verdict_of(tls);
             let color = verdict_color(v);
@@ -243,28 +273,64 @@ fn host_row(app: &App, index: usize) -> Line<'_> {
             } else {
                 Span::styled("  ?", UNVERIFIED.add_modifier(Modifier::BOLD))
             };
-            Line::from(vec![
+            row(
                 Span::styled(format!("{} ", verdict_symbol(v)), Style::new().fg(color)),
-                Span::raw(label),
-                Span::styled(grade, Style::new().fg(color).add_modifier(Modifier::BOLD)),
-                unverified,
-            ])
+                Style::new(),
+                vec![
+                    Span::styled(grade, Style::new().fg(color).add_modifier(Modifier::BOLD)),
+                    unverified,
+                ],
+            )
         }
     }
 }
 
+/// The Tally box's height, borders included.
+const TALLY_HEIGHT: u16 = 6;
+
+/// Host rows the fleet list shows on a terminal `height` rows tall: less the
+/// header, the footer, the Tally and the list's borders. At least one.
+pub fn fleet_list_rows(height: u16) -> usize {
+    usize::from(height.saturating_sub(4 + TALLY_HEIGHT)).max(1)
+}
+
 fn draw_host_list(frame: &mut Frame, app: &App, area: Rect) {
     let [list_area, tally_area] =
-        Layout::vertical([Constraint::Min(3), Constraint::Length(6)]).areas(area);
+        Layout::vertical([Constraint::Min(3), Constraint::Length(TALLY_HEIGHT)]).areas(area);
 
+    let row_width = usize::from(list_area.width.saturating_sub(2));
     let items: Vec<ListItem> = (0..app.total())
-        .map(|i| ListItem::new(host_row(app, i)))
+        .map(|i| ListItem::new(host_row(app, i, row_width)))
         .collect();
+    // When some hosts are out of sight, say where the selection is, so a
+    // host past the bottom is not taken for missing.
+    let visible = usize::from(list_area.height.saturating_sub(2));
+    let overflows = app.total() > visible;
+    let mut block = Block::bordered().title(" Hosts ");
+    if overflows {
+        block = block.title(
+            Line::from(format!(" {}/{} ", app.selected + 1, app.total()))
+                .style(DIM)
+                .right_aligned(),
+        );
+    }
     let list = List::new(items)
-        .block(Block::bordered().title(" Hosts "))
+        .block(block)
         .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
     let mut list_state = ListState::default().with_selected(Some(app.selected));
     frame.render_stateful_widget(list, list_area, &mut list_state);
+    if overflows {
+        // On the right border, between the corners.
+        let mut scroll =
+            ScrollbarState::new(app.total().saturating_sub(visible)).position(list_state.offset());
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None),
+            list_area.inner(Margin::new(0, 1)),
+            &mut scroll,
+        );
+    }
 
     let tally = app.tally();
     let lines = vec![
@@ -972,7 +1038,7 @@ pub fn scroll_max(app: &App, size: Size) -> usize {
 
 /// Rows of content the explorer shows on a terminal `height` rows tall:
 /// less the footer and the two borders.
-fn explorer_visible_rows(height: u16) -> usize {
+pub fn explorer_visible_rows(height: u16) -> usize {
     usize::from(height.saturating_sub(3))
 }
 
@@ -1547,6 +1613,81 @@ mod tests {
         assert!(content.contains("Could not check (DNS)"));
         assert!(content.contains("no such host"));
         assert!(content.contains("1 failed"));
+    }
+
+    #[test]
+    fn test_fit_label_cuts_with_an_ellipsis() {
+        assert_eq!(fit_label("example.com", 20), "example.com");
+        assert_eq!(fit_label("example.com", 11), "example.com");
+        assert_eq!(fit_label("example.com", 8), "example…");
+        // Wide characters count two columns: never past the room.
+        let cut = fit_label("証明書.example", 6);
+        assert_eq!(cut, "証明…");
+        assert!(Span::raw(cut).width() <= 6);
+        assert_eq!(fit_label("example.com", 0), "…");
+    }
+
+    #[test]
+    fn test_long_host_names_keep_what_follows_them() {
+        let long = "sha1-intermediate.badssl.com.example";
+        let app = app_with(
+            vec![(
+                0,
+                HostOutcome::Failed {
+                    kind: "handshake",
+                    detail: "reset".to_string(),
+                },
+            )],
+            &[long],
+        );
+        let row = host_row(&app, 0, 34);
+        let text = row.to_string();
+        assert!(row.width() <= 34, "{text}");
+        assert!(text.ends_with("  (handshake)"), "{text}");
+        assert!(text.contains('…'), "{text}");
+        // Room to spare: the name is whole.
+        assert!(host_row(&app, 0, 80).to_string().contains(long));
+    }
+
+    #[test]
+    fn test_a_long_fleet_shows_where_the_selection_is() {
+        let names: Vec<String> = (1..=30).map(|i| format!("host{i:02}.example")).collect();
+        let labels: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut app = app_with(vec![], &labels);
+
+        let top = render_sized(&app, 80, 24);
+        assert!(top.contains(" 1/30 "), "{top}");
+        assert!(top.contains('█'), "no scrollbar thumb: {top}");
+        // As many host rows as the paging step counts on.
+        let shown = names.iter().filter(|n| top.contains(n.as_str())).count();
+        assert_eq!(shown, fleet_list_rows(24));
+
+        app.select_last();
+        let bottom = render_sized(&app, 80, 24);
+        assert!(bottom.contains(" 30/30 "), "{bottom}");
+        assert!(bottom.contains("host30.example"));
+
+        // Everything fits: no position, no scrollbar.
+        let few = app_with(vec![], &["a.example", "b.example"]);
+        let screen = render_sized(&few, 80, 24);
+        assert!(!screen.contains(" 1/2 "), "{screen}");
+        assert!(!screen.contains('█'), "{screen}");
+    }
+
+    #[test]
+    fn test_explorer_page_matches_the_rows_drawn() {
+        let mut app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(make_test_tls())))],
+            &["page.example"],
+        );
+        app.open_detail();
+        let screen = render_sized(&app, 80, 24);
+        let rows = explorer_visible_rows(24);
+        assert!(screen.contains(&format!(" 1–{rows}/")), "{screen}");
+        // A page down keeps the last row of the previous page in sight.
+        app.scroll_down(crate::tui::state::page_step(rows), usize::MAX);
+        let next = render_sized(&app, 80, 24);
+        assert!(next.contains(&format!(" {rows}–")), "{next}");
     }
 
     #[test]

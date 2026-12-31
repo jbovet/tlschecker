@@ -186,6 +186,10 @@ default. Hosts stream in as they are checked:
 The **Tally** below counts hosts per verdict, hosts that could not be checked
 (and, while checks run, those still pending), and hosts with unverified checks.
 
+When there are more hosts than rows, the list's title shows which one is
+selected (`3/40`) and a scrollbar runs down its right edge; a name too long for
+the row ends in `…`, keeping its grade or why its check failed in sight.
+
 **Detail pane.** For the selected host:
 
 - **Facts** — negotiated protocol, cipher and ALPN; issuer; key; `Revocation`
@@ -226,7 +230,8 @@ counts toward the exit status.
 | Key | Fleet list | Explorer |
 |---|---|---|
 | `j` / `k`, arrows | move | scroll |
-| `PgUp` / `PgDn`, `Space` | — | page |
+| `PgUp` / `PgDn` | a page of hosts | page |
+| `Space` | — | page down |
 | `g` / `G` | first / last host | top / bottom |
 | `Enter` | open the explorer | back |
 | `Esc`, `Backspace` | `Esc` quits | back |
