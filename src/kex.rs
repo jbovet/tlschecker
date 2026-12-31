@@ -958,9 +958,16 @@ pub(crate) mod tests {
             let (stream, _) = listener.accept().unwrap();
             let _ = acceptor.accept(stream);
         });
-        let stream =
-            crate::inspecting_handshake("localhost", &[addr], Duration::from_secs(5), legacy)
-                .unwrap_or_else(|e| panic!("handshake failed: {e}"));
+        let stream = crate::inspecting_handshake(
+            "localhost",
+            &[addr],
+            Duration::from_secs(5),
+            crate::Attempt {
+                legacy,
+                small_key_share: false,
+            },
+        )
+        .unwrap_or_else(|e| panic!("handshake failed: {e}"));
         let ssl = stream.ssl();
         let cipher = ssl.current_cipher().unwrap().name();
         let kex = negotiated(ssl, ssl.version_str(), cipher, true);
