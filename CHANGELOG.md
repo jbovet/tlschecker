@@ -6,6 +6,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A server with only a DSA certificate can be checked and scanned. Neither
+  attempt offered the DSS cipher suites, which OpenSSL's default list leaves
+  out, so such a server failed as "no protocol or cipher suite in common"
+  (exit 3). The retry, and the scan's first offer at each version below
+  TLS 1.3, now add them after the defaults, so no other server negotiates
+  differently (#306).
+
+### Changed
+
+- A DSA key is a `weak-key` finding whatever its size, and a DSA signature
+  (`dsa_with_SHA256`, …) a `weak-signature` one: FIPS 186-5 no longer
+  approves DSA for signatures, and the USG's statement on post-quantum
+  cryptography lists it among the algorithms to replace first. Both are
+  Warnings and cap the grade at C, as for a DSA key under 2048 bits until
+  now (#306).
+
 ### Added
 
 - A DHE group whose modulus is not a safe prime is a `weak-key-exchange`

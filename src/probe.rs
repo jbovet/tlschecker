@@ -1482,8 +1482,22 @@ impl VersionScan {
     /// Whether the version is accepted at all, with a default cipher
     /// selection.
     fn offer(&mut self, target: &Target) {
+        // Below TLS 1.3, OpenSSL's default suites and then the DSS ones they
+        // leave out, as the inspecting handshake's retry offers them, or a
+        // server with only a DSA certificate reads as supporting no version
+        // (#306).
+        let cipher_list = (self.ssl_version != SslVersion::TLS1_3)
+            .then_some(crate::LEGACY_CIPHER_LIST)
+            .filter(|list| {
+                let offer = Offer {
+                    cipher_list: Some(list),
+                    ..Offer::default()
+                };
+                can_offer(self.ssl_version, offer)
+            });
         let taken = |groups: Option<&str>| {
             let offer = Offer {
+                cipher_list,
                 groups,
                 ..Offer::default()
             };
