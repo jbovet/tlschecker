@@ -6,6 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-31
+
+Mostly security fixes, from a review of what a checked host can make
+tlschecker do: forge lines in its output, hold up a run, exhaust its memory,
+send requests to private services, or have a revoked certificate read as good.
+`--check-revocation` now checks the intermediate certificates too, and a
+revoked one is a new Critical finding that makes the run exit 1 (see
+Breaking). Chain trust is now checked on Windows, and `--scan` asks for the
+weak cipher suites it could never offer before. After upgrading, expect more
+findings: with `--scan`, hosts that still take 3DES, google.com among them,
+get the weak cipher finding, and on Windows an untrusted chain is now a
+Warning. The Docker image is distroless and is also published to the GitHub
+registry. The JSON is still `schema_version` 1, with new keys only.
+
 ### Security
 
 - Credentials in the Push Gateway's address are no longer printed (#272). A
@@ -167,9 +181,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   not percent-encoded.
 - A host list with several hosts on a line, one of them a value starting with
   `#`, lost every host after it without notice, and the run could still exit 0
-  (#277). There is now a warning when that seems to have happened. The README's `kubectl` example could print such a list, because
-  `{..host}` also matches annotations: if you copied it, use the new one, which
-  reads only the rules and prints one host per line.
+  (#277). There is now a warning when that seems to have happened. The
+  README's `kubectl` example could print such a list, because `{..host}` also
+  matches annotations: if you copied it, use the new one, which reads only the
+  rules and prints one host per line.
 
 ### Changed
 
@@ -181,6 +196,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The user is still 42000.
 - The Docker image is also published to the GitHub registry, as
   `ghcr.io/jbovet/tlschecker`, with the same tags as on Docker Hub.
+- `example/k8s-cronjob.yml` pins the 3.3.0 image.
 
 ### Breaking
 
@@ -713,7 +729,8 @@ scanning, and Certificate Transparency support.
 
 See the Git history for changes in 1.1.1 and earlier.
 
-[Unreleased]: https://github.com/jbovet/tlschecker/compare/v3.2.1...HEAD
+[Unreleased]: https://github.com/jbovet/tlschecker/compare/v3.3.0...HEAD
+[3.3.0]: https://github.com/jbovet/tlschecker/compare/v3.2.1...v3.3.0
 [3.2.1]: https://github.com/jbovet/tlschecker/compare/v3.2.0...v3.2.1
 [3.2.0]: https://github.com/jbovet/tlschecker/compare/v3.1.0...v3.2.0
 [3.1.0]: https://github.com/jbovet/tlschecker/compare/v3.0.0...v3.1.0
