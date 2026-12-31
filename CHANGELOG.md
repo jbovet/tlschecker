@@ -165,6 +165,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   if the URL has an `@`. One with a port or credentials and an `@` in its path
   is refused as an invalid address, since it may be a URL whose password was
   not percent-encoded.
+- A host list with several hosts on a line, one of them a value starting with
+  `#`, lost every host after it without notice, and the run could still exit 0
+  (#277). There is now a warning when that seems to have happened. The README's `kubectl` example could print such a list, because
+  `{..host}` also matches annotations: if you copied it, use the new one, which
+  reads only the rules and prints one host per line.
 
 ### Changed
 

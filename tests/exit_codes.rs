@@ -779,6 +779,30 @@ fn test_hosts_file_dash_reads_stdin_after_arguments() {
     assert_eq!(json_inputs(&output), [a, b]);
 }
 
+/// #277: hosts that a `#` takes out of a list are warned about, on stdin and in
+/// a file.
+#[test]
+fn test_hosts_lost_to_a_comment_are_warned_about() {
+    let a = refused_host();
+    let list = format!("{a} #x b.example c.example");
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(list.as_bytes()).unwrap();
+    let path = file.path().to_str().unwrap();
+    let args = ["--no-dashboard", "-o", "json", "--connect-timeout", "5"];
+
+    let on_stdin = tlschecker_with_stdin(&[&args[..], &["-"]].concat(), &list);
+    let in_file = tlschecker(&[&args[..], &["--hosts-file", path]].concat());
+    for (output, source) in [
+        (on_stdin, "the host list on stdin".to_string()),
+        (in_file, format!("hosts file '{path}'")),
+    ] {
+        assert_eq!(json_inputs(&output), [a.as_str()]);
+        let warning = format!("warning: 2 word(s) in {source} that may be hosts were not read");
+        let stderr = stderr(&output);
+        assert!(stderr.contains(&warning), "{stderr}");
+    }
+}
+
 #[test]
 fn test_missing_hosts_file_is_a_usage_error() {
     let output = tlschecker(&["--hosts-file", "/nonexistent/hosts.txt"]);

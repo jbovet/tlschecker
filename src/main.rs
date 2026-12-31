@@ -1832,6 +1832,7 @@ fn cli_hosts(addresses: &[String], hosts_file: Option<&str>) -> Result<Vec<Strin
         }
         let text = std::io::read_to_string(std::io::stdin())
             .map_err(|e| ConfigError::Io(format!("cannot read hosts from stdin: {e}")))?;
+        warn_of_ignored_hosts(&text, "the host list on stdin");
         Ok(parse_host_list(&text))
     };
 
@@ -1852,6 +1853,7 @@ fn cli_hosts(addresses: &[String], hosts_file: Option<&str>) -> Result<Vec<Strin
                 let path = if hide { HIDDEN_ADDRESS } else { path };
                 ConfigError::Io(format!("cannot read hosts file '{path}': {e}"))
             })?;
+            warn_of_ignored_hosts(&text, &format!("hosts file '{path}'"));
             hosts.extend(parse_host_list(&text));
         }
         None => {}
@@ -1866,15 +1868,64 @@ fn cli_hosts(addresses: &[String], hosts_file: Option<&str>) -> Result<Vec<Strin
 fn parse_host_list(text: &str) -> Vec<String> {
     text.trim_start_matches('\u{feff}')
         .lines()
-        .flat_map(|line| {
-            let end = line
-                .char_indices()
-                .find(|&(i, c)| c == '#' && (i == 0 || line[..i].ends_with(char::is_whitespace)))
-                .map_or(line.len(), |(i, _)| i);
-            line[..end].split_whitespace()
-        })
+        .flat_map(|line| split_comment(line).0.split_whitespace())
         .map(str::to_string)
         .collect()
+}
+
+/// Splits a line of a host list before the `#` that starts its comment.
+fn split_comment(line: &str) -> (&str, &str) {
+    let end = line
+        .char_indices()
+        .find(|&(i, c)| c == '#' && (i == 0 || line[..i].ends_with(char::is_whitespace)))
+        .map_or(line.len(), |(i, _)| i);
+    line.split_at(end)
+}
+
+/// Warns when a comment may have taken hosts out of a list, which would
+/// otherwise go unnoticed (#277).
+fn warn_of_ignored_hosts(text: &str, source: &str) {
+    if let Some((line, words)) = words_lost_to_comments(text) {
+        warn!(
+            "{words} word(s) in {source} that may be hosts were not read, because a '#' before \
+             them starts a comment (first in line {line}); write one host per line"
+        );
+    }
+}
+
+/// The first line of a host list where a comment seems to hide hosts, and how
+/// many words are hidden that way in the whole list. Commands may print many
+/// hosts on a line, where one value starting with `#` hides all those after it.
+///
+/// It is a guess, since people name hosts in comments too
+/// (`10.0.0.5 # db.example.com`). When the list is a single line, one word that
+/// looks like a host is enough, not counting the one with the `#`. Otherwise it
+/// takes two, after a host: a line that starts with `#` is how people disable
+/// hosts, so those lost to a value like that at the start of a line are missed.
+fn words_lost_to_comments(text: &str) -> Option<(usize, usize)> {
+    let looks_like_host =
+        |word: &&str| word.contains(['.', ':']) && !word.ends_with(['.', ':', ',', ';']);
+    let lines: Vec<(usize, &str)> = (1..)
+        .zip(text.trim_start_matches('\u{feff}').lines())
+        .filter(|(_, line)| !line.trim().is_empty())
+        .collect();
+    let mut first = None;
+    let mut words = 0;
+    for &(number, line) in &lines {
+        let (hosts, comment) = split_comment(line);
+        let lost = || comment.split_whitespace().skip(1);
+        let like_hosts = lost().filter(looks_like_host).count();
+        let hides_hosts = if lines.len() == 1 {
+            like_hosts >= 1
+        } else {
+            like_hosts >= 2 && !hosts.trim().is_empty()
+        };
+        if hides_hosts {
+            first.get_or_insert(number);
+            words += lost().count();
+        }
+    }
+    first.map(|line| (line, words))
 }
 
 /// Loads and merges configuration from multiple sources.
@@ -3330,6 +3381,44 @@ pub(crate) mod tests {
             parse_host_list("\u{feff}a.example\r\nb.example # x\r\n"),
             ["a.example", "b.example"]
         );
+    }
+
+    /// #277: one value starting with `#` hides every host after it on its line.
+    #[test]
+    fn test_words_lost_to_comments_in_a_host_list() {
+        for (text, lost) in [
+            ("a.example #x b.example c.example", Some((1, 2))),
+            ("\u{feff}\n a.example #x intranet:8443\r\n\n", Some((2, 1))),
+            // The value may have spaces, and may come first.
+            ("a.example # x y b.example", Some((1, 3))),
+            ("#x a.example b.example\n", Some((1, 2))),
+            // Several hosts per line, in a list of several lines.
+            (
+                "# made by x\na.example #x b.example c.example",
+                Some((2, 2)),
+            ),
+            (
+                "a.example #x b.example c.example\nd.example\ne.example #x f.example g.example",
+                Some((1, 4)),
+            ),
+            (
+                "# made by x\na.example #x y b.example c.example",
+                Some((2, 3)),
+            ),
+            // Nothing that looks like a host is lost.
+            ("a.example b.example", None),
+            ("a.example b.example #x", None),
+            ("a.example  # production, e.g. for: x", None),
+            ("https://a.example/#x b.example", None),
+            // Comments that name hosts, in a list someone wrote.
+            ("10.0.0.5 # db.example\nb.example\n", None),
+            ("a.example # was b.example\nd.example\n", None),
+            ("a.example # b.example, c.example\nd.example\n", None),
+            ("# a.example b.example\nc.example\n", None),
+            ("", None),
+        ] {
+            assert_eq!(words_lost_to_comments(text), lost, "{text:?}");
+        }
     }
 
     #[test]
