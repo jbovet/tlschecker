@@ -42,6 +42,10 @@
 //! out of a build against an older system OpenSSL (`OPENSSL_NO_VENDOR`); RSA
 //! key transport is then still recognized, and everything else is unknown.
 
+#[cfg(ossl300)]
+use openssl::bn::{BigNum, BigNumContext, BigNumRef};
+#[cfg(ossl300)]
+use openssl::dh::Dh;
 use openssl::ssl::SslRef;
 use serde::{Deserialize, Serialize};
 
@@ -52,6 +56,14 @@ use crate::MIN_EC_KEY_BITS;
 /// nation-state precomputation (Logjam), and NIST has disallowed them since
 /// 2014.
 pub const MIN_DHE_BITS: u32 = 2048;
+
+/// The largest finite-field modulus, in bits, whose primality is checked
+/// ([`DhPrime`]). Testing one takes up to 16 modular exponentiations, which
+/// grow with the cube of the size, and the modulus is the server's choice,
+/// a new one on every connection if it likes: about 0.2 s at 4096 bits, 1.5 s
+/// at 8192. Larger groups are rare outside TLS 1.3, whose named ones are not
+/// tested.
+pub const MAX_DH_PRIME_CHECK_BITS: i32 = 4096;
 
 /// The post-quantum group browsers offer (Chrome, Firefox, Safari), and the
 /// first one tlschecker offers. A server that accepts post-quantum key
@@ -97,6 +109,161 @@ impl KexMethod {
     }
 }
 
+/// What the modulus of a finite-field Diffie-Hellman group is, beyond its
+/// size (#305).
+///
+/// The groups TLS clients should accept are safe primes, `p = 2q + 1` with
+/// `q` prime: those of RFC 7919 (`ffdhe2048`, …) and RFC 3526, and what
+/// `openssl dhparam` makes. A group with FIPS 186-type parameters instead,
+/// such as those of RFC 5114 or of `openssl dhparam -dsaparam`, has a small
+/// prime-order subgroup, which NIST no longer allows for key establishment and
+/// the USG's 2026 statement on post-quantum cryptography lists among the
+/// algorithms to replace first. Its subgroup also exposes a server that reuses
+/// its exponent to small-subgroup attacks (CVE-2016-0701).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DhPrime {
+    /// A safe prime (probably: see [`dh_prime`]).
+    Safe,
+    /// One of the three groups of RFC 5114, named by its IKE group number:
+    /// 22 (1024-bit, 160-bit subgroup), 23 (2048-bit, 224-bit subgroup) or 24
+    /// (2048-bit, 256-bit subgroup).
+    Rfc5114 {
+        /// IKE group number.
+        ike_group: u8,
+    },
+    /// A prime, but not a safe one.
+    NotSafe,
+    /// Not a prime at all.
+    NotPrime,
+}
+
+/// What the modulus `p` of a Diffie-Hellman group is, or `None` above
+/// [`MAX_DH_PRIME_CHECK_BITS`] or if OpenSSL fails.
+///
+/// The RFC 5114 groups are recognized by their modulus. Any other is put
+/// through [`MILLER_RABIN_ROUNDS`] rounds of Miller-Rabin, on `p` and then on
+/// `q = (p - 1) / 2`: to base 2, then to random bases, so that a server cannot
+/// choose a composite that passes. A number that fails is certainly
+/// composite, so `NotPrime` and `NotSafe` are never wrong; one that passes is
+/// composite with a probability below 4⁻⁸ and is reported `Safe`, no finding.
+/// OpenSSL's own test is not used, because it insists on 64 to 128 rounds:
+/// 3 seconds for a 4096-bit group, 23 for 8192. Results are kept for the
+/// last [`DH_PRIME_CACHE_SIZE`] moduli, since the check and the scan of a host
+/// read the same one, and hosts behind one server software share theirs.
+///
+/// Needs OpenSSL 3, like reading the server's group.
+#[cfg(ossl300)]
+pub fn dh_prime(p: &BigNumRef) -> Option<DhPrime> {
+    use std::sync::Mutex;
+
+    static CACHE: Mutex<Vec<(Vec<u8>, DhPrime)>> = Mutex::new(Vec::new());
+
+    for ike_group in [22, 23, 24] {
+        let group = match ike_group {
+            22 => Dh::get_1024_160(),
+            23 => Dh::get_2048_224(),
+            _ => Dh::get_2048_256(),
+        };
+        // A group OpenSSL cannot build is skipped: the test below still
+        // judges the modulus.
+        if group.is_ok_and(|group| group.prime_p() == p) {
+            return Some(DhPrime::Rfc5114 { ike_group });
+        }
+    }
+    if p.num_bits() > MAX_DH_PRIME_CHECK_BITS {
+        return None;
+    }
+    let key = p.to_vec();
+    let cache = || {
+        CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    if let Some((_, found)) = cache().iter().find(|(modulus, _)| *modulus == key) {
+        return Some(*found);
+    }
+    let mut ctx = BigNumContext::new().ok()?;
+    let found = if !probably_prime(p, &mut ctx)? {
+        DhPrime::NotPrime
+    } else {
+        let mut q = BigNum::new().ok()?;
+        q.rshift1(p).ok()?;
+        if probably_prime(&q, &mut ctx)? {
+            DhPrime::Safe
+        } else {
+            DhPrime::NotSafe
+        }
+    };
+    let mut cache = cache();
+    if cache.len() >= DH_PRIME_CACHE_SIZE {
+        cache.remove(0);
+    }
+    cache.push((key, found));
+    Some(found)
+}
+
+/// How many Miller-Rabin rounds [`dh_prime`] runs on each number.
+pub const MILLER_RABIN_ROUNDS: usize = 8;
+
+/// How many moduli [`dh_prime`] remembers.
+pub const DH_PRIME_CACHE_SIZE: usize = 32;
+
+/// Whether `n` passes [`MILLER_RABIN_ROUNDS`] rounds of Miller-Rabin, the first
+/// to base 2 and the others to random bases. `false` is certain.
+#[cfg(ossl300)]
+fn probably_prime(n: &BigNumRef, ctx: &mut BigNumContext) -> Option<bool> {
+    // Miller-Rabin needs a base in [2, n - 2], so from 5 on.
+    if *n < *BigNum::from_u32(5).ok()? {
+        let small = [BigNum::from_u32(2).ok()?, BigNum::from_u32(3).ok()?];
+        return Some(small.iter().any(|prime| prime == n));
+    }
+    if !n.is_odd() {
+        return Some(false);
+    }
+    let one = BigNum::from_u32(1).ok()?;
+    let mut n_minus_1 = n.to_owned().ok()?;
+    n_minus_1.sub_word(1).ok()?;
+    // n - 1 = d * 2^s, with d odd.
+    let mut d = n_minus_1.to_owned().ok()?;
+    let mut s = 0;
+    while !d.is_odd() {
+        let half = d.to_owned().ok()?;
+        d.rshift1(&half).ok()?;
+        s += 1;
+    }
+    let mut bases_above_two = n.to_owned().ok()?;
+    bases_above_two.sub_word(3).ok()?;
+    for round in 0..MILLER_RABIN_ROUNDS {
+        let mut base = BigNum::new().ok()?;
+        if round == 0 {
+            base.add_word(2).ok()?;
+        } else {
+            // In [2, n - 2].
+            bases_above_two.rand_range(&mut base).ok()?;
+            base.add_word(2).ok()?;
+        }
+        let mut x = BigNum::new().ok()?;
+        x.mod_exp(&base, &d, n, ctx).ok()?;
+        if x == one || x == n_minus_1 {
+            continue;
+        }
+        let mut witnessed = true;
+        for _ in 1..s {
+            let previous = x.to_owned().ok()?;
+            x.mod_sqr(&previous, n, ctx).ok()?;
+            if x == n_minus_1 {
+                witnessed = false;
+                break;
+            }
+        }
+        if witnessed {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
 /// The key exchange a connection negotiated.
 ///
 /// # Example
@@ -108,6 +275,7 @@ impl KexMethod {
 ///     method: KexMethod::Dhe,
 ///     group: None,
 ///     bits: Some(1024),
+///     dh_prime: None,
 /// };
 /// assert!(!kex.is_post_quantum());
 /// assert_eq!(kex.label(), "DHE 1024-bit");
@@ -126,6 +294,10 @@ pub struct KeyExchange {
     /// a hybrid post-quantum group, or RSA key transport, whose strength is the
     /// certificate key's.
     pub bits: Option<u32>,
+    /// For finite-field Diffie-Hellman, what the server's modulus is; `None`
+    /// for any other method, or when it could not be read or checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dh_prime: Option<DhPrime>,
 }
 
 impl KeyExchange {
@@ -142,15 +314,30 @@ impl KeyExchange {
     }
 
     /// Why the key exchange is too weak to be safe, or `None`: a DHE group
-    /// below [`MIN_DHE_BITS`], or an ECDHE curve below
-    /// [`MIN_EC_KEY_BITS`]. An unreadable size is not
-    /// a weakness.
+    /// below [`MIN_DHE_BITS`] or whose modulus is not a safe prime
+    /// ([`DhPrime`]), or an ECDHE curve below [`MIN_EC_KEY_BITS`]. An
+    /// unreadable size or modulus is not a weakness.
     pub fn weakness(&self) -> Option<String> {
-        match (self.method, self.bits) {
-            (KexMethod::Dhe, Some(bits)) if bits < MIN_DHE_BITS => {
+        let size = self
+            .bits
+            .map(|bits| format!("{bits}-bit "))
+            .unwrap_or_default();
+        match (self.method, self.bits, self.dh_prime) {
+            (KexMethod::Dhe, Some(bits), _) if bits < MIN_DHE_BITS => {
                 Some(format!("DHE {bits}-bit group (minimum {MIN_DHE_BITS})"))
             }
-            (KexMethod::Ecdhe, Some(bits)) if bits < MIN_EC_KEY_BITS => Some(format!(
+            (KexMethod::Dhe, _, Some(DhPrime::Rfc5114 { ike_group })) => Some(format!(
+                "DHE {size}group from RFC 5114 (IKE group {ike_group}), whose FIPS 186-type \
+                 parameters NIST disallows"
+            )),
+            (KexMethod::Dhe, _, Some(DhPrime::NotSafe)) => Some(format!(
+                "DHE {size}group whose modulus is not a safe prime (FIPS 186-type parameters, \
+                 which NIST disallows)"
+            )),
+            (KexMethod::Dhe, _, Some(DhPrime::NotPrime)) => {
+                Some(format!("DHE {size}group whose modulus is not a prime"))
+            }
+            (KexMethod::Ecdhe, Some(bits), _) if bits < MIN_EC_KEY_BITS => Some(format!(
                 "ECDHE {bits}-bit curve (minimum {MIN_EC_KEY_BITS})"
             )),
             _ => None,
@@ -178,8 +365,9 @@ impl KeyExchange {
 // Only read from a connection on OpenSSL 3 (see `ephemeral_key`).
 #[cfg_attr(not(ossl300), allow(dead_code))]
 enum Ephemeral {
-    /// Finite-field Diffie-Hellman, with the modulus size in bits.
-    Dh(u32),
+    /// Finite-field Diffie-Hellman, with the modulus size in bits and what the
+    /// modulus is.
+    Dh(u32, Option<DhPrime>),
     /// An elliptic curve (named curve, X25519 or X448), with its size in bits.
     Ec(u32),
 }
@@ -188,26 +376,49 @@ enum Ephemeral {
 ///
 /// `version` and `cipher_name` are the connection's protocol and cipher suite
 /// as OpenSSL names them; they are needed to recognize RSA key transport, which
-/// leaves no group or ephemeral key behind.
-pub(crate) fn negotiated(ssl: &SslRef, version: &str, cipher_name: &str) -> Option<KeyExchange> {
+/// leaves no group or ephemeral key behind. `check_dh_prime` says whether to
+/// test a DH modulus ([`dh_prime`]); a group OpenSSL named (RFC 7919's
+/// `ffdhe*`) is a safe prime and never tested.
+pub(crate) fn negotiated(
+    ssl: &SslRef,
+    version: &str,
+    cipher_name: &str,
+    check_dh_prime: bool,
+) -> Option<KeyExchange> {
+    let group = group_name(ssl);
+    // The RFC 7919 groups OpenSSL negotiated by name are safe primes: no
+    // need to test them, which would take a second for ffdhe8192.
+    let named_ffdhe = group.as_deref().is_some_and(|g| g.starts_with("ffdhe"));
     classify(
         version,
         cipher_name,
-        group_name(ssl).as_deref(),
-        ephemeral_key(ssl),
+        group.as_deref(),
+        ephemeral_key(ssl, named_ffdhe, check_dh_prime),
     )
 }
 
 /// The server's ephemeral key, or `None` when there is none or it is of a
 /// type that says nothing about the key exchange.
+///
+/// `named_ffdhe` says the group is one of RFC 7919's, whose modulus is a safe
+/// prime; without `check_dh_prime` the modulus is not judged.
 #[cfg(ossl300)]
-fn ephemeral_key(ssl: &SslRef) -> Option<Ephemeral> {
+fn ephemeral_key(ssl: &SslRef, named_ffdhe: bool, check_dh_prime: bool) -> Option<Ephemeral> {
     use openssl::pkey::Id;
 
     let key = ssl.peer_tmp_key().ok()?;
     let bits = key.bits();
     match key.id() {
-        Id::DH | Id::DHX => Some(Ephemeral::Dh(bits)),
+        Id::DH | Id::DHX => {
+            let prime = if named_ffdhe {
+                Some(DhPrime::Safe)
+            } else if check_dh_prime {
+                key.dh().ok().and_then(|dh| dh_prime(dh.prime_p()))
+            } else {
+                None
+            };
+            Some(Ephemeral::Dh(bits, prime))
+        }
         Id::EC | Id::X25519 | Id::X448 => Some(Ephemeral::Ec(bits)),
         _ => None,
     }
@@ -215,7 +426,7 @@ fn ephemeral_key(ssl: &SslRef) -> Option<Ephemeral> {
 
 /// Before OpenSSL 3.0 the `openssl` crate cannot read the ephemeral key.
 #[cfg(not(ossl300))]
-fn ephemeral_key(_ssl: &SslRef) -> Option<Ephemeral> {
+fn ephemeral_key(_ssl: &SslRef, _named_ffdhe: bool, _check_dh_prime: bool) -> Option<Ephemeral> {
     None
 }
 
@@ -255,13 +466,19 @@ fn classify(
         method,
         group: group.map(str::to_string),
         bits,
+        dh_prime: None,
     };
 
     if group.is_some_and(|g| g.to_ascii_lowercase().contains("mlkem")) {
         return Some(named(KexMethod::MlKem, None));
     }
     match ephemeral {
-        Some(Ephemeral::Dh(bits)) => return Some(named(KexMethod::Dhe, Some(bits))),
+        Some(Ephemeral::Dh(bits, dh_prime)) => {
+            return Some(KeyExchange {
+                dh_prime,
+                ..named(KexMethod::Dhe, Some(bits))
+            })
+        }
         Some(Ephemeral::Ec(bits)) => return Some(named(KexMethod::Ecdhe, Some(bits))),
         None => {}
     }
@@ -305,6 +522,7 @@ pub(crate) mod tests {
             method,
             group: group.map(str::to_string),
             bits,
+            dh_prime: None,
         }
     }
 
@@ -361,7 +579,7 @@ pub(crate) mod tests {
             "TLSv1.2",
             "DHE-RSA-AES128-GCM-SHA256",
             None,
-            Some(Ephemeral::Dh(1024)),
+            Some(Ephemeral::Dh(1024, None)),
         );
         assert_eq!(got, Some(kex(KexMethod::Dhe, None, Some(1024))));
     }
@@ -372,11 +590,14 @@ pub(crate) mod tests {
             "TLSv1.3",
             "TLS_AES_256_GCM_SHA384",
             Some("ffdhe2048"),
-            Some(Ephemeral::Dh(2048)),
+            Some(Ephemeral::Dh(2048, Some(DhPrime::Safe))),
         );
         assert_eq!(
             got,
-            Some(kex(KexMethod::Dhe, Some("ffdhe2048"), Some(2048)))
+            Some(KeyExchange {
+                dh_prime: Some(DhPrime::Safe),
+                ..kex(KexMethod::Dhe, Some("ffdhe2048"), Some(2048))
+            })
         );
     }
 
@@ -492,6 +713,139 @@ pub(crate) mod tests {
         );
     }
 
+    /// #305: a group with FIPS 186-type parameters is weak whatever its size.
+    #[test]
+    fn test_weakness_of_dh_primes() {
+        let dhe = |bits, dh_prime| KeyExchange {
+            dh_prime,
+            ..kex(KexMethod::Dhe, None, bits)
+        };
+        assert_eq!(
+            dhe(Some(2048), Some(DhPrime::Rfc5114 { ike_group: 24 }))
+                .weakness()
+                .as_deref(),
+            Some(
+                "DHE 2048-bit group from RFC 5114 (IKE group 24), whose FIPS 186-type parameters \
+                 NIST disallows"
+            )
+        );
+        assert_eq!(
+            dhe(Some(3072), Some(DhPrime::NotSafe))
+                .weakness()
+                .as_deref(),
+            Some(
+                "DHE 3072-bit group whose modulus is not a safe prime (FIPS 186-type \
+                 parameters, which NIST disallows)"
+            )
+        );
+        assert_eq!(
+            dhe(None, Some(DhPrime::NotPrime)).weakness().as_deref(),
+            Some("DHE group whose modulus is not a prime")
+        );
+        // The size comes first: it is the better known reason.
+        assert_eq!(
+            dhe(Some(1024), Some(DhPrime::Rfc5114 { ike_group: 22 }))
+                .weakness()
+                .as_deref(),
+            Some("DHE 1024-bit group (minimum 2048)")
+        );
+        assert_eq!(dhe(Some(2048), Some(DhPrime::Safe)).weakness(), None);
+        assert_eq!(dhe(Some(2048), None).weakness(), None);
+        // Only DHE has a modulus.
+        let ecdhe = KeyExchange {
+            dh_prime: Some(DhPrime::NotSafe),
+            ..kex(KexMethod::Ecdhe, Some("x25519"), Some(253))
+        };
+        assert_eq!(ecdhe.weakness(), None);
+    }
+
+    #[test]
+    #[cfg(ossl300)]
+    fn test_dh_prime() {
+        let rfc5114 = [
+            (22, Dh::get_1024_160().unwrap()),
+            (23, Dh::get_2048_224().unwrap()),
+            (24, Dh::get_2048_256().unwrap()),
+        ];
+        for (ike_group, group) in rfc5114 {
+            assert_eq!(
+                dh_prime(group.prime_p()),
+                Some(DhPrime::Rfc5114 { ike_group })
+            );
+        }
+        // Safe primes: RFC 3526 (MODP 14 and 18) and RFC 2409.
+        for p in [
+            BigNum::get_rfc3526_prime_2048().unwrap(),
+            BigNum::get_rfc3526_prime_4096().unwrap(),
+            BigNum::get_rfc2409_prime_1024().unwrap(),
+        ] {
+            assert_eq!(dh_prime(&p), Some(DhPrime::Safe), "{} bits", p.num_bits());
+        }
+        // DSA-style parameters, as `openssl dhparam -dsaparam` makes.
+        let dsa = openssl::dsa::Dsa::generate(1024).unwrap();
+        assert_eq!(dh_prime(dsa.p()), Some(DhPrime::NotSafe));
+        // Composites: a multiple of a prime, and an even number.
+        let mut composite = BigNum::new().unwrap();
+        let mut ctx = BigNumContext::new().unwrap();
+        let p = BigNum::get_rfc3526_prime_2048().unwrap();
+        composite
+            .checked_mul(&p, &BigNum::from_u32(3).unwrap(), &mut ctx)
+            .unwrap();
+        assert_eq!(dh_prime(&composite), Some(DhPrime::NotPrime));
+        let mut even = p.to_owned().unwrap();
+        even.add_word(1).unwrap();
+        assert_eq!(dh_prime(&even), Some(DhPrime::NotPrime));
+        // 2047 = 23 × 89 is a strong pseudoprime to base 2: only the random
+        // bases tell (2047's strong liars are 1 in 500 of the bases, 8 rounds).
+        let pseudoprime = BigNum::from_u32(2047).unwrap();
+        let mut ctx2 = BigNumContext::new().unwrap();
+        let mut base_2_only = BigNum::new().unwrap();
+        base_2_only
+            .mod_exp(
+                &BigNum::from_u32(2).unwrap(),
+                &BigNum::from_u32(1023).unwrap(),
+                &pseudoprime,
+                &mut ctx2,
+            )
+            .unwrap();
+        assert_eq!(base_2_only, BigNum::from_u32(1).unwrap(), "pseudoprime");
+        assert_eq!(dh_prime(&pseudoprime), Some(DhPrime::NotPrime));
+        for (small, expected) in [
+            (0, DhPrime::NotPrime),
+            (1, DhPrime::NotPrime),
+            (4, DhPrime::NotPrime),
+            (9, DhPrime::NotPrime),
+            // Primes, but (p - 1) / 2 is 1 or 0.
+            (2, DhPrime::NotSafe),
+            (3, DhPrime::NotSafe),
+        ] {
+            let n = BigNum::from_u32(small).unwrap();
+            assert_eq!(dh_prime(&n), Some(expected), "{small}");
+        }
+        // 5 = 2 × 2 + 1 and 7 = 2 × 3 + 1 are safe; 13 = 2 × 6 + 1 is not.
+        for safe in [5, 7, 23] {
+            let p = BigNum::from_u32(safe).unwrap();
+            assert_eq!(dh_prime(&p), Some(DhPrime::Safe), "{safe}");
+        }
+        assert_eq!(
+            dh_prime(&BigNum::from_u32(13).unwrap()),
+            Some(DhPrime::NotSafe)
+        );
+        // The second time comes from the cache, with the same answer.
+        assert_eq!(dh_prime(dsa.p()), Some(DhPrime::NotSafe));
+        // Above the limit, nothing is said.
+        assert_eq!(dh_prime(&BigNum::get_rfc3526_prime_8192().unwrap()), None);
+        let mut large = BigNum::new().unwrap();
+        large
+            .checked_mul(
+                &BigNum::get_rfc3526_prime_8192().unwrap(),
+                &BigNum::get_rfc3526_prime_2048().unwrap(),
+                &mut ctx,
+            )
+            .unwrap();
+        assert_eq!(dh_prime(&large), None);
+    }
+
     #[test]
     fn test_method_spellings() {
         let all = [
@@ -567,7 +921,7 @@ pub(crate) mod tests {
                 .unwrap_or_else(|e| panic!("handshake failed: {e}"));
         let ssl = stream.ssl();
         let cipher = ssl.current_cipher().unwrap().name();
-        let kex = negotiated(ssl, ssl.version_str(), cipher);
+        let kex = negotiated(ssl, ssl.version_str(), cipher, true);
         drop(stream);
         server.join().unwrap();
         kex
@@ -596,7 +950,13 @@ pub(crate) mod tests {
         let got = negotiate(false, |a| a.set_groups_list("secp384r1").unwrap()).unwrap();
         assert_eq!(got, kex(KexMethod::Ecdhe, Some("secp384r1"), Some(384)));
         let got = negotiate(false, |a| a.set_groups_list("ffdhe2048").unwrap()).unwrap();
-        assert_eq!(got, kex(KexMethod::Dhe, Some("ffdhe2048"), Some(2048)));
+        assert_eq!(
+            got,
+            KeyExchange {
+                dh_prime: Some(DhPrime::Safe),
+                ..kex(KexMethod::Dhe, Some("ffdhe2048"), Some(2048))
+            }
+        );
     }
 
     #[test]
@@ -621,8 +981,47 @@ pub(crate) mod tests {
             a.set_tmp_dh(&Dh::get_1024_160().unwrap()).unwrap();
         })
         .unwrap();
-        assert_eq!(got, kex(KexMethod::Dhe, None, Some(1024)));
+        assert_eq!(got.method, KexMethod::Dhe);
+        assert_eq!(got.bits, Some(1024));
         assert!(got.weakness().is_some());
+    }
+
+    /// #305: what the server's DH group is, read from the handshake. The
+    /// client's default offer takes the 2048-bit RFC 5114 groups.
+    #[test]
+    #[cfg(ossl350)]
+    fn test_negotiated_tls12_dhe_reads_the_modulus() {
+        let dhe = |dh: Dh<openssl::pkey::Params>| {
+            negotiate(false, |a| {
+                tls12(a, "DHE-RSA-AES128-GCM-SHA256");
+                a.set_tmp_dh(&dh).unwrap();
+            })
+            .unwrap()
+        };
+        for (ike_group, dh) in [
+            (23, Dh::get_2048_224().unwrap()),
+            (24, Dh::get_2048_256().unwrap()),
+        ] {
+            let got = dhe(dh);
+            assert_eq!(got.dh_prime, Some(DhPrime::Rfc5114 { ike_group }));
+            assert_eq!(got.bits, Some(2048));
+            assert!(got.weakness().unwrap().contains("RFC 5114"), "{got:?}");
+        }
+        let modp = Dh::from_pqg(
+            BigNum::get_rfc3526_prime_2048().unwrap(),
+            None,
+            BigNum::from_u32(2).unwrap(),
+        )
+        .unwrap();
+        let got = dhe(modp);
+        assert_eq!(
+            got,
+            KeyExchange {
+                dh_prime: Some(DhPrime::Safe),
+                ..kex(KexMethod::Dhe, None, Some(2048))
+            }
+        );
+        assert_eq!(got.weakness(), None);
     }
 
     #[test]
