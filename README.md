@@ -248,6 +248,7 @@ allows; `?` lists them all, with what each mark means, and any key closes it.
 | `g` / `G` | first / last host | top / bottom |
 | `Enter` | open the explorer | back |
 | `/`, `f`, `s` | search, problems only, sort | — |
+| `n` / `p` | — | next / previous host in the list |
 | `Esc`, `Backspace` | `Esc` clears a search or filter, else quits | back |
 | `r` / `c` | check revocation / CT for the selected host | same |
 | `e` | export the chain as PEM | same |

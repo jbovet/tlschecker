@@ -148,6 +148,10 @@ pub struct App {
     pub query: String,
     /// The `/` search line is taking keys.
     pub search_open: bool,
+    /// The list as it was when the explorer opened, which `n`/`p` walk: a
+    /// result arriving meanwhile can re-sort or re-filter the live list, and
+    /// stepping through that would skip hosts or show one twice.
+    pub explore_order: Vec<usize>,
     /// Current screen.
     pub screen: Screen,
     /// Scroll offset (in lines) of the full-screen detail explorer.
@@ -334,6 +338,7 @@ impl App {
             problems_only: false,
             query: String::new(),
             search_open: false,
+            explore_order: Vec::new(),
             screen: Screen::Fleet,
             detail_scroll: 0,
             export_prompt: None,
@@ -478,6 +483,7 @@ impl App {
         if self.refuse_without_selection("open") {
             return;
         }
+        self.explore_order = self.visible_hosts();
         self.screen = Screen::Detail;
         self.detail_scroll = 0;
     }
@@ -486,6 +492,7 @@ impl App {
     pub fn close_detail(&mut self) {
         self.screen = Screen::Fleet;
         self.detail_scroll = 0;
+        self.explore_order.clear();
         // A result that came in meanwhile may have filtered the host out.
         self.keep_selection_listed();
     }
@@ -760,6 +767,21 @@ impl App {
             None => 0,
         };
         self.selected = hosts[row];
+    }
+
+    /// `n`/`p` in the explorer: opens the host `delta` rows away in the list
+    /// as it was shown (sorted, filtered, searched) when the explorer opened
+    /// (`explore_order`), from the top of its report. Stops at either end.
+    pub fn explore_neighbour(&mut self, delta: isize) {
+        let Some(row) = self.explore_order.iter().position(|&i| i == self.selected) else {
+            return;
+        };
+        let last = self.explore_order.len() - 1;
+        let next = self.explore_order[row.saturating_add_signed(delta).min(last)];
+        if next != self.selected {
+            self.selected = next;
+            self.detail_scroll = 0;
+        }
     }
 
     /// Keeps the selection on a listed host after the list changed: the same
@@ -1584,5 +1606,65 @@ mod tests {
             "the selection must not stay on a hidden host"
         );
         assert_eq!(app.selected, 3);
+    }
+
+    #[test]
+    fn test_next_and_previous_host_walk_the_list_as_shown() {
+        let mut app = mixed_fleet();
+        app.cycle_sort(); // by severity: 0, 4, 3, 1, 2
+        app.open_detail();
+        app.detail_scroll = 7;
+        app.explore_neighbour(1);
+        assert_eq!(app.selected, 4, "the next row, not the next input");
+        assert_eq!(app.detail_scroll, 0, "a new host starts at the top");
+        assert_eq!(app.screen, Screen::Detail);
+        app.explore_neighbour(1);
+        app.explore_neighbour(1);
+        app.explore_neighbour(1);
+        assert_eq!(app.selected, 2, "the last row");
+        // At the end nothing moves, and the place in the report is kept.
+        app.detail_scroll = 5;
+        app.explore_neighbour(1);
+        assert_eq!((app.selected, app.detail_scroll), (2, 5));
+        app.explore_neighbour(-1);
+        assert_eq!(app.selected, 1);
+
+        // Under a filter, only what is listed.
+        app.close_detail();
+        app.toggle_problems_only(); // 0, 4, 3
+        app.select_first();
+        app.open_detail();
+        app.explore_neighbour(1);
+        assert_eq!(app.selected, 4);
+        app.explore_neighbour(1);
+        assert_eq!(app.selected, 3);
+    }
+
+    #[test]
+    fn test_results_arriving_do_not_change_the_walk() {
+        // By severity, with ok.example open: 0, 4, 3, [1], 2.
+        let mut app = mixed_fleet();
+        app.cycle_sort();
+        app.selected = 1;
+        app.open_detail();
+        // wait.example comes back critical: the live list is now 0, 2, 4, 3, 1,
+        // and stepping through it would skip it and show warn.example twice.
+        let mut revoked = make_test_tls();
+        revoked.certificate.revocation_status = RevocationStatus::Revoked("x".into());
+        app.record(2, HostOutcome::Checked(Box::new(revoked)));
+        assert_eq!(app.visible_hosts(), vec![0, 2, 4, 3, 1]);
+        app.explore_neighbour(-1);
+        assert_eq!(
+            app.selected, 3,
+            "the row before it when the explorer opened"
+        );
+        app.explore_neighbour(1);
+        app.explore_neighbour(1);
+        assert_eq!(app.selected, 2, "then on to the end, each host once");
+        // Back on the list, the next walk starts from the list as it is now.
+        app.close_detail();
+        assert!(app.explore_order.is_empty());
+        app.open_detail();
+        assert_eq!(app.explore_order, vec![0, 2, 4, 3, 1]);
     }
 }

@@ -183,7 +183,15 @@ fn footer_hints(app: &App) -> Vec<Hint> {
     });
     let mut hints = match app.screen {
         Screen::Fleet => vec![hint("j/k", "move", 2), hint("⏎", "explore", 1)],
-        Screen::Detail => vec![hint("j/k", "scroll", 2), hint("g/G", "top/bottom", 5)],
+        Screen::Detail => {
+            let mut hints = vec![hint("j/k", "scroll", 2)];
+            // Only when there is another host to go to.
+            if app.explore_order.len() > 1 {
+                hints.push(hint("n/p", "host", 4));
+            }
+            hints.push(hint("g/G", "top/bottom", 5));
+            hints
+        }
     };
     hints.push(hint("e", "export", 4));
     hints.extend(checks);
@@ -1260,8 +1268,14 @@ fn draw_explorer(frame: &mut Frame, app: &App) {
         String::new()
     };
 
+    // Where this host is in the list `n`/`p` walk.
+    let hosts = &app.explore_order;
+    let place = match hosts.iter().position(|&i| i == app.selected) {
+        Some(row) if hosts.len() > 1 => format!("· {}/{} ", row + 1, hosts.len()),
+        _ => String::new(),
+    };
     let block = Block::bordered()
-        .title(format!(" {} — certificate ", label))
+        .title(format!(" {} — certificate {place}", label))
         .title(Line::from(position).style(DIM).right_aligned());
     frame.render_widget(
         Paragraph::new(lines)
@@ -1294,7 +1308,7 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
 
 /// Every key, for the `?` overlay: key, on the fleet list, in the explorer.
 /// The README's key table says the same.
-const HELP_KEYS: [(&str, &str, &str); 13] = [
+const HELP_KEYS: [(&str, &str, &str); 14] = [
     ("j/k, ↑/↓", "move", "scroll"),
     ("PgUp/PgDn", "a page of hosts", "page"),
     ("Space", "", "page down"),
@@ -1307,6 +1321,7 @@ const HELP_KEYS: [(&str, &str, &str); 13] = [
     ("f", "only hosts with problems", ""),
     ("s", "sort: severity, expiry", ""),
     ("?", "this help", "same"),
+    ("n / p", "", "next / previous host"),
     ("q, Ctrl+C", "quit", "quit"),
 ];
 
@@ -2108,6 +2123,34 @@ mod tests {
             &["host.example"],
         );
         assert_eq!(host_row(&app, 0, 34).to_string(), "✓ host.example");
+    }
+
+    #[test]
+    fn test_explorer_says_where_the_host_is_and_offers_the_next() {
+        let names = ["a.example", "b.example", "c.example"];
+        let outcomes = (0..3)
+            .map(|i| (i, HostOutcome::Checked(Box::new(make_test_tls()))))
+            .collect();
+        let mut app = app_with(outcomes, &names);
+        app.select_next();
+        app.open_detail();
+        let screen = render_sized(&app, 100, 24);
+        assert!(screen.contains("b.example — certificate · 2/3"), "{screen}");
+        assert!(screen.contains("n/p host"), "{screen}");
+        // At 80 columns too, with both on-demand checks offered.
+        let footer = footer_row(&app, 80, 24);
+        assert!(footer.contains("n/p host"), "{footer}");
+        assert!(footer.contains("r revocation · c CT"), "{footer}");
+
+        // A single host: nowhere to go, so neither is shown.
+        let mut alone = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(make_test_tls())))],
+            &["only.example"],
+        );
+        alone.open_detail();
+        let screen = render_sized(&alone, 100, 24);
+        assert!(screen.contains("only.example — certificate ─"), "{screen}");
+        assert!(!screen.contains("n/p"), "{screen}");
     }
 
     #[test]
