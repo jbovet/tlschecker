@@ -962,18 +962,32 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
             }
             lines.push(Line::from(headline));
 
+            // What to act on first, before the facts behind it.
+            let findings = app.assessment_of(tls).findings;
+            if !findings.is_empty() {
+                lines.push(section(&format!("Findings ({})", findings.len())));
+                for finding in &findings {
+                    lines.push(finding_line(finding, "  "));
+                }
+            }
+
+            let subject = &cert.subject;
             lines.push(section("Subject"));
-            lines.push(kv("Common Name", cert.subject.common_name.clone()));
-            lines.push(kv("Organization", cert.subject.organization.clone()));
-            lines.push(kv("Org. Unit", cert.subject.organization_unit.clone()));
-            lines.push(kv("Locality", cert.subject.locality.clone()));
-            lines.push(kv("State/Province", cert.subject.state_or_province.clone()));
-            lines.push(kv("Country", cert.subject.country_or_region.clone()));
+            lines.push(common_name_line(&subject.common_name));
+            lines.extend(name_attributes([
+                ("Organization", &subject.organization),
+                ("Org. Unit", &subject.organization_unit),
+                ("Locality", &subject.locality),
+                ("State/Province", &subject.state_or_province),
+                ("Country", &subject.country_or_region),
+            ]));
 
             lines.push(section("Issuer"));
-            lines.push(kv("Common Name", cert.issued.common_name.clone()));
-            lines.push(kv("Organization", cert.issued.organization.clone()));
-            lines.push(kv("Country", cert.issued.country_or_region.clone()));
+            lines.push(common_name_line(&cert.issued.common_name));
+            lines.extend(name_attributes([
+                ("Organization", &cert.issued.organization),
+                ("Country", &cert.issued.country_or_region),
+            ]));
 
             lines.push(section("Validity"));
             lines.push(kv("Not Before", cert.valid_from.clone()));
@@ -1207,17 +1221,36 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                     }
                 }
             }
-
-            let findings = app.assessment_of(tls).findings;
-            if !findings.is_empty() {
-                lines.push(section(&format!("Findings ({})", findings.len())));
-                for finding in &findings {
-                    lines.push(finding_line(finding, "  "));
-                }
-            }
         }
     }
     lines
+}
+
+/// The library's placeholder for a name attribute the certificate lacks
+/// (the JSON output maps it to `null`).
+const ABSENT: &str = "None";
+
+/// A name's Common Name, always shown: one that is absent (a certificate
+/// named by its SANs only) says so.
+fn common_name_line(value: &str) -> Line<'static> {
+    if value == ABSENT {
+        Line::from(vec![
+            Span::styled(format!("  {:<22}", "Common Name"), DIM),
+            Span::styled("(none)", DIM),
+        ])
+    } else {
+        kv("Common Name", value)
+    }
+}
+
+/// The attributes of a name the certificate has, one line each; absent
+/// ones are left out rather than listed as `None`.
+fn name_attributes<const N: usize>(attributes: [(&str, &String); N]) -> Vec<Line<'static>> {
+    attributes
+        .into_iter()
+        .filter(|(_, value)| value.as_str() != ABSENT)
+        .map(|(key, value)| kv(key, value.clone()))
+        .collect()
 }
 
 /// Number of rows in the explorer's content, wrapped to the content width
@@ -2151,6 +2184,81 @@ mod tests {
         let screen = render_sized(&alone, 100, 24);
         assert!(screen.contains("only.example — certificate ─"), "{screen}");
         assert!(!screen.contains("n/p"), "{screen}");
+    }
+
+    /// The explorer's report for `tls`, one string per logical line.
+    fn explorer_text(tls: TLS) -> Vec<String> {
+        let mut app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(tls)))],
+            &["x.example"],
+        );
+        app.open_detail();
+        detail_lines(&app).iter().map(|l| l.to_string()).collect()
+    }
+
+    #[test]
+    fn test_explorer_puts_the_findings_first() {
+        let mut tls = make_test_tls();
+        tls.certificate.is_self_signed = true;
+        let lines = explorer_text(tls);
+        let at = |prefix: &str| {
+            lines
+                .iter()
+                .position(|l| l.starts_with(prefix))
+                .unwrap_or_else(|| panic!("no {prefix:?} in {lines:#?}"))
+        };
+        // Right under the verdict, before every fact.
+        assert_eq!(at("── Findings (1)"), 1, "{lines:#?}");
+        assert_eq!(at("  ⚠ SELF-SIGNED"), 2);
+        assert!(at("── Subject") > at("  ⚠ SELF-SIGNED"));
+        assert_eq!(lines.iter().filter(|l| l.contains("Findings")).count(), 1);
+
+        // No findings, no empty section.
+        let healthy = explorer_text(make_test_tls());
+        assert!(
+            !healthy.iter().any(|l| l.contains("Findings")),
+            "{healthy:#?}"
+        );
+        assert!(healthy[1].starts_with("── Subject"), "{healthy:#?}");
+    }
+
+    #[test]
+    fn test_explorer_leaves_out_absent_name_attributes() {
+        let mut tls = make_test_tls();
+        let subject = &mut tls.certificate.subject;
+        subject.common_name = "None".to_string();
+        subject.organization_unit = "None".to_string();
+        subject.locality = "None".to_string();
+        let organization = subject.organization.clone();
+        tls.certificate.issued.country_or_region = "None".to_string();
+        let lines = explorer_text(tls);
+        let section = |title: &str| -> Vec<String> {
+            let start = lines.iter().position(|l| l.starts_with(title)).unwrap() + 1;
+            lines[start..]
+                .iter()
+                .take_while(|l| !l.starts_with("──"))
+                .cloned()
+                .collect()
+        };
+
+        let subject = section("── Subject");
+        // A certificate named by its SANs only says so.
+        assert_eq!(subject[0], format!("  {:<22}(none)", "Common Name"));
+        assert!(
+            subject.iter().any(|l| l.contains(&organization)),
+            "{subject:#?}"
+        );
+        for absent in ["Org. Unit", "Locality"] {
+            assert!(!subject.iter().any(|l| l.contains(absent)), "{subject:#?}");
+        }
+        assert!(!lines.iter().any(|l| l.ends_with("None")), "{lines:#?}");
+
+        let issuer = section("── Issuer");
+        assert!(!issuer.iter().any(|l| l.contains("Country")), "{issuer:#?}");
+        assert!(
+            issuer.iter().any(|l| l.contains("Organization")),
+            "{issuer:#?}"
+        );
     }
 
     #[test]

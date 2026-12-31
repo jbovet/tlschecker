@@ -217,8 +217,9 @@ the list changes: the exit status, JSON and exports are unaffected.
   output, marked by severity (`✗` critical, `⚠` warning, `·` info) and
   `(allowed)` when accepted with `--allow`.
 
-**Certificate explorer.** Press `Enter` on a host for the full report: subject
-and issuer, validity, **Trust & Revocation** (self-signed, trust, revocation
+**Certificate explorer.** Press `Enter` on a host for the full report: its
+findings first, then subject and issuer (only the name attributes the
+certificate has), validity, **Trust & Revocation** (self-signed, trust, revocation
 and CT, with each failed OCSP responder / CRL distribution point on its own
 `↳` line), certificate details (serial, fingerprints, key identifiers,
 validation level, key usage, basic constraints), issuer and revocation URLs,
