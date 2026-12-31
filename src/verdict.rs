@@ -1186,6 +1186,7 @@ mod tests {
                     tested: true,
                     supported: true,
                     ciphers: ciphers.iter().map(|c| c.to_string()).collect(),
+                    ciphers_complete: true,
                     key_exchanges: None,
                     key_exchanges_complete: false,
                 }],

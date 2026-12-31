@@ -447,6 +447,11 @@ in input order — including hosts that could not be checked:
 - **`scan.timed_out`** (`--scan`) is `true` when the scan reached its 5-minute
   limit: what it lists is accepted, but some may be missing, and a version it
   did not get to has `tested: false`.
+- **`scan.protocols[].ciphers_complete`** (`--scan`) says whether `ciphers` is
+  the whole list for the suites the scan offers: `true` when the server
+  refused the rest, `false` when a probe got no answer (even after one retry)
+  or the server refused a ClientHello built by tlschecker even with a suite it
+  takes, so a suite may be missing; `null` when the version is not supported.
 - **`scan.protocols[].key_exchanges`** (`--scan`) lists the key exchanges the
   server accepted at that version, as objects of the same shape; `null` when
   they were not enumerated (only TLS 1.2 and 1.3 are, when supported).
@@ -702,7 +707,9 @@ Supported Key Exchanges:
 
 The key exchanges are every group the server takes at TLS 1.3 (post-quantum, elliptic-curve and finite-field), and at TLS 1.2 every elliptic curve (including the legacy ones under 224 bits), then DHE with the size of the server's group and RSA key transport. Each group is found by offering all of them, noting the one the server picks and offering the rest again, so the cost is one handshake per accepted group, plus one. DHE is probed offering no finite-field group, as an older client would, so a server that negotiates `ffdhe2048` with modern clients still shows the group it gives the rest. A TLS 1.2 server with only an ECDSA certificate needs its certificate's curve kept on offer; if it also imposes its own curve order, its TLS 1.2 list can be incomplete. A group the linked OpenSSL cannot offer is never listed, and listing needs OpenSSL 3.2 or later (the vendored build is 3.6).
 
-Because this performs many short handshakes (one per version/cipher), it is slower than a normal check. Results are included in `text`, `json` and the dashboard's explorer.
+The cipher suites are found the same way, among every suite the linked OpenSSL has, and the CAMELLIA, SEED and IDEA ones, except those that need a pre-shared key or a password. Those that need an ECDSA certificate are offered apart, because a server may choose its certificate before the suite. Weak suites (every RC4, 3DES, DES, EXPORT, NULL and anonymous suite OpenSSL has or had, except those that need a pre-shared key, a password or Kerberos) are offered in a ClientHello tlschecker builds itself, because the vendored OpenSSL is built without RC4 and 3DES, and no OpenSSL since 1.1.0 has DES or the EXPORT suites; the server's ServerHello says which suite it takes, so that handshake is never finished. A version counts as supported once the server chooses a suite at it, also when it takes only weak ones, or then ends the handshake because it wants a client certificate. The weak suites go last, NULL, anonymous and EXPORT ones after the rest, because a firewall may block whoever offers them; if one of those offers is met with silence, no more are made and the list is marked as possibly incomplete. A probe that gets no answer is tried once more; if it still gets none, or the server refuses the ClientHello built here even with a suite it takes, the version reads `supported (the cipher list may be incomplete)` (`ciphers_complete: false` in JSON, and a warning on stderr): the suites listed are accepted, but others may be too.
+
+Because this performs many short handshakes, it is slower than a normal check. Results are included in `text`, `json` and the dashboard's explorer.
 
 A scan stops after 5 minutes, so a server that stalls every connection cannot hold up the run. What it found until then is still reported and graded, marked `(may be incomplete: the scan ran out of time)` (`scan.timed_out` in JSON); versions it did not get to read `not tested`, not `not supported`.
 

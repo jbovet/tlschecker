@@ -782,7 +782,14 @@ impl Formatter for TextFormat {
                     if !proto.tested {
                         writeln!(output, "  {}: not tested{untested}", proto.version).unwrap();
                     } else if proto.supported {
-                        writeln!(output, "  {}: supported", proto.version).unwrap();
+                        // A probe got no answer: what is listed is accepted,
+                        // but the list may be missing some.
+                        let partial = if proto.ciphers_complete {
+                            ""
+                        } else {
+                            " (the cipher list may be incomplete)"
+                        };
+                        writeln!(output, "  {}: supported{partial}", proto.version).unwrap();
                         for cipher in &proto.ciphers {
                             writeln!(output, "    - {}", cipher).unwrap();
                         }
@@ -3297,6 +3304,7 @@ pub(crate) mod tests {
                     tested: true,
                     supported: true,
                     ciphers: vec!["TLS_AES_256_GCM_SHA384".to_string()],
+                    ciphers_complete: true,
                     key_exchanges: None,
                     key_exchanges_complete: false,
                 },
@@ -3305,6 +3313,7 @@ pub(crate) mod tests {
                     tested: true,
                     supported: false,
                     ciphers: vec![],
+                    ciphers_complete: false,
                     key_exchanges: None,
                     key_exchanges_complete: false,
                 },
@@ -3313,6 +3322,7 @@ pub(crate) mod tests {
                     tested: false,
                     supported: false,
                     ciphers: vec![],
+                    ciphers_complete: false,
                     key_exchanges: None,
                     key_exchanges_complete: false,
                 },
@@ -3339,6 +3349,7 @@ pub(crate) mod tests {
                 tested: false,
                 supported: false,
                 ciphers: vec![],
+                ciphers_complete: false,
                 key_exchanges: None,
                 key_exchanges_complete: false,
             }],
@@ -3370,6 +3381,7 @@ pub(crate) mod tests {
             tested: true,
             supported: true,
             ciphers: vec![],
+            ciphers_complete: true,
             key_exchanges,
             key_exchanges_complete: true,
         };
@@ -3456,6 +3468,47 @@ pub(crate) mod tests {
         );
     }
 
+    /// A cipher list that may be missing suites says so, in text and JSON;
+    /// JSON has `null` for a version that is not supported.
+    #[test]
+    fn test_an_incomplete_cipher_list_says_so() {
+        use tlschecker::probe::{ProtoVersion, ProtocolSupport, TlsScan};
+        let protocol = |version, supported, ciphers_complete| ProtocolSupport {
+            version,
+            tested: true,
+            supported,
+            ciphers: if supported {
+                vec!["DES-CBC3-SHA".to_string()]
+            } else {
+                vec![]
+            },
+            ciphers_complete,
+            key_exchanges: None,
+            key_exchanges_complete: false,
+        };
+        let mut tls_entry = make_test_tls();
+        tls_entry.scan = Some(TlsScan {
+            timed_out: false,
+            protocols: vec![
+                protocol(ProtoVersion::Tls1_0, false, false),
+                protocol(ProtoVersion::Tls1_1, true, true),
+                protocol(ProtoVersion::Tls1_2, true, false),
+            ],
+        });
+        let reports = reports(vec![tls_entry]);
+        let text = TextFormat.format(&reports);
+        assert!(
+            text.contains("  TLSv1.2: supported (the cipher list may be incomplete)\n"),
+            "{text}"
+        );
+        assert!(text.contains("  TLSv1.1: supported\n"), "{text}");
+        let v: serde_json::Value = serde_json::from_str(&JsonFormat.format(&reports)).unwrap();
+        let protocols = &v["results"][0]["scan"]["protocols"];
+        assert!(protocols[0]["ciphers_complete"].is_null());
+        assert_eq!(protocols[1]["ciphers_complete"], true);
+        assert_eq!(protocols[2]["ciphers_complete"], false);
+    }
+
     #[test]
     fn test_json_format_includes_scan_when_present() {
         let mut tls_entry = make_test_tls();
@@ -3466,6 +3519,7 @@ pub(crate) mod tests {
                 tested: true,
                 supported: true,
                 ciphers: vec!["ECDHE-RSA-AES256-GCM-SHA384".to_string()],
+                ciphers_complete: true,
                 key_exchanges: None,
                 key_exchanges_complete: false,
             }],

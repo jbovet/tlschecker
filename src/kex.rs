@@ -516,6 +516,12 @@ pub(crate) mod tests {
     #[cfg(ossl350)]
     pub(crate) fn server_identity() -> (X509, PKey<Private>) {
         let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        (self_signed(&key, MessageDigest::sha256()), key)
+    }
+
+    /// A self-signed certificate for `key`.
+    #[cfg(ossl350)]
+    pub(crate) fn self_signed(key: &PKey<Private>, digest: MessageDigest) -> X509 {
         let mut name = X509NameBuilder::new().unwrap();
         name.append_entry_by_text("CN", "kex test").unwrap();
         let name = name.build();
@@ -525,15 +531,15 @@ pub(crate) mod tests {
         builder.set_serial_number(&serial).unwrap();
         builder.set_subject_name(&name).unwrap();
         builder.set_issuer_name(&name).unwrap();
-        builder.set_pubkey(&key).unwrap();
+        builder.set_pubkey(key).unwrap();
         builder
             .set_not_before(&Asn1Time::days_from_now(0).unwrap())
             .unwrap();
         builder
             .set_not_after(&Asn1Time::days_from_now(30).unwrap())
             .unwrap();
-        builder.sign(&key, MessageDigest::sha256()).unwrap();
-        (builder.build(), key)
+        builder.sign(key, digest).unwrap();
+        builder.build()
     }
 
     /// Handshakes the crate's own client (`legacy` as in its retry) with a

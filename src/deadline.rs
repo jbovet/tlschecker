@@ -220,7 +220,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(scan.protocols.iter().all(|p| !p.supported));
-        // Five probes: one per version, and TLS 1.3 once more.
+        // Eleven probes: one per version, TLS 1.3 once more, and the weak
+        // suites twice at each version below it.
         assert!(
             start.elapsed() < Duration::from_millis(2500),
             "took {:?}",
