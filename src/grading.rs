@@ -122,7 +122,10 @@ fn score_key_exchange(cipher_name: &str, kex: Option<&KeyExchange>) -> (u8, Stri
             ),
             KexMethod::Ecdhe => (100, format!("{} - Forward secrecy", kex.label())),
             KexMethod::Dhe => (80, format!("{} - Forward secrecy", kex.label())),
-            KexMethod::Rsa => (30, "RSA key exchange - No forward secrecy".into()),
+            KexMethod::Rsa => (
+                30,
+                "RSA key exchange - No forward secrecy; caps the grade at C".into(),
+            ),
         };
     }
     if cipher_name.contains("ECDHE") || cipher_name.starts_with("TLS_") {
@@ -263,6 +266,8 @@ const CAP_TRUST_OR_WEAKNESS: u8 = 69; // C max
 ///   an obsolete protocol (SSLv3/TLS 1.0, via `--scan`): score capped at 69 (C max)
 /// - Weak key exchange (DHE < 2048 bits, ECDHE < 224 bits), negotiated or
 ///   accepted (`--scan`): score capped at 69 (C max)
+/// - Negotiated RSA key exchange (#313): score capped at 69 (C max); one the
+///   server only accepts is not capped
 /// - Weak key in the leaf or an intermediate (RSA < 2048 bits, EC < 224
 ///   bits, any DSA): score capped at 69 (C max). The key-size category already scores
 ///   the leaf low, but at 15% weight that alone leaves a 1024-bit RSA leaf on
@@ -353,6 +358,17 @@ pub fn calculate_grade(input: &GradingInput) -> TLSGrade {
             .key_exchange
             .as_ref()
             .is_some_and(|k| k.weakness().is_some())
+    {
+        composite = composite.min(CAP_TRUST_OR_WEAKNESS);
+    }
+    // Negotiated RSA key exchange (#313): what clients get has no forward
+    // secrecy. A server that only accepts it is not capped: modern clients
+    // get forward secrecy from it, and the `rsa-key-exchange` finding says
+    // what to change.
+    if input
+        .key_exchange
+        .as_ref()
+        .is_some_and(|k| k.method == KexMethod::Rsa)
     {
         composite = composite.min(CAP_TRUST_OR_WEAKNESS);
     }
@@ -728,6 +744,35 @@ mod tests {
         let weak = calculate_grade(&dhe(1024));
         assert_eq!(weak.score, 69);
         assert_eq!(weak.grade, "C");
+    }
+
+    /// #313: negotiated RSA key exchange caps the grade at C, and the
+    /// category says so.
+    #[test]
+    fn test_rsa_key_exchange_caps_at_c() {
+        let with = |kex: Option<KeyExchange>| {
+            calculate_grade(&make_input(|i| {
+                i.protocol_version = "TLSv1.2".into();
+                i.cipher_name = "AES256-GCM-SHA384".into();
+                i.key_exchange = kex;
+            }))
+        };
+        let rsa = with(Some(kex(KexMethod::Rsa, None, None)));
+        assert_eq!(rsa.score, 69, "{rsa:?}");
+        assert_eq!(rsa.grade, "C");
+        let reason = &rsa
+            .categories
+            .iter()
+            .find(|c| c.category == "Key Exchange")
+            .unwrap()
+            .reason;
+        assert_eq!(
+            reason,
+            "RSA key exchange - No forward secrecy; caps the grade at C"
+        );
+        // Only an identified one: the suite name alone does not cap.
+        let unknown = with(None);
+        assert!(unknown.score > 69, "{unknown:?}");
     }
 
     // ── score_cipher_bits edge cases ─────────────────────────────────

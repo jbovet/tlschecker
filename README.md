@@ -287,6 +287,7 @@ there are none):
 | Obsolete protocol negotiated, or supported (`--scan`) | `weak-protocol` | Warning | `WEAK PROTOCOL` | yes |
 | Weak cipher negotiated, or accepted (`--scan`) | `weak-cipher` | Warning | `WEAK CIPHER` | yes |
 | Weak key exchange negotiated, or accepted (`--scan`) (DHE < 2048 bits or not a safe prime, ECDHE < 224 bits) | `weak-key-exchange` | Warning | `WEAK KEY EXCHANGE` | yes |
+| RSA key exchange negotiated, or accepted (`--scan`) | `rsa-key-exchange` | Warning | `RSA KEY EXCHANGE` | yes |
 | Issuance best-practice violation | `misissuance` | Warning | `MISISSUANCE` | yes |
 | Not in public CT logs (`--ct-check`) | `not-in-ct` | Info | `NOT IN CT LOG` | yes |
 | Key exchange not post-quantum (`--pq-check`) | `classical-key-exchange` | Info (Warning with `--require-pq`) | `NOT POST-QUANTUM` | yes |
@@ -887,12 +888,13 @@ In addition to revocation and grading, tlschecker surfaces certificate problems 
 - **Weak protocol** (Warning) — the connection negotiated an obsolete (SSLv3) or deprecated (TLS 1.0/1.1) protocol version, or, with `--scan`, the server still supports one
 - **Weak cipher** (Warning) — the connection negotiated a weak cipher suite (RC4, DES/3DES, NULL, EXPORT, anonymous, ...), or, with `--scan`, the server accepts one
 - **Weak key exchange** (Warning) — the connection negotiated a DHE group under 2048 bits (Logjam-era parameters) or whose modulus is not a safe prime (RFC 5114 and other FIPS 186-type parameters), or an elliptic curve under 224 bits, or, with `--scan`, the server accepts one; caps the grade at C
+- **RSA key exchange** (Warning) — the connection negotiated RSA key exchange (TLS 1.2 `TLS_RSA_*` suites such as `AES128-GCM-SHA256`), or, with `--scan`, the server accepts it: no forward secrecy, and RSAES-PKCS1-v1_5 key transport, which NIST disallows and RFC 9325 says not to negotiate. Negotiated, it caps the grade at C; merely accepted, it does not, since modern clients get forward secrecy from such a server
 - **Misissuance** (Warning) — the leaf deviates from issuance best practice (see *Certificate Metadata*)
 - **Not in CT log** (Info, `--ct-check`) — the presented certificate was not found in any public Certificate Transparency log
 - **Not post-quantum** (Info, `--pq-check`; Warning with `--require-pq`) — the negotiated key exchange is classical (see *Post-quantum key exchange*)
 - **Quantum-vulnerable key** (Info, `--crypto-transition`) — the certificate or an intermediate has a key a quantum computer could break, with NIST's transition dates (see *Quantum-vulnerable certificate keys*)
 
-A hostname mismatch, an untrusted chain, an invalid chain signature, a weak key, a weak key exchange (scanned or negotiated), support for an obsolete protocol (SSLv3/TLS 1.0), or acceptance of a weak cipher (scanned or negotiated) each cap the TLS grade at C, the same as a self-signed certificate.
+A hostname mismatch, an untrusted chain, an invalid chain signature, a weak key, a weak key exchange (scanned or negotiated), a negotiated RSA key exchange, support for an obsolete protocol (SSLv3/TLS 1.0), or acceptance of a weak cipher (scanned or negotiated) each cap the TLS grade at C, the same as a self-signed certificate.
 
 ### Troubleshooting Connection Issues
 

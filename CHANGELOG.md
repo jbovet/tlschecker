@@ -8,6 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- RSA key exchange is an `rsa-key-exchange` finding (Warning), negotiated or,
+  with `--scan`, accepted: TLS 1.2 `TLS_RSA_*` suites have no forward secrecy
+  and use RSAES-PKCS1-v1_5 key transport, which NIST disallows and RFC 9325
+  says not to negotiate. Such a host used to be Healthy. Negotiated, it also
+  caps the grade at C (a server with a trusted certificate was a B); a server
+  that only accepts it keeps its grade (#313).
 - `--crypto-transition` lists the leaf's and the intermediates' keys a quantum
   computer could break as informational `quantum-vulnerable-key` findings,
   with the status NIST's Cryptographic Algorithm Transitions page (December

@@ -178,6 +178,10 @@ pub enum SecurityWarning {
     /// [`TLS::apply_crypto_transition`]). Informational: does not affect the
     /// grade.
     QuantumVulnerableKey(String),
+    /// The connection negotiated, or with `--scan` the server accepts, RSA
+    /// key exchange: no forward secrecy, and RSAES-PKCS1-v1_5 key transport,
+    /// which NIST disallows (#313). Negotiated, it caps the grade at C.
+    RsaKeyExchange(String),
 }
 
 impl SecurityWarning {
@@ -205,7 +209,8 @@ impl SecurityWarning {
             | SecurityWarning::WeakKey(msg)
             | SecurityWarning::WeakKeyExchange(msg)
             | SecurityWarning::ClassicalKeyExchange(msg)
-            | SecurityWarning::QuantumVulnerableKey(msg) => msg,
+            | SecurityWarning::QuantumVulnerableKey(msg)
+            | SecurityWarning::RsaKeyExchange(msg) => msg,
         }
     }
 }
@@ -1600,6 +1605,17 @@ fn analyze_negotiated(cipher: &Cipher) -> Vec<SecurityWarning> {
             "Connection negotiated a weak key exchange: {reason}"
         )));
     }
+    if cipher
+        .key_exchange
+        .as_ref()
+        .is_some_and(|k| k.method == kex::KexMethod::Rsa)
+    {
+        warnings.push(SecurityWarning::RsaKeyExchange(
+            "Connection negotiated RSA key exchange: no forward secrecy, and \
+             RSAES-PKCS1-v1_5 key transport, which NIST disallows"
+                .to_string(),
+        ));
+    }
     warnings
 }
 
@@ -1669,6 +1685,15 @@ pub fn analyze_scan(scan: &probe::TlsScan) -> Vec<SecurityWarning> {
         }
     }
     warnings.extend(weak_kex.into_iter().map(SecurityWarning::WeakKeyExchange));
+
+    // Once, whatever the versions: what to change is the same.
+    if scan.accepts_rsa_key_exchange() {
+        warnings.push(SecurityWarning::RsaKeyExchange(
+            "Server accepts RSA key exchange: no forward secrecy for the clients that use \
+             it, and RSAES-PKCS1-v1_5 key transport, which NIST disallows"
+                .to_string(),
+        ));
+    }
 
     warnings
 }
@@ -9421,6 +9446,83 @@ mod tests {
         let mut scan = kex_scan(vec![kex(Dhe, None, Some(1024))], vec![]);
         scan.protocols[0].supported = false;
         assert!(super::analyze_scan(&scan).is_empty());
+    }
+
+    /// #313: RSA key exchange, negotiated or accepted.
+    #[test]
+    fn test_rsa_key_exchange_is_a_finding() {
+        use crate::kex::KexMethod::{Ecdhe, Rsa};
+
+        let rsa_findings = |warnings: Vec<SecurityWarning>| -> Vec<String> {
+            warnings
+                .iter()
+                .filter(|w| matches!(w, SecurityWarning::RsaKeyExchange(_)))
+                .map(|w| w.message().to_string())
+                .collect()
+        };
+        let mut cipher = negotiated_cipher("TLSv1.2", "AES128-GCM-SHA256");
+        cipher.key_exchange = Some(kex(Rsa, None, None));
+        assert_eq!(
+            rsa_findings(super::analyze_negotiated(&cipher)),
+            [
+                "Connection negotiated RSA key exchange: no forward secrecy, and \
+              RSAES-PKCS1-v1_5 key transport, which NIST disallows"
+            ]
+        );
+        cipher.key_exchange = Some(kex(Ecdhe, Some("x25519"), Some(253)));
+        assert!(rsa_findings(super::analyze_negotiated(&cipher)).is_empty());
+        // Unidentified: not a finding, even with an RSA-looking suite name.
+        cipher.key_exchange = None;
+        assert!(rsa_findings(super::analyze_negotiated(&cipher)).is_empty());
+
+        let scan = kex_scan(
+            vec![kex(Ecdhe, Some("x25519"), Some(253)), kex(Rsa, None, None)],
+            vec![],
+        );
+        assert_eq!(
+            rsa_findings(super::analyze_scan(&scan)),
+            [
+                "Server accepts RSA key exchange: no forward secrecy for the clients that use \
+              it, and RSAES-PKCS1-v1_5 key transport, which NIST disallows"
+            ]
+        );
+        let scan = kex_scan(vec![kex(Ecdhe, Some("x25519"), Some(253))], vec![]);
+        assert!(rsa_findings(super::analyze_scan(&scan)).is_empty());
+
+        // At a version whose key exchanges are not listed, the suites tell.
+        let mut scan = kex_scan(vec![kex(Ecdhe, Some("x25519"), Some(253))], vec![]);
+        let mut tls10 = scan.protocols[0].clone();
+        tls10.version = crate::probe::ProtoVersion::Tls1_0;
+        tls10.key_exchanges = None;
+        tls10.ciphers = vec!["ECDHE-RSA-AES128-SHA".to_string()];
+        scan.protocols.push(tls10.clone());
+        assert!(rsa_findings(super::analyze_scan(&scan)).is_empty());
+        tls10.ciphers.push("AES128-SHA".to_string());
+        scan.protocols.push(tls10);
+        assert_eq!(rsa_findings(super::analyze_scan(&scan)).len(), 1);
+    }
+
+    /// #313: a server that only accepts RSA key exchange keeps its grade; the
+    /// finding is what says so.
+    #[test]
+    fn test_scan_rsa_key_exchange_does_not_cap_the_grade() {
+        let mut tls = make_test_tls_with_grade();
+        assert_eq!(tls.grade.as_ref().unwrap().grade, "A+");
+        tls.apply_scan(kex_scan(
+            vec![kex(crate::kex::KexMethod::Rsa, None, None)],
+            vec![],
+        ));
+        assert_eq!(tls.grade.as_ref().unwrap().grade, "A+");
+        assert!(tls
+            .certificate
+            .security_warnings
+            .iter()
+            .any(|w| matches!(w, SecurityWarning::RsaKeyExchange(_))));
+        assert_eq!(
+            tls.assess(&crate::verdict::VerdictPolicy::default())
+                .verdict,
+            crate::verdict::Verdict::Warning
+        );
     }
 
     #[test]
