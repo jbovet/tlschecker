@@ -8,8 +8,10 @@
 // The binary needs the default `tui` feature (`[[bin]] required-features`).
 #![cfg(feature = "tui")]
 
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openssl::asn1::Asn1Time;
@@ -1158,4 +1160,135 @@ fn test_a_revoked_intermediate_fails_the_run() {
     let chain = &json["results"][0]["certificate"]["chain"];
     assert_eq!(chain[1]["revocation"]["status"], "good", "{chain}");
     assert_exit(&check(&[&chain_host(true)]), 0);
+}
+
+// ── Push Gateway credentials (#272) ─────────────────────────────────────
+
+/// A Push Gateway that answers every push with 401 and sends the request's
+/// `Authorization` header (empty without one) to the returned receiver.
+fn spawn_locked_gateway() -> (u16, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sender, seen) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let (mut authorization, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap_or_default();
+                match name.to_ascii_lowercase().as_str() {
+                    "authorization" => authorization = value.trim().to_string(),
+                    "content-length" => length = value.trim().parse().unwrap(),
+                    _ => {}
+                }
+            }
+            let _ = reader.read_exact(&mut vec![0; length]);
+            let _ = reader.get_mut().write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = sender.send(authorization);
+        }
+    });
+    (port, seen)
+}
+
+/// Runs a check of a valid host that pushes to `address`, with `env` set.
+fn push_to(address: &str, env: &[(&str, &str)]) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    Command::new(env!("CARGO_BIN_EXE_tlschecker"))
+        .args(CHECK_FLAGS)
+        .args(["--prometheus", "--prometheus-address", address, "-v"])
+        .arg(valid_host())
+        .current_dir(dir.path())
+        .env_remove("TLSCHECKER_PROMETHEUS_USERNAME")
+        .env_remove("TLSCHECKER_PROMETHEUS_PASSWORD")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run tlschecker")
+}
+
+/// The gateway gets the credentials, from the address or the environment, and
+/// the error it answers with is reported without them.
+#[test]
+fn test_a_failed_push_does_not_log_the_credentials() {
+    // `user:s3cret` and `ci:t0ken` in base64.
+    let (from_address, from_env) = ("Basic dXNlcjpzM2NyZXQ=", "Basic Y2k6dDBrZW4=");
+    let env = [
+        ("TLSCHECKER_PROMETHEUS_USERNAME", "ci"),
+        ("TLSCHECKER_PROMETHEUS_PASSWORD", "t0ken"),
+    ];
+    for (userinfo, env, expected) in [
+        ("user:s3cret@", &[][..], from_address),
+        ("", &env[..], from_env),
+        ("user:s3cret@", &env[..], from_env),
+        ("", &[], ""),
+    ] {
+        let (port, seen) = spawn_locked_gateway();
+        let out = push_to(&format!("http://{userinfo}127.0.0.1:{port}"), env);
+        assert_eq!(seen.recv().unwrap(), expected);
+        let err = stderr(&out);
+        assert!(err.contains("401 Unauthorized"), "{err}");
+        assert!(err.contains(&format!("127.0.0.1:{port}")), "{err}");
+        for secret in ["user", "s3cret", "t0ken", "Basic"] {
+            assert!(
+                !err.contains(secret) && !stdout(&out).contains(secret),
+                "{err}"
+            );
+        }
+        assert_exit(&out, 0);
+    }
+}
+
+/// An address that cannot be used is reported once, without quoting it, and
+/// leaves the run and its exit code alone.
+#[test]
+fn test_an_unusable_gateway_address_is_a_warning() {
+    let out = push_to("http://user:s3#cret@127.0.0.1:9091", &[]);
+    let err = stderr(&out);
+    assert!(err.contains("No metrics were pushed"), "{err}");
+    assert!(!err.contains("s3") && !err.contains("cret"), "{err}");
+    assert_exit(&out, 0);
+}
+
+/// Nor are they printed when the gateway's address is given to `--prometheus`,
+/// which takes no value: after a space it is a host, after `=` a usage error.
+#[test]
+fn test_a_gateway_address_after_prometheus_does_not_print_the_credentials() {
+    let address = "http://user:s3cret@127.0.0.1:1";
+    let as_host = check(&["-v", "--prometheus", address]);
+    assert!(stderr(&as_host).contains("http://127.0.0.1:1"));
+    assert_exit(&as_host, 3);
+    let as_value = check(&[&format!("--prometheus={address}"), "example.com"]);
+    assert!(stderr(&as_value).contains("--prometheus"));
+    assert_exit(&as_value, 2);
+    // This one's own parser quotes the value too, or the piece before a comma.
+    let as_finding = check(&[&format!("--allow={address}"), "example.com"]);
+    assert!(stderr(&as_finding).contains("--allow"));
+    assert_exit(&as_finding, 2);
+    let as_findings = check(&["--allow", "http://user:s3cret,x@127.0.0.1:1", "example.com"]);
+    assert_exit(&as_findings, 2);
+    let as_file = check(&["--hosts-file", address]);
+    assert!(stderr(&as_file).contains("cannot read hosts file"));
+    assert_exit(&as_file, 2);
+    // Nothing says which part of this one is the host.
+    let ambiguous = check(&["-v", "http://user:12/s3cret@127.0.0.1:1"]);
+    assert!(!stderr(&ambiguous).contains("user"));
+    assert_exit(&ambiguous, 3);
+    for out in [
+        as_host,
+        as_value,
+        as_finding,
+        as_findings,
+        as_file,
+        ambiguous,
+    ] {
+        for text in [stdout(&out), stderr(&out)] {
+            assert!(!text.contains("s3cret"), "{text}");
+        }
+    }
 }

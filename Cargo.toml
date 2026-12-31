@@ -36,6 +36,9 @@ url = "2.5.8"
 # Already in the dependency tree via `url`; used directly for IDN -> A-label
 # (punycode) hostname conversion.
 idna = "1.1.0"
+# Also already there via `url`; decodes the credentials in the Push Gateway's
+# address.
+percent-encoding = "2.3.2"
 reqwest = { version = "0.13.5", features = ["blocking", "json"] }
 # Already in the dependency tree via `reqwest`; used directly to control the
 # timing of OCSP and CRL downloads.

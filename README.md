@@ -610,6 +610,20 @@ A `tlschecker_revocation_status` metric is exported with the following values:
 - 2 = Unknown
 - 3 = Revoked
 
+##### Credentials
+
+If the Push Gateway is behind basic authentication, pass the credentials in the environment:
+
+```sh
+export TLSCHECKER_PROMETHEUS_USERNAME=ci
+export TLSCHECKER_PROMETHEUS_PASSWORD=…
+tlschecker --prometheus --prometheus-address https://push.example.com example.com
+```
+
+They can also be part of the address (`https://ci:…@push.example.com`), with special characters percent-encoded, but then anyone who can list the machine's processes can read them. A variable that is set takes the place of what the address has. tlschecker leaves both out of its messages.
+
+They are sent to whatever address is configured, and a `tlschecker.toml` in the current directory can configure it: do not export them where you run tlschecker inside directories you do not trust.
+
 ##### Metric labels and the push grouping key
 
 Every pushed series carries only stable identity labels in the push **grouping key**: `job="tlschecker"` and `instance="<host>"` (`"<host>:<port>"` when the port is not 443, so two ports of one host never overwrite each other). This is deliberate — a `push_metrics` `PUT` replaces the series under its exact grouping key, so putting volatile values (grade, cipher, expired, …) in the key would leave the previous run's series orphaned in the gateway whenever one of those values changed.
