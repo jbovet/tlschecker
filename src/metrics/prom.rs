@@ -30,6 +30,11 @@
 //!   the server accepts, labelled `protocol_version`, `key_exchange` and `post_quantum`;
 //!   bounded by the scan's candidate groups (at most about 50 series per host,
 //!   typically under 10) (gauge)
+//! - `tlschecker_findings` - the number of findings of each code behind the
+//!   host's status, labelled `code` (as in `--allow` and the JSON), `severity`
+//!   (`info`/`warning`/`critical`, under the run's policy) and `allowed`
+//!   (`true`/`false`); one series per code the host has, none when it has
+//!   none, so bounded by the finding codes (#324) (gauge)
 //! - `tlschecker_certificate_info` - Descriptive info metric (constant `1`), carrying
 //!   the cipher/cipher_protocol_version/issuer/grade/key_exchange labels (the
 //!   standard Prometheus "info metric" pattern)
@@ -59,6 +64,7 @@
 //! - `2.0` - Unknown (couldn't determine)
 //! - `3.0` - Revoked
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 
 use percent_encoding::percent_decode_str;
@@ -67,7 +73,7 @@ use prometheus::{labels, BasicAuthentication, Gauge, GaugeVec, Opts, Registry};
 use tracing::warn;
 use url::Url;
 
-use tlschecker::verdict::Verdict;
+use tlschecker::verdict::{Assessment, Verdict};
 use tlschecker::RevocationStatus;
 use tlschecker::TLS;
 
@@ -90,13 +96,15 @@ fn is_below_min_validity(tls: &TLS, min_validity: i32) -> bool {
 /// host's `tlschecker_grade_score` under its own labels. The grade gauge is
 /// only registered when grading was actually performed for this host.
 ///
-/// `verdict` is the host's status under the run's policy, exported as
-/// `tlschecker_verdict`.
+/// `status` is the host's assessment under the run's policy: its verdict is
+/// `tlschecker_verdict` and its findings `tlschecker_findings`, so the two
+/// cannot disagree.
 pub(crate) fn host_metric_families(
     tls: &TLS,
-    verdict: Verdict,
+    status: &Assessment,
     min_validity: i32,
 ) -> Vec<MetricFamily> {
+    let verdict = status.verdict;
     let registry = Registry::new();
 
     let register = |opts: Opts, value: f64| {
@@ -134,7 +142,7 @@ pub(crate) fn host_metric_families(
     };
     register_gauge(
         "tlschecker_revocation_status",
-        "certificate revocation status",
+        "certificate revocation status: 0 not checked, 1 good, 2 unknown, 3 revoked",
         revocation_value,
     );
 
@@ -158,6 +166,8 @@ pub(crate) fn host_metric_families(
         "host status: 0 healthy, 1 warning, 2 critical (same rules as the CLI status and exit code)",
         verdict_value,
     );
+
+    register_findings(&registry, status);
 
     register_gauge(
         "tlschecker_below_min_validity",
@@ -234,6 +244,45 @@ pub(crate) fn host_metric_families(
     register(info, 1.0);
 
     registry.gather()
+}
+
+/// Registers `tlschecker_findings`: for each finding code behind `status`, the
+/// number of its findings (an intermediate's are counted with the leaf's),
+/// labelled `code`, `severity` and `allowed`. A code can be split in two
+/// series only by `allowed`. Nothing is registered for a host without
+/// findings, so a fixed finding's series is gone at the next push.
+fn register_findings(registry: &Registry, status: &Assessment) {
+    const NAME: &str = "tlschecker_findings";
+    if status.findings.is_empty() {
+        return;
+    }
+    let mut counts: BTreeMap<(&str, &str, &str), u32> = BTreeMap::new();
+    for finding in &status.findings {
+        let allowed = if finding.allowed { "true" } else { "false" };
+        *counts
+            .entry((finding.code.as_str(), finding.severity.label(), allowed))
+            .or_default() += 1;
+    }
+    let vec = match GaugeVec::new(
+        Opts::new(
+            NAME,
+            "number of findings of each code behind the host's status (code as --allow takes it; severity under the run's policy; allowed by --allow)",
+        ),
+        &["code", "severity", "allowed"],
+    ) {
+        Ok(vec) => vec,
+        Err(e) => {
+            warn!("Failed to create metric {}: {}", NAME, e);
+            return;
+        }
+    };
+    for ((code, severity, allowed), count) in counts {
+        vec.with_label_values(&[code, severity, allowed])
+            .set(f64::from(count));
+    }
+    if let Err(e) = registry.register(Box::new(vec)) {
+        warn!("Failed to register metric {}: {}", NAME, e);
+    }
 }
 
 /// Registers `tlschecker_key_exchange_accepted` = 1 for every key exchange
@@ -404,7 +453,7 @@ pub fn prometheus_metrics(reports: &[HostReport], prometheus_address: &str, min_
     };
     for report in reports {
         let tls = &report.tls;
-        let metric_families = host_metric_families(tls, report.status.verdict, min_validity);
+        let metric_families = host_metric_families(tls, &report.status, min_validity);
 
         // Grouping key = stable identity only. A push_metrics PUT replaces the series
         // under this exact key, so `instance` = target is what lets each host own (and
@@ -604,8 +653,7 @@ mod tests {
 
     /// The host's metric families with its verdict under the default policy.
     fn families(tls: &TLS, min_validity: i32) -> Vec<MetricFamily> {
-        let verdict = tls.assess(&VerdictPolicy::default()).verdict;
-        host_metric_families(tls, verdict, min_validity)
+        host_metric_families(tls, &tls.assess(&VerdictPolicy::default()), min_validity)
     }
 
     fn gauge_value(families: &[MetricFamily], name: &str) -> f64 {
@@ -810,15 +858,13 @@ mod tests {
             gauge_value(&families(&mismatch, 0), "tlschecker_verdict"),
             2.0
         );
-        let allowed = mismatch
-            .assess(&VerdictPolicy {
-                allow: vec![FindingCode::HostnameMismatch],
-                ..VerdictPolicy::default()
-            })
-            .verdict;
+        let allowed = mismatch.assess(&VerdictPolicy {
+            allow: vec![FindingCode::HostnameMismatch],
+            ..VerdictPolicy::default()
+        });
         assert_eq!(
             gauge_value(
-                &host_metric_families(&mismatch, allowed, 0),
+                &host_metric_families(&mismatch, &allowed, 0),
                 "tlschecker_verdict"
             ),
             0.0
@@ -1071,6 +1117,106 @@ mod tests {
         assert!(!family_names(&families(&tls, 0)).contains(&"tlschecker_key_exchange_accepted"));
     }
 
+    /// The `tlschecker_findings` series of `families`: (code, severity,
+    /// allowed) and the count, in the order Prometheus keeps them.
+    fn findings(families: &[MetricFamily]) -> Vec<(String, String, String, f64)> {
+        let Some(family) = families.iter().find(|f| f.name() == "tlschecker_findings") else {
+            return Vec::new();
+        };
+        family
+            .get_metric()
+            .iter()
+            .map(|m| {
+                let label = |name: &str| {
+                    m.get_label()
+                        .iter()
+                        .find(|l| l.name() == name)
+                        .unwrap()
+                        .value()
+                        .to_string()
+                };
+                (
+                    label("code"),
+                    label("severity"),
+                    label("allowed"),
+                    m.get_gauge().value(),
+                )
+            })
+            .collect()
+    }
+
+    /// #324: one series per finding code, counting its findings, with the
+    /// severity and `allowed` of the run's policy; none for a healthy host.
+    #[test]
+    fn test_findings_metric() {
+        use tlschecker::SecurityWarning::{HostnameMismatch, QuantumVulnerableKey};
+
+        let healthy = make_test_tls();
+        assert!(findings(&families(&healthy, 0)).is_empty());
+        assert!(!families(&healthy, 0)
+            .iter()
+            .any(|f| f.name() == "tlschecker_findings"));
+
+        let mut tls = make_test_tls();
+        tls.certificate.is_self_signed = true;
+        let warnings = &mut tls.certificate.security_warnings;
+        warnings.push(QuantumVulnerableKey("leaf".into()));
+        warnings.push(QuantumVulnerableKey("intermediate".into()));
+        warnings.push(HostnameMismatch("name".into()));
+        let status = tls.assess(&VerdictPolicy {
+            allow: vec![FindingCode::HostnameMismatch],
+            ..VerdictPolicy::default()
+        });
+        let mut series = findings(&host_metric_families(&tls, &status, 0));
+        series.sort_by(|a, b| a.0.cmp(&b.0));
+        let s = |code: &str, severity: &str, allowed: &str, n: f64| {
+            (
+                code.to_string(),
+                severity.to_string(),
+                allowed.to_string(),
+                n,
+            )
+        };
+        assert_eq!(
+            series,
+            [
+                s("hostname-mismatch", "critical", "true", 1.0),
+                s("quantum-vulnerable-key", "info", "false", 2.0),
+                s("self-signed", "warning", "false", 1.0),
+            ]
+        );
+        // The same findings as the verdict: the highest severity not allowed.
+        assert_eq!(status.verdict, tlschecker::verdict::Verdict::Warning);
+        assert_eq!(
+            gauge_value(
+                &host_metric_families(&tls, &status, 0),
+                "tlschecker_verdict"
+            ),
+            1.0
+        );
+    }
+
+    /// #324: `--require-pq` raises `classical-key-exchange` in the findings
+    /// metric too.
+    #[test]
+    fn test_findings_metric_under_require_pq() {
+        let mut tls = make_test_tls();
+        classical(&mut tls);
+        tls.apply_pq_check();
+        let severity = |require_pq| {
+            let status = tls.assess(&VerdictPolicy {
+                require_pq,
+                ..VerdictPolicy::default()
+            });
+            findings(&host_metric_families(&tls, &status, 0))
+                .into_iter()
+                .find(|(code, ..)| code == "classical-key-exchange")
+                .map(|(_, severity, ..)| severity)
+        };
+        assert_eq!(severity(false).as_deref(), Some("info"));
+        assert_eq!(severity(true).as_deref(), Some("warning"));
+    }
+
     #[test]
     fn test_verdict_gauge_under_require_pq() {
         // --require-pq reaches Prometheus through the policy: a classical host is
@@ -1079,15 +1225,13 @@ mod tests {
         classical(&mut tls);
         tls.apply_pq_check();
         assert_eq!(gauge_value(&families(&tls, 0), "tlschecker_verdict"), 0.0);
-        let verdict = tls
-            .assess(&VerdictPolicy {
-                require_pq: true,
-                ..VerdictPolicy::default()
-            })
-            .verdict;
+        let status = tls.assess(&VerdictPolicy {
+            require_pq: true,
+            ..VerdictPolicy::default()
+        });
         assert_eq!(
             gauge_value(
-                &host_metric_families(&tls, verdict, 0),
+                &host_metric_families(&tls, &status, 0),
                 "tlschecker_verdict"
             ),
             1.0
