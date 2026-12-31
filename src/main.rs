@@ -270,6 +270,19 @@ struct Args {
     /// finding; such hosts are counted in a note on stderr.
     #[arg(long)]
     require_pq: bool,
+
+    /// Report quantum-vulnerable certificate keys, with NIST's dates.
+    ///
+    /// Lists the leaf's and the intermediates' keys a quantum computer could
+    /// break as informational `quantum-vulnerable-key` findings, with the
+    /// status NIST gives them (Cryptographic Algorithm Transitions, December
+    /// 2026): P-224, P-256 and Ed25519 are deprecated now and disallowed for
+    /// new signatures after 2027-12-31; RSA, P-384, P-521 and Ed448 are
+    /// deprecated after 2028-12-31 and planned to be disallowed after
+    /// 2032-12-31. A key already reported as weak is left to that finding. It
+    /// does not affect the grade or the status.
+    #[arg(long)]
+    crypto_transition: bool,
 }
 
 /// Parses one `--allow` value, rejecting findings that cannot be accepted.
@@ -1355,6 +1368,9 @@ fn check_host(host_port: &HostPort, opts: CheckOptions) -> Result<TLS, TLSError>
     if opts.do_pq {
         cert.apply_pq_check();
     }
+    if opts.do_transition {
+        cert.apply_crypto_transition();
+    }
     Ok(cert)
 }
 
@@ -1369,6 +1385,8 @@ struct CheckOptions {
     do_ct: bool,
     /// Report a classical key exchange as a finding (see `--pq-check`).
     do_pq: bool,
+    /// Report quantum-vulnerable certificate keys (see `--crypto-transition`).
+    do_transition: bool,
     /// Budget for connecting to a single host and completing the TLS handshake
     /// (see `--connect-timeout`).
     connect_timeout: Duration,
@@ -1702,6 +1720,7 @@ fn run(cli: Args) -> Result<RunStatus> {
         do_ct: cli.ct_check,
         // The finding `--require-pq` raises only exists with `--pq-check`.
         do_pq: cli.pq_check || cli.require_pq,
+        do_transition: cli.crypto_transition,
     };
 
     let rx = spawn_checks(jobs, opts);
@@ -2167,6 +2186,7 @@ pub(crate) mod tests {
             do_scan: false,
             do_ct: false,
             do_pq: false,
+            do_transition: false,
             connect_timeout: Duration::from_secs(1),
             concurrency: DEFAULT_CONCURRENCY,
         }

@@ -446,6 +446,48 @@ fn test_weak_key_is_a_warning() {
     assert_exit(&output, 0);
 }
 
+/// #307: `--crypto-transition` lists a quantum-vulnerable key with NIST's
+/// dates, as information that changes neither the status nor the exit code.
+#[test]
+fn test_crypto_transition_is_informational() {
+    const ALLOW: &str = "self-signed,untrusted,misissuance";
+    let now = now();
+    // A P-256 leaf.
+    let port = spawn_server(make_cert(
+        San::Ip("127.0.0.1"),
+        now - 65 * DAY,
+        now + 300 * DAY,
+    ));
+    let host = format!("127.0.0.1:{port}");
+
+    let output = check(&["--fail-on", "warning", "--allow", ALLOW, &host]);
+    assert_exit(&output, 0);
+    assert!(!stdout(&output).contains("quantum-vulnerable-key"));
+
+    let output = check(&[
+        "--crypto-transition",
+        "--fail-on",
+        "warning",
+        "--allow",
+        ALLOW,
+        &host,
+    ]);
+    assert_exit(&output, 0);
+    let out = stdout(&output);
+    assert!(
+        out.contains("\"code\": \"quantum-vulnerable-key\""),
+        "{out}"
+    );
+    assert!(out.contains("\"severity\": \"info\""), "{out}");
+    assert!(
+        out.contains(
+            "Certificate has a quantum-vulnerable P-256 key, which NIST deprecates now and \
+             disallows for new signatures after 2027-12-31"
+        ),
+        "{out}"
+    );
+}
+
 /// #306: a server with only a DSA certificate is checked, through the
 /// retry, and scanned; its key and its signature are findings.
 #[test]
