@@ -46,6 +46,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The dashboard's fleet list says where the selection is (`3/40`) and
+  shows a scrollbar when there are more hosts than rows, so a host below
+  the bottom no longer looks missing, and a name too long for its row ends
+  in `…` with its grade or failure still in sight. `PgUp`/`PgDn` move the
+  selection a page, and in the explorer they and `Space` now move a page
+  of the terminal's height instead of 10 lines.
 - The dashboard lists every finding behind a host's status. It listed only
   the security warnings, so a revoked, expired or soon-expiring certificate,
   a revoked intermediate or a self-signed certificate showed Critical or

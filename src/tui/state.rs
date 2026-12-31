@@ -203,6 +203,12 @@ impl OnDemandJob {
     }
 }
 
+/// How far PgUp/PgDn move in a view showing `rows` rows: a page, less one
+/// row that stays on screen to read on from. At least one row.
+pub fn page_step(rows: usize) -> usize {
+    rows.saturating_sub(1).max(1)
+}
+
 /// The export overlay: the path being typed, plus why the last attempt failed.
 ///
 /// The error lives here rather than in [`Flash`] so it renders inside the
@@ -590,6 +596,16 @@ impl App {
 
     pub fn select_prev(&mut self) {
         self.selected = self.selected.saturating_sub(1);
+    }
+
+    /// Moves the selection `rows` down, stopping at the last host.
+    pub fn select_down(&mut self, rows: usize) {
+        self.selected = (self.selected + rows).min(self.slots.len().saturating_sub(1));
+    }
+
+    /// Moves the selection `rows` up, stopping at the first host.
+    pub fn select_up(&mut self, rows: usize) {
+        self.selected = self.selected.saturating_sub(rows);
     }
 
     pub fn select_first(&mut self) {
@@ -1093,5 +1109,28 @@ mod tests {
         assert_eq!(app.selected, 0);
         app.select_last();
         assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn test_paging_moves_a_page_and_stops_at_the_ends() {
+        // One row stays in sight; a view of one row still moves.
+        assert_eq!(page_step(14), 13);
+        assert_eq!(page_step(1), 1);
+        assert_eq!(page_step(0), 1);
+
+        let labels: Vec<String> = (0..30).map(|i| format!("h{i}")).collect();
+        let mut app = App::new(&labels);
+        app.select_down(13);
+        assert_eq!(app.selected, 13);
+        app.select_down(100); // clamped at the last host
+        assert_eq!(app.selected, 29);
+        app.select_up(13);
+        assert_eq!(app.selected, 16);
+        app.select_up(100);
+        assert_eq!(app.selected, 0);
+
+        let mut empty = App::new(&[]);
+        empty.select_down(5);
+        assert_eq!(empty.selected, 0);
     }
 }

@@ -2,7 +2,7 @@
 //!
 //! Hosts stream in live from the worker pool: the left pane lists every host
 //! with a verdict symbol and grade, the right pane shows the selected host's
-//! detail (expiry lifetime gauge, grade breakdown, warnings). Piped stdout or
+//! detail (expiry lifetime gauge, grade breakdown, findings). Piped stdout or
 //! an explicit `-o`/config `output` bypasses this entirely (see
 //! `use_dashboard` in `main.rs`), so scripts keep the classic formatters.
 //!
@@ -25,7 +25,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers
 use tlschecker::verdict::VerdictPolicy;
 
 use crate::HostOutcome;
-use state::{App, OnDemand, OnDemandJob, OnDemandResult, Screen};
+use state::{page_step, App, OnDemand, OnDemandJob, OnDemandResult, Screen};
 
 /// How long to wait for input before checking the result channel again.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -159,7 +159,11 @@ pub fn run(
                     if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
                 {
                     // The last scroll offset that still shows a full page.
-                    let scroll_max = view::scroll_max(&app, terminal.size()?);
+                    let size = terminal.size()?;
+                    let scroll_max = view::scroll_max(&app, size);
+                    // What PgUp/PgDn move by on each screen, from what it shows.
+                    let fleet_page = page_step(view::fleet_list_rows(size.height));
+                    let explorer_page = page_step(view::explorer_visible_rows(size.height));
                     dirty = true;
                     // While the overlay is open it captures all input, so this
                     // runs before the per-`Screen` dispatch below.
@@ -213,6 +217,8 @@ pub fn run(
                         (Screen::Fleet, KeyCode::Char('k') | KeyCode::Up) => app.select_prev(),
                         (Screen::Fleet, KeyCode::Char('g') | KeyCode::Home) => app.select_first(),
                         (Screen::Fleet, KeyCode::Char('G') | KeyCode::End) => app.select_last(),
+                        (Screen::Fleet, KeyCode::PageDown) => app.select_down(fleet_page),
+                        (Screen::Fleet, KeyCode::PageUp) => app.select_up(fleet_page),
                         (Screen::Fleet, KeyCode::Enter) => app.open_detail(),
 
                         // Explorer: scroll, page, and go back.
@@ -221,9 +227,9 @@ pub fn run(
                         }
                         (Screen::Detail, KeyCode::Char('k') | KeyCode::Up) => app.scroll_up(1),
                         (Screen::Detail, KeyCode::PageDown | KeyCode::Char(' ')) => {
-                            app.scroll_down(10, scroll_max)
+                            app.scroll_down(explorer_page, scroll_max)
                         }
-                        (Screen::Detail, KeyCode::PageUp) => app.scroll_up(10),
+                        (Screen::Detail, KeyCode::PageUp) => app.scroll_up(explorer_page),
                         (Screen::Detail, KeyCode::Char('g') | KeyCode::Home) => {
                             app.detail_scroll = 0
                         }
