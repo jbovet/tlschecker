@@ -285,6 +285,8 @@ pub fn run(
                             app.scroll_down(1, scroll_max)
                         }
                         (Screen::Detail, KeyCode::Char('k') | KeyCode::Up) => app.scroll_up(1),
+                        (Screen::Detail, KeyCode::Char('n')) => app.explore_neighbour(1),
+                        (Screen::Detail, KeyCode::Char('p')) => app.explore_neighbour(-1),
                         (Screen::Detail, KeyCode::PageDown | KeyCode::Char(' ')) => {
                             app.scroll_down(explorer_page, scroll_max)
                         }

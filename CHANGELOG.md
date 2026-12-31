@@ -8,6 +8,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `n` and `p` in the dashboard's certificate explorer open the next and
+  previous host in the list as it was shown (sorted, filtered, searched)
+  when the explorer opened, without going back to it, so results arriving
+  meanwhile cannot make them skip a host; the explorer's title says where
+  the host is (`· 3/12`).
 - Each row of the dashboard's fleet list ends with the certificate's time
   left (`52d`, `5h` under a day, `expired`), red or yellow when its expiry
   finding is critical or a warning, so the next certificate to renew can be
