@@ -2818,6 +2818,7 @@ dependencies = [
  "openssl",
  "openssl-probe",
  "openssl-sys",
+ "percent-encoding",
  "prometheus",
  "ratatui",
  "reqwest 0.13.5",
@@ -2832,6 +2833,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+ "webpki-root-certs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

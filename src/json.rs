@@ -358,7 +358,18 @@ impl From<&TLS> for Certificate {
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .map(ChainCert::from)
+                .enumerate()
+                .map(|(i, link)| ChainCert {
+                    // The library keeps the leaf's status on the certificate.
+                    revocation: match i {
+                        0 => Revocation::new(&c.revocation_status, c.revocation_detail.as_deref()),
+                        _ => Revocation::new(
+                            &link.revocation_status,
+                            link.revocation_detail.as_deref(),
+                        ),
+                    },
+                    ..ChainCert::from(link)
+                })
                 .collect(),
         }
     }
@@ -473,6 +484,9 @@ struct ChainCert {
     signature_algorithm: String,
     /// `null` when the key could not be read.
     key: Option<Key>,
+    /// The leaf's repeats `certificate.revocation`; a self-signed root's is
+    /// `not_checked`, as clients use their own copy of a trust anchor.
+    revocation: Revocation,
 }
 
 impl From<&Chain> for ChainCert {
@@ -489,6 +503,7 @@ impl From<&Chain> for ChainCert {
                 algorithm: c.key_algorithm.clone(),
                 bits: c.key_bits,
             }),
+            revocation: Revocation::new(&c.revocation_status, c.revocation_detail.as_deref()),
         }
     }
 }
@@ -543,6 +558,10 @@ struct ScanProtocol {
     tested: bool,
     supported: bool,
     ciphers: Vec<String>,
+    /// Whether `ciphers` is the whole list for the suites the scan offers
+    /// (the server refused the rest); `false` when a probe got no answer, so
+    /// one may be missing; `null` when the version is not supported.
+    ciphers_complete: Option<bool>,
     /// The key exchanges the server accepted at this version; `null` when
     /// they were not enumerated (only TLS 1.2 and 1.3 are, when supported).
     key_exchanges: Option<Vec<KeyExchange>>,
@@ -564,6 +583,7 @@ impl From<&tlschecker::probe::TlsScan> for Scan {
                     tested: p.tested,
                     supported: p.supported,
                     ciphers: p.ciphers.clone(),
+                    ciphers_complete: p.supported.then_some(p.ciphers_complete),
                     key_exchanges: p
                         .key_exchanges
                         .as_ref()

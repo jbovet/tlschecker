@@ -8,8 +8,10 @@
 // The binary needs the default `tui` feature (`[[bin]] required-features`).
 #![cfg(feature = "tui")]
 
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use openssl::asn1::Asn1Time;
@@ -777,6 +779,30 @@ fn test_hosts_file_dash_reads_stdin_after_arguments() {
     assert_eq!(json_inputs(&output), [a, b]);
 }
 
+/// #277: hosts that a `#` takes out of a list are warned about, on stdin and in
+/// a file.
+#[test]
+fn test_hosts_lost_to_a_comment_are_warned_about() {
+    let a = refused_host();
+    let list = format!("{a} #x b.example c.example");
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(list.as_bytes()).unwrap();
+    let path = file.path().to_str().unwrap();
+    let args = ["--no-dashboard", "-o", "json", "--connect-timeout", "5"];
+
+    let on_stdin = tlschecker_with_stdin(&[&args[..], &["-"]].concat(), &list);
+    let in_file = tlschecker(&[&args[..], &["--hosts-file", path]].concat());
+    for (output, source) in [
+        (on_stdin, "the host list on stdin".to_string()),
+        (in_file, format!("hosts file '{path}'")),
+    ] {
+        assert_eq!(json_inputs(&output), [a.as_str()]);
+        let warning = format!("warning: 2 word(s) in {source} that may be hosts were not read");
+        let stderr = stderr(&output);
+        assert!(stderr.contains(&warning), "{stderr}");
+    }
+}
+
 #[test]
 fn test_missing_hosts_file_is_a_usage_error() {
     let output = tlschecker(&["--hosts-file", "/nonexistent/hosts.txt"]);
@@ -991,4 +1017,302 @@ fn test_a_slow_host_does_not_withhold_the_other_results() {
         "{}",
         stderr(&output)
     );
+}
+
+// ── #270: a revoked intermediate ──
+
+/// A DER TLV with a short or two-byte length, enough for these tests.
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let len = content.len();
+    let mut out = vec![tag];
+    match len {
+        0..=0x7f => out.push(len as u8),
+        0x80..=0xff => out.extend([0x81, len as u8]),
+        _ => out.extend([0x82, (len >> 8) as u8, len as u8]),
+    }
+    out.extend(content);
+    out
+}
+
+/// Serves `body` to every HTTP request on a loopback port, and returns the
+/// URL.
+fn spawn_http(body: Vec<u8>) -> String {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/ca.crl", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+        }
+    });
+    url
+}
+
+/// Serves a leaf valid for 127.0.0.1, with its intermediate and their root.
+/// The root's CRL, which the intermediate names, lists the intermediate when
+/// `revoked`.
+fn chain_host(revoked: bool) -> String {
+    use openssl::asn1::{Asn1Object, Asn1OctetString};
+    use openssl::x509::extension::{AuthorityKeyIdentifier, BasicConstraints};
+    use openssl::x509::{CrlNumber, X509CrlBuilder, X509Extension, X509RevokedBuilder};
+
+    let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+    let new_key = || PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+    let name = |cn: &str| {
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", cn).unwrap();
+        name.build()
+    };
+    let now = now();
+    let (root_key, intermediate_key, leaf_key) = (new_key(), new_key(), new_key());
+
+    let cert = |subject: &str, issuer: &str, key: &PKey<Private>| {
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name(subject)).unwrap();
+        builder.set_issuer_name(&name(issuer)).unwrap();
+        builder.set_pubkey(key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::from_unix((now - DAY) as _).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::from_unix((now + 300 * DAY) as _).unwrap())
+            .unwrap();
+        builder
+    };
+    let ca = || BasicConstraints::new().critical().ca().build().unwrap();
+
+    let mut root = cert("chain root", "chain root", &root_key);
+    root.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
+        .unwrap();
+    root.append_extension(ca()).unwrap();
+    root.sign(&root_key, MessageDigest::sha256()).unwrap();
+    let root = root.build();
+
+    // The root's CRL, which lists the intermediate's serial when `revoked`.
+    let serial = BigNum::from_u32(7).unwrap().to_asn1_integer().unwrap();
+    let mut crl = X509CrlBuilder::new().unwrap();
+    crl.set_issuer_name(root.subject_name()).unwrap();
+    crl.set_last_update(&Asn1Time::from_unix((now - DAY) as _).unwrap())
+        .unwrap();
+    crl.set_next_update(&Asn1Time::from_unix((now + DAY) as _).unwrap())
+        .unwrap();
+    let context = X509Builder::new().unwrap();
+    let key_id = AuthorityKeyIdentifier::new()
+        .issuer(true)
+        .build(&context.x509v3_context(Some(&root), None))
+        .unwrap();
+    crl.append_extension(key_id).unwrap();
+    let number = CrlNumber::new(BigNum::from_u32(1).unwrap()).unwrap();
+    crl.append_extension(number.build().unwrap()).unwrap();
+    let mut entry = X509RevokedBuilder::new().unwrap();
+    let listed = BigNum::from_u32(if revoked { 7 } else { 8 }).unwrap();
+    entry
+        .set_serial_number(&listed.to_asn1_integer().unwrap())
+        .unwrap();
+    entry
+        .set_revocation_date(&Asn1Time::from_unix((now - DAY) as _).unwrap())
+        .unwrap();
+    crl.add_revoked(entry.build()).unwrap();
+    crl.sign(&root_key, MessageDigest::sha256()).unwrap();
+    let url = spawn_http(crl.build().unwrap().to_der().unwrap());
+
+    let mut intermediate = cert("chain intermediate", "chain root", &intermediate_key);
+    intermediate.set_serial_number(&serial).unwrap();
+    intermediate.append_extension(ca()).unwrap();
+    let points = tlv(
+        0x30,
+        &tlv(0x30, &tlv(0xa0, &tlv(0xa0, &tlv(0x86, url.as_bytes())))),
+    );
+    let points = X509Extension::new_from_der(
+        &Asn1Object::from_str("2.5.29.31").unwrap(),
+        false,
+        &Asn1OctetString::new_from_bytes(&points).unwrap(),
+    )
+    .unwrap();
+    intermediate.append_extension(points).unwrap();
+    intermediate
+        .sign(&root_key, MessageDigest::sha256())
+        .unwrap();
+
+    let mut leaf = cert("chain leaf", "chain intermediate", &leaf_key);
+    leaf.set_serial_number(&BigNum::from_u32(9).unwrap().to_asn1_integer().unwrap())
+        .unwrap();
+    let san = SubjectAlternativeName::new()
+        .ip("127.0.0.1")
+        .build(&leaf.x509v3_context(None, None))
+        .unwrap();
+    leaf.append_extension(san).unwrap();
+    leaf.sign(&intermediate_key, MessageDigest::sha256())
+        .unwrap();
+
+    let intermediate = intermediate.build();
+    let port = spawn_server_with((leaf.build(), leaf_key), |acceptor| {
+        acceptor.add_extra_chain_cert(intermediate).unwrap();
+        acceptor.add_extra_chain_cert(root).unwrap();
+    });
+    format!("127.0.0.1:{port}")
+}
+
+#[test]
+fn test_a_revoked_intermediate_fails_the_run() {
+    let output = check(&["--check-revocation", &chain_host(true)]);
+    assert_exit(&output, 1);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let result = &json["results"][0];
+    let finding = &result["status"]["findings"][0];
+    assert_eq!(finding["code"], "intermediate-revoked", "{result}");
+    assert_eq!(finding["severity"], "critical");
+    let chain = &result["certificate"]["chain"];
+    assert_eq!(chain[1]["revocation"]["status"], "revoked", "{chain}");
+    assert_eq!(chain[2]["revocation"]["status"], "not_checked");
+    assert!(
+        stderr(&output).contains("INTERMEDIATE REVOKED"),
+        "{}",
+        stderr(&output)
+    );
+
+    // Not revoked, or not checked: the run passes.
+    let output = check(&["--check-revocation", &chain_host(false)]);
+    assert_exit(&output, 0);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let chain = &json["results"][0]["certificate"]["chain"];
+    assert_eq!(chain[1]["revocation"]["status"], "good", "{chain}");
+    assert_exit(&check(&[&chain_host(true)]), 0);
+}
+
+// ── Push Gateway credentials (#272) ─────────────────────────────────────
+
+/// A Push Gateway that answers every push with 401 and sends the request's
+/// `Authorization` header (empty without one) to the returned receiver.
+fn spawn_locked_gateway() -> (u16, mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sender, seen) = mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream);
+            let (mut authorization, mut length) = (String::new(), 0);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap_or_default();
+                match name.to_ascii_lowercase().as_str() {
+                    "authorization" => authorization = value.trim().to_string(),
+                    "content-length" => length = value.trim().parse().unwrap(),
+                    _ => {}
+                }
+            }
+            let _ = reader.read_exact(&mut vec![0; length]);
+            let _ = reader.get_mut().write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            let _ = sender.send(authorization);
+        }
+    });
+    (port, seen)
+}
+
+/// Runs a check of a valid host that pushes to `address`, with `env` set.
+fn push_to(address: &str, env: &[(&str, &str)]) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    Command::new(env!("CARGO_BIN_EXE_tlschecker"))
+        .args(CHECK_FLAGS)
+        .args(["--prometheus", "--prometheus-address", address, "-v"])
+        .arg(valid_host())
+        .current_dir(dir.path())
+        .env_remove("TLSCHECKER_PROMETHEUS_USERNAME")
+        .env_remove("TLSCHECKER_PROMETHEUS_PASSWORD")
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .expect("run tlschecker")
+}
+
+/// The gateway gets the credentials, from the address or the environment, and
+/// the error it answers with is reported without them.
+#[test]
+fn test_a_failed_push_does_not_log_the_credentials() {
+    // `user:s3cret` and `ci:t0ken` in base64.
+    let (from_address, from_env) = ("Basic dXNlcjpzM2NyZXQ=", "Basic Y2k6dDBrZW4=");
+    let env = [
+        ("TLSCHECKER_PROMETHEUS_USERNAME", "ci"),
+        ("TLSCHECKER_PROMETHEUS_PASSWORD", "t0ken"),
+    ];
+    for (userinfo, env, expected) in [
+        ("user:s3cret@", &[][..], from_address),
+        ("", &env[..], from_env),
+        ("user:s3cret@", &env[..], from_env),
+        ("", &[], ""),
+    ] {
+        let (port, seen) = spawn_locked_gateway();
+        let out = push_to(&format!("http://{userinfo}127.0.0.1:{port}"), env);
+        assert_eq!(seen.recv().unwrap(), expected);
+        let err = stderr(&out);
+        assert!(err.contains("401 Unauthorized"), "{err}");
+        assert!(err.contains(&format!("127.0.0.1:{port}")), "{err}");
+        for secret in ["user", "s3cret", "t0ken", "Basic"] {
+            assert!(
+                !err.contains(secret) && !stdout(&out).contains(secret),
+                "{err}"
+            );
+        }
+        assert_exit(&out, 0);
+    }
+}
+
+/// An address that cannot be used is reported once, without quoting it, and
+/// leaves the run and its exit code alone.
+#[test]
+fn test_an_unusable_gateway_address_is_a_warning() {
+    let out = push_to("http://user:s3#cret@127.0.0.1:9091", &[]);
+    let err = stderr(&out);
+    assert!(err.contains("No metrics were pushed"), "{err}");
+    assert!(!err.contains("s3") && !err.contains("cret"), "{err}");
+    assert_exit(&out, 0);
+}
+
+/// Nor are they printed when the gateway's address is given to `--prometheus`,
+/// which takes no value: after a space it is a host, after `=` a usage error.
+#[test]
+fn test_a_gateway_address_after_prometheus_does_not_print_the_credentials() {
+    let address = "http://user:s3cret@127.0.0.1:1";
+    let as_host = check(&["-v", "--prometheus", address]);
+    assert!(stderr(&as_host).contains("http://127.0.0.1:1"));
+    assert_exit(&as_host, 3);
+    let as_value = check(&[&format!("--prometheus={address}"), "example.com"]);
+    assert!(stderr(&as_value).contains("--prometheus"));
+    assert_exit(&as_value, 2);
+    // This one's own parser quotes the value too, or the piece before a comma.
+    let as_finding = check(&[&format!("--allow={address}"), "example.com"]);
+    assert!(stderr(&as_finding).contains("--allow"));
+    assert_exit(&as_finding, 2);
+    let as_findings = check(&["--allow", "http://user:s3cret,x@127.0.0.1:1", "example.com"]);
+    assert_exit(&as_findings, 2);
+    let as_file = check(&["--hosts-file", address]);
+    assert!(stderr(&as_file).contains("cannot read hosts file"));
+    assert_exit(&as_file, 2);
+    // Nothing says which part of this one is the host.
+    let ambiguous = check(&["-v", "http://user:12/s3cret@127.0.0.1:1"]);
+    assert!(!stderr(&ambiguous).contains("user"));
+    assert_exit(&ambiguous, 3);
+    for out in [
+        as_host,
+        as_value,
+        as_finding,
+        as_findings,
+        as_file,
+        ambiguous,
+    ] {
+        for text in [stdout(&out), stderr(&out)] {
+            assert!(!text.contains("s3cret"), "{text}");
+        }
+    }
 }

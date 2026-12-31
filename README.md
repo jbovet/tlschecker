@@ -118,6 +118,9 @@ The dashboard needs a terminal, so it only opens with `-it`; without it the
 container prints the summary, as in pipelines and CI. To build the image
 yourself: `docker build -t tlschecker:local .`
 
+From 3.3.0 on, the same image is also at `ghcr.io/jbovet/tlschecker`, with the
+same tags, for when Docker Hub's pull limit gets in the way.
+
 The image holds the binary, glibc and the CA certificates, and no shell, so
 `docker exec … sh` does not work in it. To trust a private CA, mount a bundle
 that has the system roots plus your CA:
@@ -137,8 +140,16 @@ per line, with blank lines and `#` comments ignored:
 ```sh
 ➜ tlschecker example.com api.example.com:8443
 ➜ tlschecker --hosts-file hosts.txt
-➜ kubectl get ingress -A -o jsonpath='{..host}' | tlschecker -
+➜ kubectl get ingress -A \
+    -o jsonpath='{range .items[*].spec.rules[*]}{.host}{"\n"}{end}' | tlschecker -
 ```
+
+A `#` ignores the rest of its line, so have the command that makes a list print
+one host per line: with several on a line, one value starting with `#` would
+leave out every host after it. tlschecker warns when that seems to have
+happened, but it cannot always tell. For the same reason, select only the fields
+that hold hosts: `{..host}` would also match an annotation named `host`, which
+can hold any text.
 
 The summary table (the non-interactive default) shows `Host | Days left |
 Issuer | Protocol | Revocation | Status` (plus `Grade` / `CT` when they ran);
@@ -261,6 +272,7 @@ there are none):
 |---|---|---|---|---|
 | Certificate expired | `expired` | Critical | `EXPIRED` | no |
 | Certificate revoked (OCSP/CRL) | `revoked` | Critical | `REVOKED` | no |
+| Intermediate revoked (`--check-revocation`) | `intermediate-revoked` | Critical | `INTERMEDIATE REVOKED` | no |
 | Inside the critical expiry window | `expires-soon` | Critical | `EXPIRES SOON` | no |
 | Inside the warning expiry window | `expires-soon` | Warning | `EXPIRES SOON` | no |
 | Not valid for the checked name | `hostname-mismatch` | Critical | `HOSTNAME MISMATCH` | yes |
@@ -280,7 +292,7 @@ there are none):
 | Key exchange not post-quantum (`--pq-check`) | `classical-key-exchange` | Info (Warning with `--require-pq`) | `NOT POST-QUANTUM` | yes |
 
 **Never a finding**, at any level: a revocation or CT check that came back
-`Unknown` (or was not requested), trust `Unknown` (no system CA bundle), and the
+`Unknown` (or was not requested), trust `Unknown` (no trust store), and the
 grade. An unreachable OCSP responder or a crt.sh outage says nothing bad about
 the certificate, and the grade measures configuration quality, not validity.
 
@@ -325,7 +337,8 @@ findings that caused it, the counts, and the flag that changes the outcome.
   the run. `never` reports only; hosts that could not be checked still exit 3.
 - `--allow <finding>` — accept one finding (comma-separated or repeated). It is
   still reported, marked `allowed`, but no longer affects the status or the exit
-  code. `expired`, `revoked` and `expires-soon` cannot be allowed: use
+  code. `expired`, `revoked`, `intermediate-revoked` and `expires-soon` cannot
+  be allowed: use
   `--fail-on never` to report them without failing, or `--min-validity` to tune
   the window.
 - `--allow-unreachable` — do not exit 3 for hosts that cannot be reached, as
@@ -391,7 +404,9 @@ in input order — including hosts that could not be checked:
         "urls": { "ocsp": [], "ca_issuers": [], "crl": [] },
         "chain": [ { "subject": "example.com", "issuer": "Example CA",
                      "not_before": "…", "not_after": "…",
-                     "key": { "algorithm": "RSA", "bits": 2048 }, "…": "…" } ],
+                     "key": { "algorithm": "RSA", "bits": 2048 },
+                     "revocation": { "status": "not_checked", "reason": null, "detail": null },
+                     "…": "…" } ],
         "…": "…"
       },
       "grade": null,
@@ -428,7 +443,9 @@ in input order — including hosts that could not be checked:
 - **Timestamps** are RFC 3339 UTC strings with the Unix seconds alongside;
   `chain` lists every certificate the server presented, leaf first, each with
   its own `key` (`null` if it could not be read), so a `weak-key` finding on an
-  intermediate can be traced to its entry.
+  intermediate can be traced to its entry, and its own `revocation`: the
+  leaf's repeats `certificate.revocation`, and a certificate that is not
+  checked, such as a root, is `not_checked`.
 - **`connection.key_exchange`** is the negotiated key exchange (see
   [*Post-quantum key exchange*](#post-quantum-key-exchange)): `method`
   (`ml_kem`, `ecdhe`, `dhe` or `rsa`), `group` as OpenSSL names it (`null` for
@@ -438,6 +455,11 @@ in input order — including hosts that could not be checked:
 - **`scan.timed_out`** (`--scan`) is `true` when the scan reached its 5-minute
   limit: what it lists is accepted, but some may be missing, and a version it
   did not get to has `tested: false`.
+- **`scan.protocols[].ciphers_complete`** (`--scan`) says whether `ciphers` is
+  the whole list for the suites the scan offers: `true` when the server
+  refused the rest, `false` when a probe got no answer (even after one retry)
+  or the server refused a ClientHello built by tlschecker even with a suite it
+  takes, so a suite may be missing; `null` when the version is not supported.
 - **`scan.protocols[].key_exchanges`** (`--scan`) lists the key exchanges the
   server accepted at that version, as objects of the same shape; `null` when
   they were not enumerated (only TLS 1.2 and 1.3 are, when supported).
@@ -486,11 +508,13 @@ You can specify the port in three ways:
 
 ### Trust Validation
 
-TLSChecker verifies that the presented certificate chain builds to a trusted root in your operating system's trust store — the same authoritative check a browser performs. This runs automatically for every host (it is offline and adds no latency) and is reported as a `Trust:` line and, in JSON, as `certificate.trust` (`status` + `reason`):
+TLSChecker verifies that the presented certificate chain builds to a trusted root in your operating system's trust store, for a TLS server — the same authoritative check a browser performs. This runs automatically for every host (it is offline and adds no latency) and is reported as a `Trust:` line and, in JSON, as `certificate.trust` (`status` + `reason`):
 
-- **Trusted**: the chain builds to a system root CA
-- **Untrusted (reason)**: the chain does not verify — the reason is the underlying error, e.g. `self-signed certificate`, `unable to get local issuer certificate`, or `certificate has expired`
-- **Unknown**: no system trust store was available, so trust could not be determined (never reported as a problem)
+- **Trusted**: the chain builds to a trusted root CA
+- **Untrusted (reason)**: the chain does not verify — the reason is the underlying error, e.g. `self-signed certificate`, `unable to get local issuer certificate`, `certificate has expired`, or `unsuitable certificate purpose` for an intermediate or leaf whose extended key usage allows neither TLS servers nor any use, such as one limited to e-mail
+- **Unknown**: no trust store could be built, so trust could not be determined (never reported as a problem)
+
+The trusted roots are the system's CA bundle, from `SSL_CERT_FILE` or the usual places on macOS and Linux, and the directories of hashed certificates in `SSL_CERT_DIR` (see `openssl rehash`). A bundle or directory that is set but cannot be used is reported on stderr. Without either, as on Windows, the roots are Mozilla's root list, built into the binary (from the [webpki-root-certs](https://crates.io/crates/webpki-root-certs) crate, under the CDLA-Permissive-2.0 license), and on Windows also the certificates in the Windows root store that it allows for servers, so a CA installed there counts, even one that is not self-signed. Roots that Windows trusts only until a date, and those in its Disallowed store, are left out, but an intermediate in the Disallowed store is not refused. Windows downloads some roots only when its own validation needs them, so a root that Mozilla does not trust and Windows has not downloaded yet reads as untrusted.
 
 An untrusted chain adds an `UNTRUSTED` finding (Warning: shown everywhere, fails the run only with `--fail-on warning`) and caps the configuration grade at C. Because verification happens *after* inspection, expired and self-signed certificates are still fully reported rather than rejected at the handshake.
 
@@ -530,14 +554,17 @@ When you enable revocation checking, TLSChecker will:
 1. First check certificate status via OCSP, which provides real-time revocation information
 2. If OCSP doesn't provide a definitive answer, fall back to CRL checking
 3. Report the certificate as revoked if either method indicates revocation
+4. Check the intermediate certificates too, one at a time from the leaf up, CRL first: a CA's CRL is small, and it is downloaded once for every host whose chain has that intermediate. A revoked intermediate makes the host Critical (`intermediate-revoked`). When the chain is trusted, only the intermediates in the path to the trusted root are checked, alongside the leaf, as clients that trust it rely on no other; the root itself, and anything the server sent beyond it, such as a cross-signed copy of the root, is not checked. Otherwise, after the leaf, the issuer that the revocation check takes for each certificate is checked, one per level. Requests for the intermediates start at most 20 seconds after the first one is checked.
 
-An OCSP response or a CRL counts only if it is signed by the certificate's issuer. For a certificate from a trusted CA, that is the issuer in the path to the trusted root; otherwise, the one in the chain the server presented, if it is a CA.
+An OCSP response or a CRL counts only if it is signed by the certificate's issuer. For a certificate from a trusted CA, that is the issuer in the path to the trusted root; otherwise, the one in the chain the server presented, if it is a CA, so the status of a certificate whose chain is not trusted is only as reliable as that chain.
 
 The revocation status is shown the same way in every output (summary, text, and the dashboard):
 - **Not revoked**: confirmed by OCSP or CRL
 - **Revoked**: the certificate has been revoked, with how or when when available, e.g. `Revoked (via CRL)`
 - **Unknown**: the status could not be determined. The reason — each OCSP responder and CRL distribution point that failed — is shown in `text` output, in JSON as `certificate.revocation.detail`, and in the dashboard's *Not verified* block
-- **Not checked**: revocation was not requested (the default without the flag; in the dashboard, press `r` to check the selected host)
+- **Not checked**: revocation was not requested (the default without the flag; in the dashboard, press `r` to check the selected host), or, for a certificate in the chain, it is not one that clients rely on: the root, a copy of the leaf, or a certificate outside the path checked (see step 4 above)
+
+Each intermediate's status is listed with it in the chain, in `text` output, in the dashboard's certificate explorer and in JSON as `certificate.chain[].revocation`.
 
 Example with a revoked certificate:
 ```sh
@@ -590,6 +617,20 @@ A `tlschecker_revocation_status` metric is exported with the following values:
 - 1 = Good (not revoked)
 - 2 = Unknown
 - 3 = Revoked
+
+##### Credentials
+
+If the Push Gateway is behind basic authentication, pass the credentials in the environment:
+
+```sh
+export TLSCHECKER_PROMETHEUS_USERNAME=ci
+export TLSCHECKER_PROMETHEUS_PASSWORD=…
+tlschecker --prometheus --prometheus-address https://push.example.com example.com
+```
+
+They can also be part of the address (`https://ci:…@push.example.com`), with special characters percent-encoded, but then anyone who can list the machine's processes can read them. A variable that is set takes the place of what the address has. tlschecker leaves both out of its messages.
+
+They are sent to whatever address is configured, and a `tlschecker.toml` in the current directory can configure it: do not export them where you run tlschecker inside directories you do not trust.
 
 ##### Metric labels and the push grouping key
 
@@ -688,7 +729,9 @@ Supported Key Exchanges:
 
 The key exchanges are every group the server takes at TLS 1.3 (post-quantum, elliptic-curve and finite-field), and at TLS 1.2 every elliptic curve (including the legacy ones under 224 bits), then DHE with the size of the server's group and RSA key transport. Each group is found by offering all of them, noting the one the server picks and offering the rest again, so the cost is one handshake per accepted group, plus one. DHE is probed offering no finite-field group, as an older client would, so a server that negotiates `ffdhe2048` with modern clients still shows the group it gives the rest. A TLS 1.2 server with only an ECDSA certificate needs its certificate's curve kept on offer; if it also imposes its own curve order, its TLS 1.2 list can be incomplete. A group the linked OpenSSL cannot offer is never listed, and listing needs OpenSSL 3.2 or later (the vendored build is 3.6).
 
-Because this performs many short handshakes (one per version/cipher), it is slower than a normal check. Results are included in `text`, `json` and the dashboard's explorer.
+The cipher suites are found the same way, among every suite the linked OpenSSL has, and the CAMELLIA, SEED and IDEA ones, except those that need a pre-shared key or a password. Those that need an ECDSA certificate are offered apart, because a server may choose its certificate before the suite. Weak suites (every RC4, 3DES, DES, EXPORT, NULL and anonymous suite OpenSSL has or had, except those that need a pre-shared key, a password or Kerberos) are offered in a ClientHello tlschecker builds itself, because the vendored OpenSSL is built without RC4 and 3DES, and no OpenSSL since 1.1.0 has DES or the EXPORT suites; the server's ServerHello says which suite it takes, so that handshake is never finished. A version counts as supported once the server chooses a suite at it, also when it takes only weak ones, or then ends the handshake because it wants a client certificate. The weak suites go last, NULL, anonymous and EXPORT ones after the rest, because a firewall may block whoever offers them; if one of those offers is met with silence, no more are made and the list is marked as possibly incomplete. A probe that gets no answer is tried once more; if it still gets none, or the server refuses the ClientHello built here even with a suite it takes, the version reads `supported (the cipher list may be incomplete)` (`ciphers_complete: false` in JSON, and a warning on stderr): the suites listed are accepted, but others may be too.
+
+Because this performs many short handshakes, it is slower than a normal check. Results are included in `text`, `json` and the dashboard's explorer.
 
 A scan stops after 5 minutes, so a server that stalls every connection cannot hold up the run. What it found until then is still reported and graded, marked `(may be incomplete: the scan ran out of time)` (`scan.timed_out` in JSON); versions it did not get to read `not tested`, not `not supported`.
 

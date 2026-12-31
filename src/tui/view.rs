@@ -16,7 +16,8 @@ use tlschecker::{SecurityWarning, TLS};
 
 use super::state::{unverified_checks, App, ExportPrompt, FlashKind, OnDemand, Screen, Verdict};
 use crate::{
-    ct_label, key_exchange_text, revocation_label, warning_label, HostOutcome, StatusLabel, Tone,
+    ct_label, key_exchange_text, revocation_label, revocation_label_of, warning_label, HostOutcome,
+    StatusLabel, Tone,
 };
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -734,6 +735,14 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                     ));
                     lines.push(kv("  Signature", link.signature_algorithm.clone()));
                     lines.push(kv("  Key", link.key_label()));
+                    // Only intermediates have one: the leaf's is above.
+                    if link.revocation_status != tlschecker::RevocationStatus::NotChecked {
+                        let label = revocation_label_of(
+                            &link.revocation_status,
+                            link.revocation_detail.as_deref(),
+                        );
+                        lines.push(kv_status("  Revocation", &label));
+                    }
                 }
             }
 
@@ -762,6 +771,13 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                         // This build's OpenSSL cannot offer it (e.g. SSLv3),
                         // or the scan ran out of time first.
                         lines.push(kv(proto.version.label(), "not tested"));
+                    } else if proto.supported && !proto.ciphers_complete {
+                        // A probe got no answer: the list may be missing some.
+                        let value = "supported (cipher list may be incomplete)";
+                        lines.push(kv(proto.version.label(), value));
+                        for cipher in &proto.ciphers {
+                            lines.push(Line::from(Span::raw(format!("      · {}", cipher))));
+                        }
                     } else if proto.supported {
                         lines.push(kv(proto.version.label(), "supported"));
                         for cipher in &proto.ciphers {
@@ -1391,6 +1407,7 @@ mod tests {
                 tested: true,
                 supported: true,
                 ciphers: vec!["TLS_AES_256_GCM_SHA384".to_string()],
+                ciphers_complete: true,
                 key_exchanges: Some(vec![tlschecker::kex::KeyExchange {
                     method: tlschecker::kex::KexMethod::Ecdhe,
                     group: Some("x25519".to_string()),
@@ -1451,6 +1468,19 @@ mod tests {
             "{content}"
         );
         assert!(!content.contains("ran out of time"));
+
+        // And so does a cipher list.
+        if let HostOutcome::Checked(tls) = app.slots[0].as_mut().unwrap() {
+            tls.scan.as_mut().unwrap().protocols[0].ciphers_complete = false;
+        }
+        let content = render_sized(&app, 110, 80);
+        assert!(
+            content.contains(&format!(
+                "  {:<22}supported (cipher list may be incomplete)",
+                "TLSv1.3"
+            )),
+            "{content}"
+        );
 
         // So does a whole scan that ran out of time.
         if let HostOutcome::Checked(tls) = app.slots[0].as_mut().unwrap() {

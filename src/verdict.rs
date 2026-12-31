@@ -13,8 +13,9 @@
 //! # Severities
 //!
 //! - **Critical** — every validating client rejects the certificate now or
-//!   very soon, whatever trust store it uses: expired, revoked, not valid for
-//!   the checked name, or inside the critical expiry window.
+//!   very soon, whatever trust store it uses: expired, revoked or presented
+//!   with a revoked intermediate, not valid for the checked name, or inside
+//!   the critical expiry window.
 //! - **Warning** — the outcome depends on the client or its trust store, or
 //!   security is weakened: self-signed, untrusted chain (private CAs are
 //!   legitimate), chain defects, weak algorithms, keys or key exchanges,
@@ -32,6 +33,7 @@
 //! |---|---|---|---|---|
 //! | `certificate.is_expired` | `expired` | Critical | `EXPIRED` | no |
 //! | `RevocationStatus::Revoked` | `revoked` | Critical | `REVOKED` | no |
+//! | `Chain::revocation_status` `Revoked` | `intermediate-revoked` | Critical | `INTERMEDIATE REVOKED` | no |
 //! | critical expiry window | `expires-soon` | Critical | `EXPIRES SOON` | no |
 //! | warning expiry window | `expires-soon` | Warning | `EXPIRES SOON` | no |
 //! | `HostnameMismatch` | `hostname-mismatch` | Critical | `HOSTNAME MISMATCH` | yes |
@@ -174,6 +176,9 @@ pub enum FindingCode {
     Expired,
     /// The certificate was reported revoked (OCSP or CRL).
     Revoked,
+    /// An intermediate the host presented was reported revoked
+    /// (`--check-revocation`).
+    IntermediateRevoked,
     /// The certificate is inside an expiry window (see the module docs).
     ExpiresSoon,
     /// The certificate is not valid for the checked name.
@@ -214,6 +219,7 @@ impl FindingCode {
     pub const ALL: &'static [FindingCode] = &[
         FindingCode::Expired,
         FindingCode::Revoked,
+        FindingCode::IntermediateRevoked,
         FindingCode::ExpiresSoon,
         FindingCode::HostnameMismatch,
         FindingCode::SelfSigned,
@@ -238,6 +244,7 @@ impl FindingCode {
         match self {
             FindingCode::Expired => "expired",
             FindingCode::Revoked => "revoked",
+            FindingCode::IntermediateRevoked => "intermediate-revoked",
             FindingCode::ExpiresSoon => "expires-soon",
             FindingCode::HostnameMismatch => "hostname-mismatch",
             FindingCode::SelfSigned => "self-signed",
@@ -263,6 +270,7 @@ impl FindingCode {
         match self {
             FindingCode::Expired => "EXPIRED",
             FindingCode::Revoked => "REVOKED",
+            FindingCode::IntermediateRevoked => "INTERMEDIATE REVOKED",
             FindingCode::ExpiresSoon => "EXPIRES SOON",
             FindingCode::HostnameMismatch => "HOSTNAME MISMATCH",
             FindingCode::SelfSigned => "SELF-SIGNED",
@@ -284,14 +292,18 @@ impl FindingCode {
 
     /// Whether [`VerdictPolicy::allow`] may accept this finding.
     ///
-    /// False only for `expired`, `revoked` and `expires-soon`: those are about
-    /// the certificate's lifetime, and accepting them would hide exactly the
-    /// failures a checker exists to catch. `--fail-on never` reports them
+    /// False only for `expired`, `revoked`, `intermediate-revoked` and
+    /// `expires-soon`: those are about the certificate's lifetime, and
+    /// accepting them would hide exactly the failures a checker exists to
+    /// catch. `--fail-on never` reports them
     /// without failing, and `--min-validity` tunes the expiry window.
     pub fn is_allowable(self) -> bool {
         !matches!(
             self,
-            FindingCode::Expired | FindingCode::Revoked | FindingCode::ExpiresSoon
+            FindingCode::Expired
+                | FindingCode::Revoked
+                | FindingCode::IntermediateRevoked
+                | FindingCode::ExpiresSoon
         )
     }
 }
@@ -573,6 +585,27 @@ pub fn assess(tls: &TLS, policy: &VerdictPolicy) -> Assessment {
             format!("Certificate is revoked: {}", reason),
         );
     }
+    let mut revoked = Vec::new();
+    for link in cert.chain.iter().flatten() {
+        let RevocationStatus::Revoked(reason) = &link.revocation_status else {
+            continue;
+        };
+        let message = match link.subject.as_str() {
+            "None" => {
+                format!("An intermediate certificate without a common name is revoked: {reason}")
+            }
+            name => format!("Intermediate certificate '{name}' is revoked: {reason}"),
+        };
+        // The same intermediate may be presented twice.
+        if !revoked.contains(&message) {
+            revoked.push(message.clone());
+            push(
+                FindingCode::IntermediateRevoked,
+                Severity::Critical,
+                message,
+            );
+        }
+    }
     if cert.is_self_signed {
         push(
             FindingCode::SelfSigned,
@@ -658,6 +691,52 @@ mod tests {
     }
 
     // 3
+    /// A chain with a leaf, an intermediate whose status is `intermediate`,
+    /// and a root that is not checked.
+    fn with_intermediate(intermediate: RevocationStatus) -> TLS {
+        let mut tls = make_test_tls();
+        let link = tls.certificate.chain.as_ref().unwrap()[0].clone();
+        let mut middle = link.clone();
+        middle.subject = "Test Intermediate".to_string();
+        middle.revocation_status = intermediate;
+        let mut root = link.clone();
+        root.subject = "Test CA Root".to_string();
+        tls.certificate.chain = Some(vec![link, middle.clone(), middle, root]);
+        tls
+    }
+
+    #[test]
+    fn test_revoked_intermediate_is_critical_and_cannot_be_allowed() {
+        let revoked = with_intermediate(RevocationStatus::Revoked("Revoked at now".to_string()));
+        for allow in [vec![], vec![FindingCode::IntermediateRevoked]] {
+            let a = revoked.assess(&VerdictPolicy {
+                allow,
+                ..VerdictPolicy::default()
+            });
+            assert_eq!(a.verdict, Verdict::Critical);
+            // Presented twice, reported once.
+            assert_eq!(codes(&a), vec![FindingCode::IntermediateRevoked]);
+            assert_eq!(
+                a.findings[0].message,
+                "Intermediate certificate 'Test Intermediate' is revoked: Revoked at now"
+            );
+            assert!(!a.findings[0].allowed);
+        }
+        assert!(
+            revoked.certificate.chain.as_ref().unwrap()[0].revocation_status
+                == RevocationStatus::NotChecked
+        );
+
+        for status in [
+            RevocationStatus::Good,
+            RevocationStatus::Unknown,
+            RevocationStatus::NotChecked,
+        ] {
+            let a = with_intermediate(status).assess(&VerdictPolicy::default());
+            assert_eq!(a.verdict, Verdict::Healthy);
+        }
+    }
+
     #[test]
     fn test_revoked_is_critical() {
         let mut tls = make_test_tls();
@@ -919,6 +998,7 @@ mod tests {
             allow: vec![
                 FindingCode::Expired,
                 FindingCode::Revoked,
+                FindingCode::IntermediateRevoked,
                 FindingCode::ExpiresSoon,
             ],
             ..VerdictPolicy::default()
@@ -1106,6 +1186,7 @@ mod tests {
                     tested: true,
                     supported: true,
                     ciphers: ciphers.iter().map(|c| c.to_string()).collect(),
+                    ciphers_complete: true,
                     key_exchanges: None,
                     key_exchanges_complete: false,
                 }],
@@ -1253,7 +1334,7 @@ mod tests {
     // 17
     #[test]
     fn test_finding_code_strings() {
-        assert_eq!(FindingCode::ALL.len(), 18);
+        assert_eq!(FindingCode::ALL.len(), 19);
         for code in FindingCode::ALL {
             assert_eq!(code.as_str().parse::<FindingCode>(), Ok(*code));
             assert_eq!(
@@ -1265,7 +1346,10 @@ mod tests {
                 code.is_allowable(),
                 !matches!(
                     code,
-                    FindingCode::Expired | FindingCode::Revoked | FindingCode::ExpiresSoon
+                    FindingCode::Expired
+                        | FindingCode::Revoked
+                        | FindingCode::IntermediateRevoked
+                        | FindingCode::ExpiresSoon
                 )
             );
         }

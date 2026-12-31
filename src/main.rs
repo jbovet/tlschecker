@@ -13,7 +13,8 @@ mod json;
 mod metrics;
 mod tui;
 
-use clap::{Parser, ValueEnum};
+use clap::error::{ContextKind, ContextValue};
+use clap::{CommandFactory, Parser, ValueEnum};
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Attribute, Cell, CellAlignment, Color, ContentArrangement, Table};
 
@@ -160,6 +161,10 @@ struct Args {
     prometheus: bool,
 
     /// Prometheus Push Gateway URL [default: http://localhost:9091]
+    ///
+    /// For a gateway behind basic authentication, set the environment variables
+    /// TLSCHECKER_PROMETHEUS_USERNAME and TLSCHECKER_PROMETHEUS_PASSWORD rather
+    /// than putting the credentials in this URL.
     #[arg(long)]
     prometheus_address: Option<String>,
 
@@ -480,7 +485,16 @@ pub(crate) struct StatusLabel<'a> {
 /// library's reason with its leading "Revoked " dropped, since the text
 /// already says so; for `Unknown` it is why the check failed.
 pub(crate) fn revocation_label(cert: &tlschecker::CertificateInfo) -> StatusLabel<'_> {
-    match &cert.revocation_status {
+    revocation_label_of(&cert.revocation_status, cert.revocation_detail.as_deref())
+}
+
+/// [`revocation_label`] for any certificate of the chain, given its status and
+/// why it is unknown.
+pub(crate) fn revocation_label_of<'a>(
+    status: &'a RevocationStatus,
+    detail: Option<&'a str>,
+) -> StatusLabel<'a> {
+    match status {
         RevocationStatus::Good => StatusLabel {
             text: "Not revoked",
             detail: None,
@@ -493,7 +507,7 @@ pub(crate) fn revocation_label(cert: &tlschecker::CertificateInfo) -> StatusLabe
         },
         RevocationStatus::Unknown => StatusLabel {
             text: "Unknown",
-            detail: cert.revocation_detail.as_deref(),
+            detail,
             tone: Tone::Unverified,
         },
         RevocationStatus::NotChecked => StatusLabel {
@@ -773,7 +787,14 @@ impl Formatter for TextFormat {
                     if !proto.tested {
                         writeln!(output, "  {}: not tested{untested}", proto.version).unwrap();
                     } else if proto.supported {
-                        writeln!(output, "  {}: supported", proto.version).unwrap();
+                        // A probe got no answer: what is listed is accepted,
+                        // but the list may be missing some.
+                        let partial = if proto.ciphers_complete {
+                            ""
+                        } else {
+                            " (the cipher list may be incomplete)"
+                        };
+                        writeln!(output, "  {}: supported{partial}", proto.version).unwrap();
                         for cipher in &proto.ciphers {
                             writeln!(output, "    - {}", cipher).unwrap();
                         }
@@ -852,6 +873,20 @@ impl Formatter for TextFormat {
                     writeln!(output, "\tIssuer: {:?}", c.issuer).unwrap();
                     writeln!(output, "\tSignature algorithm: {:?}", c.signature_algorithm).unwrap();
                     writeln!(output, "\tKey: {:?}", c.key_label()).unwrap();
+                    // Only intermediates have one: the leaf's is above.
+                    if c.revocation_status != RevocationStatus::NotChecked {
+                        let label = revocation_label_of(
+                            &c.revocation_status,
+                            c.revocation_detail.as_deref(),
+                        );
+                        match label.detail {
+                            Some(detail) => {
+                                writeln!(output, "\tRevocation: {} ({})", label.text, detail)
+                            }
+                            None => writeln!(output, "\tRevocation: {}", label.text),
+                        }
+                        .unwrap();
+                    }
                 }
             }
         }
@@ -1114,7 +1149,12 @@ struct FinalConfig {
 
 impl FinalConfig {
     fn from_merged_config(config: Config) -> Result<Self, ConfigError> {
-        let addresses = config.hosts.unwrap_or_default();
+        let addresses: Vec<String> = config
+            .hosts
+            .unwrap_or_default()
+            .iter()
+            .map(|address| without_credentials(address))
+            .collect();
 
         if addresses.is_empty() {
             return Err(ConfigError::Validation(
@@ -1487,9 +1527,33 @@ fn use_dashboard(
     stdout_is_tty && !output_explicit && !export_pem && !no_dashboard
 }
 
+/// [`Args::parse`], except that a usage error does not quote a value that may
+/// hold credentials, as in `--prometheus=http://user:password@gateway` (#272).
+fn parse_args() -> Args {
+    Args::try_parse().unwrap_or_else(|error| {
+        // `--help` and `--version` come as errors too. The arguments are looked
+        // at as well because `--allow` splits its value at commas, and the
+        // error may quote a piece without the `@`.
+        let quotes_value = error.get(ContextKind::InvalidValue).is_some();
+        let credentials = std::env::args_os().any(|a| a.to_string_lossy().contains('@'));
+        if !error.use_stderr() || !(error.to_string().contains('@') || quotes_value && credentials)
+        {
+            error.exit();
+        }
+        let argument = match error.get(ContextKind::InvalidArg) {
+            Some(ContextValue::String(argument)) if !argument.contains('@') => argument,
+            _ => "an argument",
+        };
+        let message = format!(
+            "unexpected value for '{argument}' (not shown because it may hold credentials)"
+        );
+        Args::command().error(error.kind(), message).exit()
+    })
+}
+
 fn main() -> std::process::ExitCode {
     // clap exits on its own: 2 for usage errors, 0 for --help / --version.
-    let cli = Args::parse();
+    let cli = parse_args();
 
     // Diagnostics (errors, warnings) go to stderr so stdout stays a clean
     // machine-readable stream — e.g. `-o json ... | jq` is not corrupted by
@@ -1768,6 +1832,7 @@ fn cli_hosts(addresses: &[String], hosts_file: Option<&str>) -> Result<Vec<Strin
         }
         let text = std::io::read_to_string(std::io::stdin())
             .map_err(|e| ConfigError::Io(format!("cannot read hosts from stdin: {e}")))?;
+        warn_of_ignored_hosts(&text, "the host list on stdin");
         Ok(parse_host_list(&text))
     };
 
@@ -1782,8 +1847,13 @@ fn cli_hosts(addresses: &[String], hosts_file: Option<&str>) -> Result<Vec<Strin
     match hosts_file {
         Some("-") => hosts.extend(read_stdin()?),
         Some(path) => {
-            let text = std::fs::read_to_string(path)
-                .map_err(|e| ConfigError::Io(format!("cannot read hosts file '{path}': {e}")))?;
+            let text = std::fs::read_to_string(path).map_err(|e| {
+                // A URL with credentials, given to the wrong flag.
+                let hide = path.contains("://") && path.contains('@');
+                let path = if hide { HIDDEN_ADDRESS } else { path };
+                ConfigError::Io(format!("cannot read hosts file '{path}': {e}"))
+            })?;
+            warn_of_ignored_hosts(&text, &format!("hosts file '{path}'"));
             hosts.extend(parse_host_list(&text));
         }
         None => {}
@@ -1798,15 +1868,64 @@ fn cli_hosts(addresses: &[String], hosts_file: Option<&str>) -> Result<Vec<Strin
 fn parse_host_list(text: &str) -> Vec<String> {
     text.trim_start_matches('\u{feff}')
         .lines()
-        .flat_map(|line| {
-            let end = line
-                .char_indices()
-                .find(|&(i, c)| c == '#' && (i == 0 || line[..i].ends_with(char::is_whitespace)))
-                .map_or(line.len(), |(i, _)| i);
-            line[..end].split_whitespace()
-        })
+        .flat_map(|line| split_comment(line).0.split_whitespace())
         .map(str::to_string)
         .collect()
+}
+
+/// Splits a line of a host list before the `#` that starts its comment.
+fn split_comment(line: &str) -> (&str, &str) {
+    let end = line
+        .char_indices()
+        .find(|&(i, c)| c == '#' && (i == 0 || line[..i].ends_with(char::is_whitespace)))
+        .map_or(line.len(), |(i, _)| i);
+    line.split_at(end)
+}
+
+/// Warns when a comment may have taken hosts out of a list, which would
+/// otherwise go unnoticed (#277).
+fn warn_of_ignored_hosts(text: &str, source: &str) {
+    if let Some((line, words)) = words_lost_to_comments(text) {
+        warn!(
+            "{words} word(s) in {source} that may be hosts were not read, because a '#' before \
+             them starts a comment (first in line {line}); write one host per line"
+        );
+    }
+}
+
+/// The first line of a host list where a comment seems to hide hosts, and how
+/// many words are hidden that way in the whole list. Commands may print many
+/// hosts on a line, where one value starting with `#` hides all those after it.
+///
+/// It is a guess, since people name hosts in comments too
+/// (`10.0.0.5 # db.example.com`). When the list is a single line, one word that
+/// looks like a host is enough, not counting the one with the `#`. Otherwise it
+/// takes two, after a host: a line that starts with `#` is how people disable
+/// hosts, so those lost to a value like that at the start of a line are missed.
+fn words_lost_to_comments(text: &str) -> Option<(usize, usize)> {
+    let looks_like_host =
+        |word: &&str| word.contains(['.', ':']) && !word.ends_with(['.', ':', ',', ';']);
+    let lines: Vec<(usize, &str)> = (1..)
+        .zip(text.trim_start_matches('\u{feff}').lines())
+        .filter(|(_, line)| !line.trim().is_empty())
+        .collect();
+    let mut first = None;
+    let mut words = 0;
+    for &(number, line) in &lines {
+        let (hosts, comment) = split_comment(line);
+        let lost = || comment.split_whitespace().skip(1);
+        let like_hosts = lost().filter(looks_like_host).count();
+        let hides_hosts = if lines.len() == 1 {
+            like_hosts >= 1
+        } else {
+            like_hosts >= 2 && !hosts.trim().is_empty()
+        };
+        if hides_hosts {
+            first.get_or_insert(number);
+            words += lost().count();
+        }
+    }
+    first.map(|line| (line, words))
 }
 
 /// Loads and merges configuration from multiple sources.
@@ -1906,6 +2025,42 @@ fn written_default_port(address: &str, url: &Url) -> Option<u16> {
         .then_some(default)
 }
 
+/// A host as given, without the credentials of a URL (`https://user:pw@host`).
+/// A check never uses them, and the address is shown wherever the host is: a
+/// Push Gateway's address lands here when it follows `--prometheus`, which
+/// takes no value, instead of `--prometheus-address` (#272).
+///
+/// An address with an `@` also loses its path, which a check does not use
+/// either: a password with a `/`, `?`, `#` or `\` ends the host there, and
+/// the rest of it would be shown as the path. When what comes before that may
+/// be the start of the credentials, because it has a `:` or an `@`, nothing
+/// says which part is the host, and the result is [`HIDDEN_ADDRESS`].
+fn without_credentials(address: &str) -> String {
+    if !address.contains('@') {
+        return address.to_string();
+    }
+    let is_scheme = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    };
+    let start = match address.find("://") {
+        Some(end) if is_scheme(&address[..end]) => end + 3,
+        _ => 0,
+    };
+    let (scheme, rest) = address.split_at(start);
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
+    if path.contains('@') && authority.contains([':', '@']) {
+        return HIDDEN_ADDRESS.to_string();
+    }
+    let host = authority.rfind('@').map_or(0, |at| at + 1);
+    format!("{scheme}{}", &authority[host..])
+}
+
+/// Stands for an address that cannot be shown; [`parse_host_port`] refuses it.
+const HIDDEN_ADDRESS: &str = "***";
+
 /// Parses a hostname/address specification that may include a port.
 ///
 /// Supports multiple input formats:
@@ -1934,6 +2089,14 @@ fn written_default_port(address: &str, url: &Url) -> Option<u16> {
 /// - If no port is specified, returns `None` for the port (defaults to 443)
 /// - URL schemes (http://, https://) are stripped and ignored
 fn parse_host_port(address: &str) -> Result<HostPort, String> {
+    if address == HIDDEN_ADDRESS {
+        return Err(
+            "Invalid address: it has an '@' after its host, so it may hold credentials and is \
+             not shown; give the host and port alone"
+                .to_string(),
+        );
+    }
+
     // Try to fix common user mistakes by adding https:// if missing a scheme
     let address_with_scheme = if !address.contains("://") {
         format!("https://{}", address)
@@ -2002,6 +2165,32 @@ pub(crate) mod tests {
             connect_timeout: Duration::from_secs(1),
             concurrency: DEFAULT_CONCURRENCY,
         }
+    }
+
+    #[test]
+    fn test_hosts_lose_their_credentials_and_nothing_else() {
+        for (address, expected) in [
+            ("https://user:s3cret@a.com:8443/x", "https://a.com:8443"),
+            ("https://user:s3@cret@a.com", "https://a.com"),
+            ("user@a.com:443", "a.com:443"),
+            ("http://user:pw@[::1]:80", "http://[::1]:80"),
+            // An '@' in the path leaves the host alone.
+            ("https://a.com/path@b.com", "https://a.com"),
+            ("https://a.com?q=x@b.com", "https://a.com"),
+            // A password with one of the characters that end the host.
+            ("http://bob:s3/cret@a.com:1/x", HIDDEN_ADDRESS),
+            ("http://bob:12#cret@a.com:1", HIDDEN_ADDRESS),
+            ("http://bob:s3?cret@a.com:1", HIDDEN_ADDRESS),
+            ("http://bob:s3\\cret@a.com:1", HIDDEN_ADDRESS),
+            ("http://bob:s@3/cret@a.com:1", HIDDEN_ADDRESS),
+            ("bob:s3cret://x@a.com:1", HIDDEN_ADDRESS),
+            ("https://a.com/path?q#f", "https://a.com/path?q#f"),
+            ("a.com:8443", "a.com:8443"),
+            ("[::1]:8443", "[::1]:8443"),
+        ] {
+            assert_eq!(without_credentials(address), expected);
+        }
+        assert!(parse_host_port(HIDDEN_ADDRESS).is_err());
     }
 
     #[test]
@@ -2637,6 +2826,8 @@ pub(crate) mod tests {
                     signature_algorithm: "sha256WithRSAEncryption".to_string(),
                     key_algorithm: "RSA".to_string(),
                     key_bits: 2048,
+                    revocation_status: RevocationStatus::NotChecked,
+                    revocation_detail: None,
                 }]),
                 revocation_status: RevocationStatus::NotChecked,
                 revocation_detail: None,
@@ -2743,6 +2934,44 @@ pub(crate) mod tests {
         );
         assert_eq!(chain[1]["key"]["bits"], 1024);
         assert!(chain[2]["key"].is_null() && chain[2].get("key").is_some());
+    }
+
+    /// Each intermediate's revocation, once checked, in the chain listing and
+    /// the JSON; the leaf's entry repeats the certificate's.
+    #[test]
+    fn test_chain_revocation_in_text_and_json() {
+        let mut tls = make_test_tls();
+        let leaf = tls.certificate.chain.as_ref().unwrap()[0].clone();
+        let mut middle = leaf.clone();
+        middle.subject = "Test Intermediate".to_string();
+        let mut root = leaf.clone();
+        root.subject = "Test CA Root".to_string();
+        tls.certificate.chain = Some(vec![leaf, middle, root]);
+        tls.apply_chain_revocation(vec![
+            (RevocationStatus::Good, None),
+            (
+                RevocationStatus::Revoked("Revoked at now".to_string()),
+                None,
+            ),
+            (RevocationStatus::NotChecked, None),
+        ]);
+
+        let text = TextFormat.format(&reports(vec![tls.clone()]));
+        let chain = &text[text.find("Additional Certificates").unwrap()..];
+        assert_eq!(chain.matches("\tRevocation: ").count(), 1, "{chain}");
+        assert!(chain.contains("\tKey: \"RSA 2048-bit\"\n\tRevocation: Revoked (at now)\n"));
+        assert!(text.contains("INTERMEDIATE REVOKED"), "{text}");
+
+        let v: serde_json::Value =
+            serde_json::from_str(&JsonFormat.format(&reports(vec![tls]))).unwrap();
+        let r = &v["results"][0];
+        let chain = &r["certificate"]["chain"];
+        assert_eq!(chain[0]["revocation"]["status"], "good");
+        assert_eq!(chain[1]["revocation"]["status"], "revoked");
+        assert_eq!(chain[1]["revocation"]["reason"], "Revoked at now");
+        assert_eq!(chain[2]["revocation"]["status"], "not_checked");
+        assert_eq!(r["status"]["verdict"], "critical");
+        assert_eq!(r["status"]["findings"][0]["code"], "intermediate-revoked");
     }
 
     #[test]
@@ -3154,6 +3383,44 @@ pub(crate) mod tests {
         );
     }
 
+    /// #277: one value starting with `#` hides every host after it on its line.
+    #[test]
+    fn test_words_lost_to_comments_in_a_host_list() {
+        for (text, lost) in [
+            ("a.example #x b.example c.example", Some((1, 2))),
+            ("\u{feff}\n a.example #x intranet:8443\r\n\n", Some((2, 1))),
+            // The value may have spaces, and may come first.
+            ("a.example # x y b.example", Some((1, 3))),
+            ("#x a.example b.example\n", Some((1, 2))),
+            // Several hosts per line, in a list of several lines.
+            (
+                "# made by x\na.example #x b.example c.example",
+                Some((2, 2)),
+            ),
+            (
+                "a.example #x b.example c.example\nd.example\ne.example #x f.example g.example",
+                Some((1, 4)),
+            ),
+            (
+                "# made by x\na.example #x y b.example c.example",
+                Some((2, 3)),
+            ),
+            // Nothing that looks like a host is lost.
+            ("a.example b.example", None),
+            ("a.example b.example #x", None),
+            ("a.example  # production, e.g. for: x", None),
+            ("https://a.example/#x b.example", None),
+            // Comments that name hosts, in a list someone wrote.
+            ("10.0.0.5 # db.example\nb.example\n", None),
+            ("a.example # was b.example\nd.example\n", None),
+            ("a.example # b.example, c.example\nd.example\n", None),
+            ("# a.example b.example\nc.example\n", None),
+            ("", None),
+        ] {
+            assert_eq!(words_lost_to_comments(text), lost, "{text:?}");
+        }
+    }
+
     #[test]
     fn test_cli_hosts_appends_hosts_file() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -3234,6 +3501,7 @@ pub(crate) mod tests {
                     tested: true,
                     supported: true,
                     ciphers: vec!["TLS_AES_256_GCM_SHA384".to_string()],
+                    ciphers_complete: true,
                     key_exchanges: None,
                     key_exchanges_complete: false,
                 },
@@ -3242,6 +3510,7 @@ pub(crate) mod tests {
                     tested: true,
                     supported: false,
                     ciphers: vec![],
+                    ciphers_complete: false,
                     key_exchanges: None,
                     key_exchanges_complete: false,
                 },
@@ -3250,6 +3519,7 @@ pub(crate) mod tests {
                     tested: false,
                     supported: false,
                     ciphers: vec![],
+                    ciphers_complete: false,
                     key_exchanges: None,
                     key_exchanges_complete: false,
                 },
@@ -3276,6 +3546,7 @@ pub(crate) mod tests {
                 tested: false,
                 supported: false,
                 ciphers: vec![],
+                ciphers_complete: false,
                 key_exchanges: None,
                 key_exchanges_complete: false,
             }],
@@ -3307,6 +3578,7 @@ pub(crate) mod tests {
             tested: true,
             supported: true,
             ciphers: vec![],
+            ciphers_complete: true,
             key_exchanges,
             key_exchanges_complete: true,
         };
@@ -3393,6 +3665,47 @@ pub(crate) mod tests {
         );
     }
 
+    /// A cipher list that may be missing suites says so, in text and JSON;
+    /// JSON has `null` for a version that is not supported.
+    #[test]
+    fn test_an_incomplete_cipher_list_says_so() {
+        use tlschecker::probe::{ProtoVersion, ProtocolSupport, TlsScan};
+        let protocol = |version, supported, ciphers_complete| ProtocolSupport {
+            version,
+            tested: true,
+            supported,
+            ciphers: if supported {
+                vec!["DES-CBC3-SHA".to_string()]
+            } else {
+                vec![]
+            },
+            ciphers_complete,
+            key_exchanges: None,
+            key_exchanges_complete: false,
+        };
+        let mut tls_entry = make_test_tls();
+        tls_entry.scan = Some(TlsScan {
+            timed_out: false,
+            protocols: vec![
+                protocol(ProtoVersion::Tls1_0, false, false),
+                protocol(ProtoVersion::Tls1_1, true, true),
+                protocol(ProtoVersion::Tls1_2, true, false),
+            ],
+        });
+        let reports = reports(vec![tls_entry]);
+        let text = TextFormat.format(&reports);
+        assert!(
+            text.contains("  TLSv1.2: supported (the cipher list may be incomplete)\n"),
+            "{text}"
+        );
+        assert!(text.contains("  TLSv1.1: supported\n"), "{text}");
+        let v: serde_json::Value = serde_json::from_str(&JsonFormat.format(&reports)).unwrap();
+        let protocols = &v["results"][0]["scan"]["protocols"];
+        assert!(protocols[0]["ciphers_complete"].is_null());
+        assert_eq!(protocols[1]["ciphers_complete"], true);
+        assert_eq!(protocols[2]["ciphers_complete"], false);
+    }
+
     #[test]
     fn test_json_format_includes_scan_when_present() {
         let mut tls_entry = make_test_tls();
@@ -3403,6 +3716,7 @@ pub(crate) mod tests {
                 tested: true,
                 supported: true,
                 ciphers: vec!["ECDHE-RSA-AES256-GCM-SHA384".to_string()],
+                ciphers_complete: true,
                 key_exchanges: None,
                 key_exchanges_complete: false,
             }],

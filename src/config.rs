@@ -94,7 +94,7 @@ impl Config {
             fs::read_to_string(path.as_ref()).map_err(|e| ConfigError::Io(e.to_string()))?;
 
         let config: Config =
-            toml::from_str(&content).map_err(|e| ConfigError::Parse(parse_error(&e)))?;
+            toml::from_str(&content).map_err(|e| ConfigError::Parse(parse_error(&e, &content)))?;
 
         Ok(config)
     }
@@ -296,12 +296,41 @@ pub enum ConfigError {
 /// The parser's report: position, offending line, caret, then its message. The
 /// message quotes values with their escapes decoded, so a `\n` in one would
 /// start a line of its own; it is escaped to stay on one.
-fn parse_error(error: &toml::de::Error) -> String {
+///
+/// If `content`, the file, may hold the credentials of a Push Gateway's
+/// address, which end in an `@`, the line is left out, and so is a value like
+/// that in the message (#272). They are not looked for within the line: what
+/// makes it an error is often a quote, a backslash or a line break in the
+/// password, so nothing on it says where the password starts or ends.
+fn parse_error(error: &toml::de::Error, content: &str) -> String {
     let report = error.to_string();
-    match escape(error.message()) {
+    let message = escape(error.message());
+    if content.contains('@') {
+        let position = report.lines().next().unwrap_or_default();
+        return format!(
+            "{position}\n{}\n(the line is not shown because the file may hold credentials)\n",
+            without_value(&message)
+        );
+    }
+    match message {
         Cow::Borrowed(_) => report,
         Cow::Owned(escaped) => report.replace(error.message(), &escaped),
     }
+}
+
+/// The message without the value it quotes, if that may hold credentials:
+/// `invalid type: string "***", expected a boolean`.
+fn without_value(message: &str) -> Cow<'_, str> {
+    if !message.contains('@') && !message.contains("://") {
+        return Cow::Borrowed(message);
+    }
+    let start = message.find('"').map_or(0, |i| i + 1);
+    let end = message.rfind("\", expected ").unwrap_or(message.len());
+    Cow::Owned(format!(
+        "{}***{}",
+        &message[..start],
+        &message[end.max(start)..]
+    ))
 }
 
 impl std::fmt::Display for ConfigError {
@@ -671,6 +700,49 @@ mod tests {
             .unwrap();
         let config = Config::from_file(temp_file.path()).unwrap();
         assert_eq!(config.fail_on, Some(FailOn::Warning));
+    }
+
+    /// The line quoted in a parse error is often the one with the Push
+    /// Gateway's password, since a quote or a backslash in it breaks the TOML
+    /// (#272).
+    #[test]
+    fn test_parse_errors_leave_out_credentials() {
+        let error = |toml: &str| {
+            let mut file = NamedTempFile::new().unwrap();
+            file.write_all(toml.as_bytes()).unwrap();
+            Config::from_file(file.path()).unwrap_err().to_string()
+        };
+        for line in [
+            r#"address = "http://bob:s3\qcret@gw:9091""#,
+            r#"address = "http://bob:s3"cret@gw:9091""#,
+            r#"address = "bob:s3\qcret@gw:9091" # see https://wiki/push"#,
+            r#"address = "bob:s3://\qcret@gw""#,
+            r#"address = bob:s3cret@gw:9091"#,
+            r#"address = bob:s3"cret@gw:9091"#,
+            // The rest of the password is on the next line.
+            "address = \"http://bob:s3\ncret@gw:9091\"",
+            "address = \"http://bob:\ns3cret\n@gw:9091\"",
+            r#"address = ["http://bob:s3cret@gw:9091"]"#,
+            r#"enabled = "http://bob:s3cret@gw:9091""#,
+            r#"enabled = "bob:s3cret@gw:9091""#,
+        ] {
+            let error = error(&format!("[prometheus]\n{line}\n"));
+            assert!(
+                error.contains("TOML parse error at line "),
+                "{line}: {error}"
+            );
+            for secret in ["bob", "s3", "cret"] {
+                assert!(!error.contains(secret), "{line}: {error}");
+            }
+        }
+        let error_of_value = error("prometheus = \"http://bob:s3cret@gw\"");
+        assert!(
+            error_of_value.contains("invalid type: string \"***\", expected struct"),
+            "{error_of_value}"
+        );
+        // The line is quoted when the file has no credentials.
+        let other = error("hosts = [\"a.com\", b]");
+        assert!(other.contains("1 | hosts = [\"a.com\", b]\n"), "{other}");
     }
 
     #[test]

@@ -8,6 +8,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- Credentials in the Push Gateway's address are no longer printed (#272). A
+  push that failed, as with a wrong password, logged the whole URL. So did an
+  error in the configuration file at that line: no line is quoted now if the
+  file has an `@`. And so did giving the address by mistake to `--prometheus`,
+  which takes no value, or to another option. The credentials can now be given
+  in the environment instead, as `TLSCHECKER_PROMETHEUS_USERNAME` and
+  `TLSCHECKER_PROMETHEUS_PASSWORD`. If your gateway needs them, check the logs
+  of past runs, and change the password if they show it.
+- `--check-revocation` now checks the intermediate certificates too (#270).
+  Each one is checked against its own issuer, one at a time from the leaf up,
+  and from its CRL first, which is downloaded once for every host that
+  presents it. A trusted chain has only the intermediates in its path to the
+  trusted root checked, alongside the leaf; a chain that is not trusted, the
+  issuer that the revocation check takes at each level, after the leaf. No
+  request for them starts more than 20 seconds after the first is checked.
+  Each status is listed with its certificate in the chain: in text output, in
+  the dashboard's explorer and in JSON as the new key
+  `certificate.chain[].revocation`. The dashboard's `r` checks them too.
 - Certificate names, SANs and URLs were printed with their control characters
   intact, so a checked host could forge report lines about other hosts, send
   escape sequences to the terminal, or issue workflow commands in a CI log.
@@ -76,12 +94,82 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that does, and serve a chain with it in front of the real issuer, so that a
   response or CRL signed with that key reports the certificate as good (#274).
   For a certificate from a trusted CA, the issuer now comes from the path that
-  trust validation built, also when a certificate in front of the real issuer
-  makes that fail. Otherwise it must also be a CA, and not have an EC key on a
-  curve given by its parameters. This takes a trust store: without one, as in
-  the Windows build, a made-up RSA key cannot be told apart (see #271).
+  trust validation built, also when certificates placed in front of a real
+  issuer, at any level, make that fail; a chain with more of them than can be
+  tried gives `unknown`. Otherwise it must also be a CA, and not have an EC key
+  on a curve given by its parameters. Such a chain is reported as untrusted,
+  and its revocation status is only as good as the issuer it presents: one
+  that leaves out the real issuer can still have a made-up RSA one counted.
 - OCSP gave no result when the issuer came from the trust store rather than
   from the chain the server presented, and signed its responses itself.
+- Chain trust was never checked on Windows (#269). The Windows build found no
+  CA bundle, so trust read `unknown`, which is never a finding, and the grade
+  still called the chain valid. Without a CA bundle, tlschecker now uses
+  Mozilla's root list, built into the binary, and on Windows also the roots in
+  the Windows certificate store, so a CA installed there counts, even one
+  that is not self-signed. Roots that Windows trusts only until a date, and
+  those in its Disallowed store, are left out; a distrusted intermediate is
+  not refused. An untrusted chain is now a Warning on Windows too, as are the
+  issuers its revocation check may use. Linux images without CA certificates
+  get the built-in roots as well. A CA bundle (`SSL_CERT_FILE`) or a
+  directory of hashed certificates (`SSL_CERT_DIR`, now read too) still
+  replaces them all, and one that is set but cannot be used is now reported
+  on stderr. Windows downloads some roots only when its own validation needs
+  them, so a root that Mozilla does not trust and Windows has not downloaded
+  yet reads untrusted. When trust cannot be determined at all, the grade now
+  says so.
+- A chain through an intermediate limited to other uses, such as e-mail or
+  code signing, read as trusted, though TLS clients reject it, and so did a
+  leaf limited that way (#271). The extended key usage of the certificates
+  in the trusted path, other than the root, must now allow TLS servers, or
+  any use.
+- A chain signature that cannot be checked against the issuer's key at all,
+  such as an ECDSA signature and an RSA key, was not reported (#273). It is
+  now an invalid chain signature finding, like one that does not match, with
+  the reason. This mattered most where trust was not checked, as on Windows.
+  A signature algorithm or digest that this build does not have is not
+  reported, and neither is a root's own signature.
+- `--scan` never asked for RC4, 3DES, single DES or EXPORT suites, because
+  the vendored OpenSSL cannot offer them, and never asked for NULL or
+  anonymous suites at all, so a server accepting them read as clean (#268).
+  They are now offered in a ClientHello that tlschecker builds itself, which
+  needs no support from OpenSSL, since the server's answer names the suite it
+  takes. A version now counts as supported once the server chooses a suite at
+  it, so also when it takes only weak suites there, or when a TLS 1.2 server
+  then asks for a client certificate, which read as not supported. Public
+  hosts that still take 3DES, google.com among them, now get the weak cipher
+  finding. A probe that got no answer used to read as a refusal; it is now
+  tried once more, and a cipher list that may be missing suites says so: in
+  text, in the dashboard, on stderr and in the new JSON key
+  `scan.protocols[].ciphers_complete`. Suites are now found by offering all of
+  them and dropping the one the server picks; those that need an ECDSA
+  certificate are offered apart, because a server may choose its certificate
+  before the suite. The scan now asks for every suite OpenSSL has, such as
+  `ECDHE-RSA-AES256-SHA384`, and for the CAMELLIA, SEED and IDEA ones, which
+  our build of OpenSSL lacks, but not for those that need a pre-shared key or
+  a password. It offers every curve with them, so that a server with only an
+  uncommon one no longer reads as refusing them. Asking for more takes more
+  connections: 81 instead of 46 for a server that takes 24 suites at TLS 1.2
+  and three at TLS 1.3.
+- `--scan` no longer takes an `internal_error` alert for a refusal, and lists
+  RSA key transport, or marks the key exchanges as possibly incomplete, when
+  only a suite OpenSSL cannot offer uses them.
+
+### Fixed
+
+- A `--prometheus-address` that is not a URL crashed the run after the checks,
+  with exit code 101. It is now a warning, and the exit code says how the
+  checks went. An `@` in the address's path must now be written `%40`: it is
+  what is left of a password that was not percent-encoded.
+- A host given as a URL is shown without its credentials, and without its path
+  if the URL has an `@`. One with a port or credentials and an `@` in its path
+  is refused as an invalid address, since it may be a URL whose password was
+  not percent-encoded.
+- A host list with several hosts on a line, one of them a value starting with
+  `#`, lost every host after it without notice, and the run could still exit 0
+  (#277). There is now a warning when that seems to have happened. The README's `kubectl` example could print such a list, because
+  `{..host}` also matches annotations: if you copied it, use the new one, which
+  reads only the rules and prints one host per line.
 
 ### Changed
 
@@ -91,9 +179,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `docker exec … sh`, and `RUN` in an image built on it, no longer work. To
   trust a private CA, mount a bundle and set `SSL_CERT_FILE` (see the README).
   The user is still 42000.
+- The Docker image is also published to the GitHub registry, as
+  `ghcr.io/jbovet/tlschecker`, with the same tags as on Docker Hub.
 
 ### Breaking
 
+- With `--check-revocation`, a host presenting a revoked intermediate
+  certificate is now Critical, with the new finding `intermediate-revoked`, so
+  the run exits 1 (#270). Only the leaf used to be checked, and such a host was
+  reported as not revoked and Healthy. This is listed here because a new
+  Critical finding is a breaking change, but it ships in 3.x as a security fix.
+  The finding cannot be allowed with `--allow`, like `revoked`.
+- Library only: `Chain` has new `revocation_status` and `revocation_detail`
+  fields, and the dashboard's on-demand result holds one status per
+  certificate.
 - Library only (the command line is not affected): `TLSError::Handshake` holds
   a `HandshakeError<DeadlineStream>` instead of a `HandshakeError<TcpStream>`,
   and `probe::TlsScan` has a new `timed_out` field.
@@ -102,6 +201,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `revocation_reach` field with that of the checked host.
   `check_revocation_status`, `check_ocsp_status` and `check_crl_status` query
   public addresses only.
+- Library only: `grading::GradingInput` has a new `trust_unknown` field.
+- Library only: `probe::ProtocolSupport` has a new `ciphers_complete` field.
 
 ## [3.2.1] - 2026-12-09
 

@@ -59,9 +59,13 @@
 //! - `2.0` - Unknown (couldn't determine)
 //! - `3.0` - Revoked
 
+use std::ffi::OsString;
+
+use percent_encoding::percent_decode_str;
 use prometheus::proto::MetricFamily;
-use prometheus::{labels, Gauge, GaugeVec, Opts, Registry};
+use prometheus::{labels, BasicAuthentication, Gauge, GaugeVec, Opts, Registry};
 use tracing::warn;
+use url::Url;
 
 use tlschecker::verdict::Verdict;
 use tlschecker::RevocationStatus;
@@ -272,6 +276,79 @@ fn register_accepted_key_exchanges(registry: &Registry, scan: &tlschecker::probe
     }
 }
 
+/// The environment variables with the credentials of a Push Gateway behind
+/// basic authentication. There is no flag for them, because the arguments of a
+/// process are visible to every user of the machine.
+const USERNAME_VAR: &str = "TLSCHECKER_PROMETHEUS_USERNAME";
+const PASSWORD_VAR: &str = "TLSCHECKER_PROMETHEUS_PASSWORD";
+
+/// The Push Gateway, with its credentials apart from its URL: the push client
+/// quotes the URL in its errors, which are logged (#272).
+struct Gateway {
+    /// Never holds credentials.
+    url: String,
+    username: String,
+    password: String,
+}
+
+impl Gateway {
+    /// Reads `address`, which may hold credentials (`http://user:password@…`)
+    /// and, like the push client, may leave out `http://`. A credential that
+    /// `env` has takes the place of the one in the address. The error never
+    /// quotes either.
+    fn new(address: &str, env: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
+        let address = if address.contains("://") {
+            address.to_owned()
+        } else {
+            format!("http://{address}")
+        };
+        let mut url =
+            Url::parse(&address).map_err(|e| format!("the gateway's address is not a URL: {e}"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err("the gateway's address is not an http:// or https:// one".to_string());
+        }
+        // What is left of a password with a `/`, `?` or `#` in it, which ends
+        // the host there. The push client appends to the path, so an address
+        // with a query or a fragment never worked anyway.
+        if url.path().contains('@') || url.query().is_some() || url.fragment().is_some() {
+            return Err(
+                "the gateway's address has a query, a fragment or an '@' in its path; special \
+                 characters in a username or password must be percent-encoded, and so must an \
+                 '@' in the path (%40)"
+                    .to_string(),
+            );
+        }
+
+        let credential = |name: &str, in_address: &str| match env(name) {
+            Some(value) if !value.is_empty() => value
+                .into_string()
+                .map_err(|_| format!("the value of {name} is not valid UTF-8")),
+            _ => Ok(percent_decode_str(in_address)
+                .decode_utf8_lossy()
+                .into_owned()),
+        };
+        let username = credential(USERNAME_VAR, url.username())?;
+        let password = credential(PASSWORD_VAR, url.password().unwrap_or_default())?;
+        // Only fails for a URL without a host, which http and https never lack.
+        url.set_username("")
+            .and_then(|()| url.set_password(None))
+            .map_err(|()| "the gateway's address has no host".to_string())?;
+        Ok(Gateway {
+            url: url.into(),
+            username,
+            password,
+        })
+    }
+
+    /// The credentials to push with, if there are any.
+    fn basic_auth(&self) -> Option<BasicAuthentication> {
+        (!self.username.is_empty() || !self.password.is_empty()).then(|| BasicAuthentication {
+            username: self.username.clone(),
+            password: self.password.clone(),
+        })
+    }
+}
+
 /// Pushes TLS certificate metrics to a Prometheus Push Gateway.
 ///
 /// This function exports certificate metrics for each checked host to a Prometheus
@@ -280,7 +357,9 @@ fn register_accepted_key_exchanges(registry: &Registry, scan: &tlschecker::probe
 /// # Arguments
 ///
 /// * `reports` - Checked hosts with their status
-/// * `prometheus_address` - URL of the Prometheus Push Gateway (e.g., "http://localhost:9091")
+/// * `prometheus_address` - URL of the Prometheus Push Gateway (e.g., "http://localhost:9091").
+///   Credentials for basic authentication come from the environment
+///   (`TLSCHECKER_PROMETHEUS_USERNAME`, `TLSCHECKER_PROMETHEUS_PASSWORD`) or from this URL
 /// * `min_validity` - Explicit `--min-validity` in days (0 = unset / disabled)
 ///
 /// # Metrics Exported
@@ -303,7 +382,8 @@ fn register_accepted_key_exchanges(registry: &Registry, scan: &tlschecker::probe
 ///
 /// A failed push (network error, gateway unavailable, etc.) is logged via
 /// `tracing::warn!` (stderr) per host and skipped; one unreachable host never
-/// aborts the others, and the function never panics.
+/// aborts the others, and the function never panics. An address that is not
+/// usable is logged once and nothing is pushed. No message holds credentials.
 ///
 /// # Example
 ///
@@ -315,6 +395,13 @@ fn register_accepted_key_exchanges(registry: &Registry, scan: &tlschecker::probe
 /// prometheus_metrics(&reports, "http://localhost:9091", 30);
 /// ```
 pub fn prometheus_metrics(reports: &[HostReport], prometheus_address: &str, min_validity: i32) {
+    let gateway = match Gateway::new(prometheus_address, |name| std::env::var_os(name)) {
+        Ok(gateway) => gateway,
+        Err(reason) => {
+            warn!("No metrics were pushed to Prometheus: {reason}");
+            return;
+        }
+    };
     for report in reports {
         let tls = &report.tls;
         let metric_families = host_metric_families(tls, report.status.verdict, min_validity);
@@ -335,9 +422,9 @@ pub fn prometheus_metrics(reports: &[HostReport], prometheus_address: &str, min_
             // Base URL only: push_metrics appends `/metrics/job/<job>/<label>/<value>…`
             // itself. Passing `<addr>/metrics/job` here doubled the path so the gateway
             // parsed "metrics" as the job name (job label came out as "metrics").
-            prometheus_address,
+            &gateway.url,
             metric_families,
-            None,
+            gateway.basic_auth(),
         );
 
         if let Err(e) = prometheus_client {
@@ -354,6 +441,95 @@ mod tests {
     use super::*;
     use tlschecker::verdict::{FindingCode, VerdictPolicy};
     use tlschecker::{CertificateInfo, Cipher, Issuer, Subject};
+
+    /// [`Gateway::new`] with the given environment, as (URL, username,
+    /// password).
+    fn gateway(address: &str, env: &[(&str, &str)]) -> Result<(String, String, String), String> {
+        let lookup = |name: &str| {
+            let found = env.iter().find(|(var, _)| *var == name);
+            found.map(|(_, value)| value.into())
+        };
+        Gateway::new(address, lookup).map(|g| (g.url, g.username, g.password))
+    }
+
+    #[test]
+    fn test_gateway_credentials_leave_the_url() {
+        for (address, url, username, password) in [
+            ("http://gw:9091", "http://gw:9091/", "", ""),
+            ("gw:9091", "http://gw:9091/", "", ""),
+            ("http://user:pw@gw:9091", "http://gw:9091/", "user", "pw"),
+            ("user:pw@gw:9091", "http://gw:9091/", "user", "pw"),
+            ("https://user@gw/push/", "https://gw/push/", "user", ""),
+            ("https://gw/a%40b", "https://gw/a%40b", "", ""),
+            ("http://:pw@[::1]:9091", "http://[::1]:9091/", "", "pw"),
+            // Percent-encoded, as they must be in a URL.
+            ("http://a%40b:p%2Fw%25@gw", "http://gw/", "a@b", "p/w%"),
+        ] {
+            let expected = (url.into(), username.into(), password.into());
+            assert_eq!(gateway(address, &[]), Ok(expected), "{address}");
+        }
+    }
+
+    #[test]
+    fn test_gateway_credentials_from_the_environment_win() {
+        let expected = |username: &str, password: &str| {
+            Ok(("http://gw/".into(), username.into(), password.into()))
+        };
+        // As they are: nothing is decoded.
+        let both = [(USERNAME_VAR, "env"), (PASSWORD_VAR, "p%2Fw")];
+        assert_eq!(gateway("http://gw", &both), expected("env", "p%2Fw"));
+        assert_eq!(
+            gateway("http://user:pw@gw", &both),
+            expected("env", "p%2Fw")
+        );
+        // Each on its own, and an empty one counts as unset.
+        let password = [(USERNAME_VAR, ""), (PASSWORD_VAR, "secret")];
+        assert_eq!(
+            gateway("http://user:pw@gw", &password),
+            expected("user", "secret")
+        );
+    }
+
+    /// Falling back to the address, or to none, would push with credentials
+    /// other than the ones that were set.
+    #[test]
+    #[cfg(unix)]
+    fn test_gateway_credentials_that_are_not_text_are_an_error() {
+        use std::os::unix::ffi::OsStringExt;
+        let env = |name: &str| (name == PASSWORD_VAR).then(|| OsString::from_vec(vec![b's', 0xf1]));
+        let error = Gateway::new("http://user:pw@gw", env).err().unwrap();
+        assert_eq!(
+            error,
+            "the value of TLSCHECKER_PROMETHEUS_PASSWORD is not valid UTF-8"
+        );
+    }
+
+    #[test]
+    fn test_gateway_without_credentials_sends_none() {
+        let gateway = Gateway::new("http://gw", |_| None).unwrap();
+        assert!(gateway.basic_auth().is_none());
+    }
+
+    /// The push client panics on an address that is not a URL, and a special
+    /// character in a password can turn the rest of it into something else.
+    #[test]
+    fn test_unusable_gateway_addresses_are_refused_without_quoting_them() {
+        for address in [
+            "",
+            "http://",
+            "ftp://bob:s3cret@gw",
+            "http://bob:s3#cret@gw:9091",
+            "http://bob:12/s3cret@gw:9091",
+            "http://bob:12#s3cret@gw:9091",
+            "http://bob:12?s3cret@gw:9091",
+            "http://gw:9091?token=s3cret",
+        ] {
+            let error = gateway(address, &[]).unwrap_err();
+            for secret in ["bob", "s3", "cret", "12"] {
+                assert!(!error.contains(secret), "{address}: {error}");
+            }
+        }
+    }
 
     fn make_test_tls() -> TLS {
         TLS {
@@ -681,6 +857,7 @@ mod tests {
                     tested: true,
                     supported: true,
                     ciphers: vec!["ECDHE-RSA-AES128-GCM-SHA256".to_string()],
+                    ciphers_complete: true,
                     key_exchanges: Some(vec![kex(KexMethod::Ecdhe, "x25519")]),
                     key_exchanges_complete: true,
                 },
@@ -689,6 +866,7 @@ mod tests {
                     tested: true,
                     supported: true,
                     ciphers: vec!["TLS_AES_128_GCM_SHA256".to_string()],
+                    ciphers_complete: true,
                     key_exchanges: tls13,
                     key_exchanges_complete: true,
                 },
