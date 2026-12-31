@@ -446,6 +446,57 @@ fn test_weak_key_is_a_warning() {
     assert_exit(&output, 0);
 }
 
+/// #306: a server with only a DSA certificate is checked, through the
+/// retry, and scanned; its key and its signature are findings.
+#[test]
+fn test_dsa_only_server_is_checked() {
+    use openssl::dsa::Dsa;
+    use openssl::ssl::SslVersion;
+
+    const ALLOW: &str = "self-signed,untrusted,misissuance";
+    let now = now();
+    let key = PKey::from_dsa(Dsa::generate(2048).unwrap()).unwrap();
+    let identity = make_cert_with_key(key, San::Ip("127.0.0.1"), now - 65 * DAY, now + 300 * DAY);
+    let port = spawn_server_with(identity, |a| {
+        a.set_security_level(0);
+        a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+        a.set_cipher_list("DHE-DSS-AES128-GCM-SHA256").unwrap();
+    });
+    let host = format!("127.0.0.1:{port}");
+    let output = check(&["--fail-on", "warning", "--allow", ALLOW, &host]);
+    assert_exit(&output, 1);
+    let out = stdout(&output);
+    assert!(
+        out.contains("\"cipher\": \"DHE-DSS-AES128-GCM-SHA256\""),
+        "{out}"
+    );
+    assert!(out.contains("\"code\": \"weak-key\""), "{out}");
+    assert!(
+        out.contains("DSA 2048-bit key (DSA is no longer approved for signatures, FIPS 186-5)"),
+        "{out}"
+    );
+    assert!(out.contains("\"code\": \"weak-signature\""), "{out}");
+    assert!(out.contains("dsa_with_SHA256"), "{out}");
+
+    let output = check(&[
+        "--fail-on",
+        "warning",
+        "--allow",
+        &format!("{ALLOW},weak-key,weak-signature"),
+        &host,
+    ]);
+    assert_exit(&output, 0);
+
+    // The scan sees TLS 1.2 and lists the suite.
+    let output = check(&["--scan", "--fail-on", "never", &host]);
+    assert_exit(&output, 0);
+    let out = stdout(&output);
+    let tls12 = out.find("\"version\": \"TLSv1.2\"").expect(&out);
+    let after = &out[tls12..];
+    assert!(after.contains("\"supported\": true"), "{out}");
+    assert!(after.contains("DHE-DSS-AES128-GCM-SHA256"), "{out}");
+}
+
 #[test]
 #[cfg(ossl300)] // reading the DH group size needs OpenSSL 3 (vendored: 3.6)
 fn test_weak_key_exchange_is_a_warning() {

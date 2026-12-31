@@ -48,7 +48,7 @@ pub struct GradingInput {
     pub has_incomplete_chain: bool,
     pub has_weak_signature: bool,
     /// The leaf or an intermediate has a public key below the safe minimum
-    /// (RSA/DSA < 2048 bits, EC < 224 bits).
+    /// (RSA < 2048 bits, EC < 224 bits), or a DSA key of any size.
     pub has_weak_key: bool,
     pub has_hostname_mismatch: bool,
     /// A presented certificate's signature does not verify against the key of
@@ -263,8 +263,8 @@ const CAP_TRUST_OR_WEAKNESS: u8 = 69; // C max
 ///   an obsolete protocol (SSLv3/TLS 1.0, via `--scan`): score capped at 69 (C max)
 /// - Weak key exchange (DHE < 2048 bits, ECDHE < 224 bits), negotiated or
 ///   accepted (`--scan`): score capped at 69 (C max)
-/// - Weak key in the leaf or an intermediate (RSA/DSA < 2048 bits, EC < 224
-///   bits): score capped at 69 (C max). The key-size category already scores
+/// - Weak key in the leaf or an intermediate (RSA < 2048 bits, EC < 224
+///   bits, any DSA): score capped at 69 (C max). The key-size category already scores
 ///   the leaf low, but at 15% weight that alone leaves a 1024-bit RSA leaf on
 ///   an otherwise modern server at A (91), and an intermediate's key is not
 ///   scored at all

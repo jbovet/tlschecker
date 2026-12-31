@@ -162,8 +162,8 @@ pub enum SecurityWarning {
     /// certificate that follows it. Caps the grade at C.
     InvalidChainSignature(String),
     /// The leaf or an intermediate certificate has a public key too small to
-    /// be safe (RSA/DSA below [`MIN_RSA_KEY_BITS`], EC below
-    /// [`MIN_EC_KEY_BITS`]). Caps the grade at C.
+    /// be safe (RSA below [`MIN_RSA_KEY_BITS`], EC below
+    /// [`MIN_EC_KEY_BITS`]), or is a DSA key, of any size. Caps the grade at C.
     WeakKey(String),
     /// The negotiated key exchange is too small to be safe: a DHE group below
     /// [`kex::MIN_DHE_BITS`] or an ECDHE curve below [`MIN_EC_KEY_BITS`]
@@ -517,7 +517,7 @@ pub fn find_issuer_cert<'a>(cert: &X509Ref, chain: &'a [X509]) -> Option<&'a X50
 /// Analyzes a certificate chain for security issues.
 ///
 /// Checks for:
-/// - Weak signature algorithms (SHA1, MD5)
+/// - Weak signature algorithms (SHA1, MD5, DSA)
 /// - Weak public keys in the leaf and intermediates (see [`MIN_RSA_KEY_BITS`]
 ///   and [`MIN_EC_KEY_BITS`])
 /// - Chain completeness
@@ -1253,8 +1253,8 @@ fn matches_dns_name(pattern: &str, hostname: &str) -> bool {
     }
 }
 
-/// Smallest RSA or DSA key, in bits, that is not reported as
-/// [`SecurityWarning::WeakKey`].
+/// Smallest RSA key, in bits, that is not reported as
+/// [`SecurityWarning::WeakKey`]. A DSA key is reported whatever its size.
 ///
 /// 2048 bits is the CA/Browser Forum Baseline Requirements minimum and NIST's
 /// floor for keys in use (SP 800-131A); 1024-bit keys were disallowed in 2013.
@@ -1268,22 +1268,29 @@ pub const MIN_RSA_KEY_BITS: u32 = 2048;
 pub const MIN_EC_KEY_BITS: u32 = 224;
 
 /// Describes a certificate's public key when it is too small to be safe, e.g.
-/// `"RSA 1024-bit key (minimum 2048)"`; `None` when it is large enough.
+/// `"RSA 1024-bit key (minimum 2048)"`, or is DSA; `None` when it is fine.
 ///
-/// Only RSA, RSA-PSS, DSA and EC keys have a size to judge. Ed25519/Ed448 are
-/// fixed-strength curves and anything else (including post-quantum
-/// signature keys) is not assessed, so neither is ever reported as weak.
+/// A DSA key is weak whatever its size (#306): FIPS 186-5 no longer approves
+/// DSA for signatures, and the USG's 2026 statement on post-quantum
+/// cryptography lists it among the algorithms to replace first. Only RSA,
+/// RSA-PSS and EC keys have a size to judge. Ed25519/Ed448 are fixed-strength
+/// curves and anything else (including post-quantum signature keys) is not
+/// assessed, so neither is ever reported as weak.
 fn weak_key_reason(cert: &X509Ref) -> Option<String> {
     use openssl::pkey::Id;
 
     let key = cert.public_key().ok()?;
+    let bits = key.bits();
     let (name, min) = match key.id() {
         Id::RSA | Id::RSA_PSS => ("RSA", MIN_RSA_KEY_BITS),
-        Id::DSA => ("DSA", MIN_RSA_KEY_BITS),
+        Id::DSA => {
+            return Some(format!(
+                "DSA {bits}-bit key (DSA is no longer approved for signatures, FIPS 186-5)"
+            ))
+        }
         Id::EC => ("EC", MIN_EC_KEY_BITS),
         _ => return None,
     };
-    let bits = key.bits();
     (bits < min).then(|| format!("{name} {bits}-bit key (minimum {min})"))
 }
 
@@ -1399,12 +1406,30 @@ fn presented_intermediates<'a>(cert: &X509Ref, chain: &'a [X509]) -> Vec<&'a X50
 ///
 /// `true` if the algorithm is weak, `false` otherwise.
 fn is_weak_algorithm(algorithm: &str) -> bool {
+    // DSA with SHA-2 and SHA-3, by OID (OpenSSL names an algorithm by its OID
+    // when it has no name for it). Compared whole: the arc goes on with
+    // ECDSA and RSA with SHA-3 (…3.4.3.9 to …3.4.3.16).
+    const DSA_OIDS: [&str; 8] = [
+        "2.16.840.1.101.3.4.3.1", // dsa_with_SHA224
+        "2.16.840.1.101.3.4.3.2", // dsa_with_SHA256
+        "2.16.840.1.101.3.4.3.3", // dsa_with_SHA384
+        "2.16.840.1.101.3.4.3.4", // dsa_with_SHA512
+        "2.16.840.1.101.3.4.3.5", // dsa_with_SHA3-224
+        "2.16.840.1.101.3.4.3.6", // dsa_with_SHA3-256
+        "2.16.840.1.101.3.4.3.7", // dsa_with_SHA3-384
+        "2.16.840.1.101.3.4.3.8", // dsa_with_SHA3-512
+    ];
     // Check for SHA1 and MD5 based algorithms
     algorithm.contains("sha1") || algorithm.contains("SHA1") ||
     algorithm.contains("md5") || algorithm.contains("MD5") ||
     algorithm.contains("1.2.840.113549.1.1.5") ||  // sha1WithRSAEncryption
     algorithm.contains("1.2.840.113549.1.1.4") ||  // md5WithRSAEncryption
-    algorithm.contains("1.2.840.10040.4.3") // dsaWithSHA1
+    algorithm.contains("1.2.840.10040.4.3") || // dsaWithSHA1
+    // DSA with any digest (#306): FIPS 186-5 no longer approves DSA for
+    // signatures. OpenSSL's names start with it (`dsa_with_SHA256`,
+    // `dsaWithSHA1`), unlike `ecdsa-with-SHA256`.
+    algorithm.to_ascii_lowercase().starts_with("dsa") ||
+    DSA_OIDS.contains(&algorithm)
 }
 
 /// Checks whether a cipher suite name denotes a weak cipher.
@@ -3614,6 +3639,15 @@ const LEGACY_GROUPS: &str = "?X25519MLKEM768:?X25519:?secp256r1:?X448:?secp384r1
 ?SecP256r1MLKEM768:?SecP384r1MLKEM1024:?MLKEM512:?MLKEM768:?MLKEM1024:\
 ?ffdhe2048:?ffdhe3072:?ffdhe4096:?ffdhe6144:?ffdhe8192";
 
+/// The cipher suites the legacy retry offers below TLS 1.3: OpenSSL's
+/// defaults, in their order, then the DSS suites they leave out (#306).
+///
+/// Not `DEFAULT:aDSS`: `DEFAULT` is `ALL:!COMPLEMENTOFDEFAULT:!eNULL`, and a
+/// suite deleted with `!` cannot be added again, so that list has no DSS
+/// suite. Deleting with `-` instead leaves the same defaults, and `aDSS` then
+/// appends the DSS suites (pinned by `test_legacy_cipher_list`).
+pub(crate) const LEGACY_CIPHER_LIST: &str = "ALL:-COMPLEMENTOFDEFAULT:-eNULL:aDSS:!aNULL:!eNULL";
+
 /// Connects to `addrs` and completes the inspecting handshake with `host`,
 /// both within `timeout`.
 ///
@@ -3640,6 +3674,12 @@ fn inspecting_handshake(
         // ffdhe4096 can still be inspected. Best-effort: `?` skips a group
         // this OpenSSL lacks, and if the list is refused the defaults stay.
         let _ = context.set_groups_list(LEGACY_GROUPS);
+        // OpenSSL's default list leaves out the DSS suites, so a server with
+        // only a DSA certificate had nothing in common with either attempt
+        // and could not be inspected (#306). They go last, after the
+        // defaults, so a server that takes another suite still chooses as
+        // before. Best-effort, like the groups.
+        let _ = context.set_cipher_list(LEGACY_CIPHER_LIST);
     }
     // Advertise HTTP/2 and HTTP/1.1 via ALPN so we can report what the
     // server negotiates. Wire format: each protocol is a length-prefixed
@@ -4695,6 +4735,88 @@ mod tests {
         assert!(super::is_weak_algorithm("1.2.840.113549.1.1.4"));
         // dsaWithSHA1 OID
         assert!(super::is_weak_algorithm("1.2.840.10040.4.3"));
+    }
+
+    /// #306: DSA signatures are weak with any digest, by name or by OID; the
+    /// ECDSA and RSA ones next to them are not.
+    #[test]
+    fn test_is_weak_algorithm_dsa() {
+        for name in [
+            "dsa_with_SHA224",
+            "dsa_with_SHA256",
+            "dsa_with_SHA384",
+            "dsa_with_SHA512",
+            "dsa_with_SHA3-256",
+            "dsaWithSHA1",
+            "2.16.840.1.101.3.4.3.2",
+            "2.16.840.1.101.3.4.3.8",
+        ] {
+            assert!(super::is_weak_algorithm(name), "{name}");
+        }
+        for name in [
+            "ecdsa-with-SHA256",
+            "ecdsa_with_SHA3-256",
+            "RSA-SHA3-256",
+            "2.16.840.1.101.3.4.3.10", // ecdsa_with_SHA3-256
+            "2.16.840.1.101.3.4.3.14", // RSA-SHA3-256
+            "ED25519",
+        ] {
+            assert!(!super::is_weak_algorithm(name), "{name}");
+        }
+    }
+
+    /// The names OpenSSL gives the DSA signature algorithms are the ones
+    /// `is_weak_algorithm` expects.
+    #[test]
+    #[cfg(ossl350)] // kex::tests::self_signed
+    fn test_dsa_signature_names_from_openssl() {
+        use openssl::hash::MessageDigest;
+
+        let key = PKey::from_dsa(openssl::dsa::Dsa::generate(2048).unwrap()).unwrap();
+        for digest in [MessageDigest::sha224(), MessageDigest::sha256()] {
+            let cert = crate::kex::tests::self_signed(&key, digest);
+            let name = cert.signature_algorithm().object().to_string();
+            assert!(super::is_weak_algorithm(&name), "{name}");
+        }
+    }
+
+    /// #306: the legacy retry offers OpenSSL's default suites, in their order,
+    /// then the DSS ones.
+    #[test]
+    fn test_legacy_cipher_list() {
+        use foreign_types::ForeignTypeRef;
+        use openssl::ssl::{SslCipher, SslContext, SslMethod};
+        use openssl::stack::StackRef;
+
+        extern "C" {
+            fn SSL_CTX_get_ciphers(
+                ctx: *const openssl_sys::SSL_CTX,
+            ) -> *mut openssl_sys::stack_st_SSL_CIPHER;
+        }
+        let names = |list: Option<&str>| -> Vec<String> {
+            let mut builder = SslContext::builder(SslMethod::tls()).unwrap();
+            builder.set_security_level(0);
+            if let Some(list) = list {
+                builder.set_cipher_list(list).unwrap();
+            }
+            let context = builder.build();
+            // SAFETY: the context is live; the stack it returns is its own
+            // and is only read while the context is.
+            let stack =
+                unsafe { StackRef::<SslCipher>::from_ptr(SSL_CTX_get_ciphers(context.as_ptr())) };
+            stack.iter().map(|c| c.name().to_string()).collect()
+        };
+        let default = names(None);
+        let legacy = names(Some(super::LEGACY_CIPHER_LIST));
+        let (dss, rest): (Vec<_>, Vec<_>) =
+            legacy.iter().cloned().partition(|n| n.contains("-DSS-"));
+        assert_eq!(rest, default, "the defaults, in their order");
+        assert!(!dss.is_empty() && default.iter().all(|n| !n.contains("-DSS-")));
+        assert!(
+            dss.contains(&"DHE-DSS-AES128-GCM-SHA256".to_string()),
+            "{dss:?}"
+        );
+        assert_eq!(legacy[default.len()..], dss[..], "the DSS suites come last");
     }
 
     #[test]
@@ -8113,10 +8235,16 @@ mod tests {
         );
         assert_eq!(reason(rsa_pss_key(2048)), None);
 
-        assert_eq!(
-            reason(PKey::from_dsa(openssl::dsa::Dsa::generate(1024).unwrap()).unwrap()).as_deref(),
-            Some("DSA 1024-bit key (minimum 2048)")
-        );
+        // DSA is weak at any size (#306).
+        for bits in [1024, 2048, 3072] {
+            let dsa = PKey::from_dsa(openssl::dsa::Dsa::generate(bits).unwrap()).unwrap();
+            assert_eq!(
+                reason(dsa).as_deref(),
+                Some(&*format!(
+                    "DSA {bits}-bit key (DSA is no longer approved for signatures, FIPS 186-5)"
+                ))
+            );
+        }
         assert_eq!(
             reason(ec_key(Nid::X9_62_PRIME192V1)).as_deref(),
             Some("EC 192-bit key (minimum 224)")
