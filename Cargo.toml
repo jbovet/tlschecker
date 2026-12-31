@@ -55,7 +55,7 @@ clap_complete = "4.6.12"
 # Reads the Windows certificate stores for the trust store (#269). Already in
 # the tree on Windows, with these features, through schannel (native-tls).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [features]
 # The interactive terminal dashboard (default output on a TTY). Library
