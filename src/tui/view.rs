@@ -98,16 +98,39 @@ fn draw_fleet(frame: &mut Frame, app: &App) {
 
     draw_header(frame, app, header);
 
-    let [left, right] =
-        Layout::horizontal([Constraint::Length(36), Constraint::Min(40)]).areas(main);
     // Once per frame: sorting and filtering assess every host.
     let hosts = app.visible_hosts();
-    draw_host_list(frame, app, &hosts, left);
-    // The export prompt writes the selected host: show it, listed or not.
-    let listed = hosts.contains(&app.selected) || app.export_prompt.is_some();
-    draw_detail(frame, app, listed, right);
+    match fleet_list_width(main.width) {
+        Some(list_width) => {
+            let [left, right] =
+                Layout::horizontal([Constraint::Length(list_width), Constraint::Min(0)])
+                    .areas(main);
+            draw_host_list(frame, app, &hosts, left);
+            // The export prompt writes the selected host: show it, listed or not.
+            let listed = hosts.contains(&app.selected) || app.export_prompt.is_some();
+            draw_detail(frame, app, listed, right);
+        }
+        // Too narrow for both: the list alone, the detail a ⏎ away.
+        None => draw_host_list(frame, app, &hosts, main),
+    }
 
     draw_footer(frame, app, footer);
+}
+
+/// Narrowest terminal that shows the detail pane beside the list: below
+/// it, the two would squeeze each other until neither read well.
+const MIN_SPLIT_WIDTH: u16 = 72;
+
+/// The fleet list's width beside the detail pane on a terminal `width`
+/// columns wide: a third or so of it, at least 36 (the width an 80-column
+/// terminal always had) and at most 56, past which a name is rarely longer
+/// and the pane makes better use of the room. `None` below
+/// [`MIN_SPLIT_WIDTH`], where the list takes the whole width alone.
+fn fleet_list_width(width: u16) -> Option<u16> {
+    if width < MIN_SPLIT_WIDTH {
+        return None;
+    }
+    Some((u32::from(width) * 35 / 100).clamp(36, 56) as u16)
 }
 
 /// Header: progress gauge while checks are running, plain title when done.
@@ -2579,6 +2602,44 @@ mod tests {
             rows[1].starts_with("  ") && !rows[1].starts_with("   "),
             "{rows:#?}"
         );
+    }
+
+    #[test]
+    fn test_fleet_list_width_follows_the_terminal() {
+        assert_eq!(fleet_list_width(60), None);
+        assert_eq!(fleet_list_width(71), None);
+        assert_eq!(fleet_list_width(72), Some(36));
+        assert_eq!(fleet_list_width(80), Some(36), "80 columns as before");
+        assert_eq!(fleet_list_width(120), Some(42));
+        assert_eq!(fleet_list_width(160), Some(56));
+        assert_eq!(fleet_list_width(400), Some(56));
+    }
+
+    #[test]
+    fn test_fleet_layout_adapts_to_the_width() {
+        let long = "sha1-intermediate.badssl.com.example";
+        let mut app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(make_test_tls())))],
+            &[long],
+        );
+        // Wide: the name fits whole, beside the pane.
+        let wide = render_sized(&app, 160, 24);
+        assert!(wide.contains(long), "{wide}");
+        assert!(wide.contains("Protocol   "), "{wide}");
+        // 80 columns: as before, the name cut and the pane beside it.
+        let normal = render_sized(&app, 80, 24);
+        assert!(
+            !normal.contains(long) && normal.contains("Protocol   "),
+            "{normal}"
+        );
+        // Narrow: the list alone, full width, and the explorer a ⏎ away.
+        let narrow = render_sized(&app, 64, 24);
+        assert!(narrow.contains(long), "{narrow}");
+        assert!(!narrow.contains("Protocol   "), "{narrow}");
+        assert!(narrow.contains("⏎ explore"), "{narrow}");
+        app.open_detail();
+        let explorer = render_sized(&app, 64, 24);
+        assert!(explorer.contains("— certificate"), "{explorer}");
     }
 
     #[test]

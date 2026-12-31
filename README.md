@@ -189,6 +189,10 @@ default. Hosts stream in as they are checked:
 The **Tally** below counts hosts per verdict, hosts that could not be checked
 (and, while checks run, those still pending), and hosts with unverified checks.
 
+The list widens with the terminal (a third of it, 36 to 56 columns), so long
+names fit on a wide one. Below 72 columns it takes the whole width alone, and
+`Enter` opens the host's report.
+
 When there are more hosts than rows, the list's title shows which one is
 selected (`3/40`) and a scrollbar runs down its right edge; a name too long for
 the row ends in `…`, keeping its grade or why its check failed in sight.
