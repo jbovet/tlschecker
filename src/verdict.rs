@@ -51,6 +51,7 @@
 //! | `CertificateMisissuance` | `misissuance` | Warning | `MISISSUANCE` | yes |
 //! | `NotInCertificateTransparency` | `not-in-ct` | Info | `NOT IN CT LOG` | yes |
 //! | `ClassicalKeyExchange` | `classical-key-exchange` | Info (Warning with `--require-pq`) | `NOT POST-QUANTUM` | yes |
+//! | `RsaKeyExchange` | `rsa-key-exchange` | Warning | `RSA KEY EXCHANGE` | yes |
 //! | `QuantumVulnerableKey` | `quantum-vulnerable-key` | Info | `QUANTUM-VULNERABLE KEY` | yes |
 //!
 //! # Expiry windows
@@ -216,6 +217,8 @@ pub enum FindingCode {
     /// A certificate key a quantum computer could break, with NIST's
     /// transition status (`--crypto-transition`).
     QuantumVulnerableKey,
+    /// RSA key exchange negotiated, or accepted (`--scan`).
+    RsaKeyExchange,
 }
 
 impl FindingCode {
@@ -241,6 +244,7 @@ impl FindingCode {
         FindingCode::NotInCt,
         FindingCode::ClassicalKeyExchange,
         FindingCode::QuantumVulnerableKey,
+        FindingCode::RsaKeyExchange,
     ];
 
     /// Kebab-case identifier, identical to the serde form and to the value
@@ -267,6 +271,7 @@ impl FindingCode {
             FindingCode::NotInCt => "not-in-ct",
             FindingCode::ClassicalKeyExchange => "classical-key-exchange",
             FindingCode::QuantumVulnerableKey => "quantum-vulnerable-key",
+            FindingCode::RsaKeyExchange => "rsa-key-exchange",
         }
     }
 
@@ -294,6 +299,7 @@ impl FindingCode {
             FindingCode::NotInCt => "NOT IN CT LOG",
             FindingCode::ClassicalKeyExchange => "NOT POST-QUANTUM",
             FindingCode::QuantumVulnerableKey => "QUANTUM-VULNERABLE KEY",
+            FindingCode::RsaKeyExchange => "RSA KEY EXCHANGE",
         }
     }
 
@@ -427,6 +433,7 @@ pub fn classify(w: &SecurityWarning) -> (FindingCode, Severity) {
         SecurityWarning::QuantumVulnerableKey(_) => {
             (FindingCode::QuantumVulnerableKey, Severity::Info)
         }
+        SecurityWarning::RsaKeyExchange(_) => (FindingCode::RsaKeyExchange, Severity::Warning),
     }
 }
 
@@ -918,6 +925,11 @@ mod tests {
                 Severity::Info,
             ),
             (
+                SecurityWarning::RsaKeyExchange(s()),
+                FindingCode::RsaKeyExchange,
+                Severity::Warning,
+            ),
+            (
                 SecurityWarning::Untrusted(s()),
                 FindingCode::Untrusted,
                 Severity::Warning,
@@ -1349,7 +1361,7 @@ mod tests {
     // 17
     #[test]
     fn test_finding_code_strings() {
-        assert_eq!(FindingCode::ALL.len(), 20);
+        assert_eq!(FindingCode::ALL.len(), 21);
         for code in FindingCode::ALL {
             assert_eq!(code.as_str().parse::<FindingCode>(), Ok(*code));
             assert_eq!(
@@ -1395,6 +1407,7 @@ mod tests {
             FindingCode::QuantumVulnerableKey.label(),
             "QUANTUM-VULNERABLE KEY"
         );
+        assert_eq!(FindingCode::RsaKeyExchange.label(), "RSA KEY EXCHANGE");
     }
 
     // 18

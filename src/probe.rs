@@ -436,6 +436,22 @@ impl TlsScan {
             .flat_map(|(version, kexes)| kexes.iter().map(move |k| (version, k)))
     }
 
+    /// Whether the scan found the server accepting RSA key exchange at some
+    /// version (#313): among the key exchanges listed at TLS 1.2, or among
+    /// the cipher suites accepted below TLS 1.3, since key exchanges are not
+    /// listed at TLS 1.0 and 1.1, nor at TLS 1.2 when no handshake there
+    /// finished through OpenSSL.
+    pub fn accepts_rsa_key_exchange(&self) -> bool {
+        self.accepted_key_exchanges()
+            .any(|kex| kex.method == KexMethod::Rsa)
+            || self
+                .protocols
+                .iter()
+                .filter(|p| p.supported && p.version != ProtoVersion::Tls1_3)
+                .flat_map(|p| &p.ciphers)
+                .any(|suite| kex::is_rsa_key_transport_suite(suite))
+    }
+
     /// Whether the server accepts any post-quantum key exchange: `Some(true)`
     /// if the scan found one, `Some(false)` if TLS 1.3 is unsupported (every
     /// post-quantum group is TLS 1.3 only) or its key exchanges were

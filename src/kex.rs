@@ -491,13 +491,21 @@ fn classify(
         });
     }
     // RSA key transport leaves neither a group nor an ephemeral key. It only
-    // exists before TLS 1.3, and its suites name no other key exchange:
-    // `AES128-GCM-SHA256`, not `ECDHE-…`, `DHE-…`, `EDH-…`, `ADH-…`, `PSK-…`.
-    const OTHER_KEY_EXCHANGES: [&str; 4] = ["DH", "PSK", "SRP", "GOST"];
-    let is_rsa_suite = version != "TLSv1.3"
-        && cipher_name != "Unknown"
-        && !OTHER_KEY_EXCHANGES.iter().any(|k| cipher_name.contains(k));
+    // exists before TLS 1.3.
+    let is_rsa_suite = version != "TLSv1.3" && is_rsa_key_transport_suite(cipher_name);
     is_rsa_suite.then(|| named(KexMethod::Rsa, None))
+}
+
+/// Whether a cipher suite below TLS 1.3, as OpenSSL names it, uses RSA key
+/// transport. Its name names no other key exchange: `AES128-GCM-SHA256`,
+/// `DES-CBC3-SHA` or `EXP-RC4-MD5`, not `ECDHE-…`, `DHE-…`, `EDH-…`, `ADH-…`,
+/// `PSK-…`, `SRP-…`, nor a TLS 1.3 suite (`TLS_…`), which has none.
+pub(crate) fn is_rsa_key_transport_suite(cipher_name: &str) -> bool {
+    const OTHER_KEY_EXCHANGES: [&str; 4] = ["DH", "PSK", "SRP", "GOST"];
+    cipher_name != "Unknown"
+        && !cipher_name.is_empty()
+        && !cipher_name.starts_with("TLS_")
+        && !OTHER_KEY_EXCHANGES.iter().any(|k| cipher_name.contains(k))
 }
 
 #[cfg(test)]
@@ -629,6 +637,40 @@ pub(crate) mod tests {
         assert!(!classify("TLSv1", "AES128-SHA", None, None)
             .unwrap()
             .has_forward_secrecy());
+    }
+
+    #[test]
+    fn test_is_rsa_key_transport_suite() {
+        for suite in [
+            "AES128-GCM-SHA256",
+            "AES256-SHA",
+            "DES-CBC3-SHA",
+            "RC4-MD5",
+            "EXP-RC4-MD5",
+            "NULL-SHA",
+            "CAMELLIA128-SHA",
+            "SEED-SHA",
+        ] {
+            assert!(is_rsa_key_transport_suite(suite), "{suite}");
+        }
+        for suite in [
+            "ECDHE-RSA-AES128-GCM-SHA256",
+            "DHE-RSA-AES128-SHA",
+            "EDH-RSA-DES-CBC3-SHA",
+            "ADH-AES128-SHA",
+            "AECDH-AES128-SHA",
+            "ECDH-RSA-AES128-SHA",
+            "DH-RSA-AES128-SHA",
+            "PSK-AES128-CBC-SHA",
+            "RSA-PSK-AES128-CBC-SHA",
+            "SRP-AES-128-CBC-SHA",
+            "GOST2012-GOST8912-GOST8912",
+            "TLS_AES_128_GCM_SHA256",
+            "Unknown",
+            "",
+        ] {
+            assert!(!is_rsa_key_transport_suite(suite), "{suite}");
+        }
     }
 
     #[test]
