@@ -49,6 +49,29 @@ fn handle_help_key(app: &mut App, key: event::KeyEvent) -> PromptKey {
     PromptKey::Handled
 }
 
+/// Applies one keypress to the `/` search line: characters refine the list
+/// at once, `⏎` keeps the search, `Esc` drops it, the arrows still move the
+/// selection, and `Ctrl+C` quits. Chords other than `Ctrl+C` are ignored, as
+/// in the export prompt, so they do not type their letter.
+fn handle_search_key(app: &mut App, key: event::KeyEvent) -> PromptKey {
+    let chord = key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            return PromptKey::Quit
+        }
+        KeyCode::Enter => app.accept_search(),
+        KeyCode::Esc => app.cancel_search(),
+        KeyCode::Backspace => app.search_pop(),
+        KeyCode::Down => app.select_next(),
+        KeyCode::Up => app.select_prev(),
+        KeyCode::Char(c) if !chord => app.search_push(c),
+        _ => {}
+    }
+    PromptKey::Handled
+}
+
 /// Applies one keypress to the open export overlay.
 ///
 /// Split out of the event loop so it is testable without a terminal: the
@@ -174,7 +197,7 @@ pub fn run(
                     let size = terminal.size()?;
                     let scroll_max = view::scroll_max(&app, size);
                     // What PgUp/PgDn move by on each screen, from what it shows.
-                    let fleet_page = page_step(view::fleet_list_rows(size.height));
+                    let fleet_page = page_step(view::fleet_list_rows(&app, size.height));
                     let explorer_page = page_step(view::explorer_visible_rows(size.height));
                     dirty = true;
                     // While the overlay is open it captures all input, so this
@@ -202,6 +225,12 @@ pub fn run(
                         }
                         continue;
                     }
+                    if app.search_open {
+                        if handle_search_key(&mut app, key) == PromptKey::Quit {
+                            break;
+                        }
+                        continue;
+                    }
 
                     match (app.screen, key.code) {
                         // Quit from anywhere; Esc only quits from the fleet view.
@@ -210,7 +239,13 @@ pub fn run(
                         {
                             break
                         }
-                        (_, KeyCode::Char('q')) | (Screen::Fleet, KeyCode::Esc) => break,
+                        (_, KeyCode::Char('q')) => break,
+                        // Esc first clears a search or filter, then quits.
+                        (Screen::Fleet, KeyCode::Esc) => {
+                            if !app.clear_view() {
+                                break;
+                            }
+                        }
 
                         (_, KeyCode::Char('?')) => app.help_open = true,
 
@@ -241,6 +276,9 @@ pub fn run(
                         (Screen::Fleet, KeyCode::PageDown) => app.select_down(fleet_page),
                         (Screen::Fleet, KeyCode::PageUp) => app.select_up(fleet_page),
                         (Screen::Fleet, KeyCode::Enter) => app.open_detail(),
+                        (Screen::Fleet, KeyCode::Char('s')) => app.cycle_sort(),
+                        (Screen::Fleet, KeyCode::Char('f')) => app.toggle_problems_only(),
+                        (Screen::Fleet, KeyCode::Char('/')) => app.open_search(),
 
                         // Explorer: scroll, page, and go back.
                         (Screen::Detail, KeyCode::Char('j') | KeyCode::Down) => {
@@ -293,6 +331,52 @@ mod tests {
 
     fn path(app: &App) -> String {
         app.export_prompt.as_ref().unwrap().path.clone()
+    }
+
+    #[test]
+    fn test_search_line_takes_typed_keys() {
+        let labels: Vec<String> = ["alpha.test", "beta.test", "alphabet.test"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut app = App::new(&labels);
+        app.open_search();
+        let key =
+            |app: &mut App, code, modifiers| handle_search_key(app, KeyEvent::new(code, modifiers));
+        // Letters a key would otherwise act on (q quits, s sorts, ? helps)
+        // are typed, and chords type nothing.
+        for c in ['q', 's', '?'] {
+            key(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        assert_eq!(app.query, "qs?");
+        key(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        key(&mut app, KeyCode::Char('x'), KeyModifiers::ALT);
+        assert_eq!(app.query, "qs?");
+        for _ in 0..3 {
+            key(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+        }
+        key(&mut app, KeyCode::Char('A'), KeyModifiers::SHIFT);
+        key(&mut app, KeyCode::Char('L'), KeyModifiers::SHIFT);
+        assert_eq!(app.query, "AL");
+        assert_eq!(app.visible_hosts(), vec![0, 2]);
+        // The arrows still move through what is listed.
+        key(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.selected, 2);
+        assert_eq!(
+            key(&mut app, KeyCode::Enter, KeyModifiers::NONE),
+            PromptKey::Handled
+        );
+        assert!(!app.search_open);
+        assert_eq!(app.query, "AL");
+
+        app.open_search();
+        key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.query.is_empty());
+        app.open_search();
+        assert_eq!(
+            key(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            PromptKey::Quit
+        );
     }
 
     #[test]

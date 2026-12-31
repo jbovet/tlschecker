@@ -190,6 +190,15 @@ When there are more hosts than rows, the list's title shows which one is
 selected (`3/40`) and a scrollbar runs down its right edge; a name too long for
 the row ends in `…`, keeping its grade or why its check failed in sight.
 
+**Sort, filter, search.** The list keeps the order the hosts were given in, so
+rows stay put while results stream in. `s` sorts it by severity (critical,
+warning, not checked, healthy, pending) and then by expiry (soonest first), `f`
+shows only the hosts with a problem, and `/` narrows it to the names containing
+what you type (`Enter` keeps the search, `Esc` drops it). A line above the list
+says what is on, the title counts what is left (`3/12 of 40`), and the selection
+stays on the same host. `Esc` clears a search or filter before it quits. Only
+the list changes: the exit status, JSON and exports are unaffected.
+
 **Detail pane.** For the selected host:
 
 - **Facts** — negotiated protocol, cipher and ALPN; issuer; key; `Revocation`
@@ -235,7 +244,8 @@ allows; `?` lists them all, with what each mark means, and any key closes it.
 | `Space` | — | page down |
 | `g` / `G` | first / last host | top / bottom |
 | `Enter` | open the explorer | back |
-| `Esc`, `Backspace` | `Esc` quits | back |
+| `/`, `f`, `s` | search, problems only, sort | — |
+| `Esc`, `Backspace` | `Esc` clears a search or filter, else quits | back |
 | `r` / `c` | check revocation / CT for the selected host | same |
 | `e` | export the chain as PEM | same |
 | `?` | list every key and mark | same |
