@@ -181,6 +181,9 @@ jobs:
         with:
           files: dist/*
           fail_on_unmatched_files: true
+          # Otherwise v3.3.0-rc.1 would become the latest release, which the
+          # README's install commands download. Empty leaves it as it is.
+          prerelease: ${{ contains(github.ref_name, '-') && 'true' || '' }}
 
   # The Docker image, each platform on a runner of its own kind: emulating
   # arm64 took most of an hour. A tag pushes them without a name; the next job
