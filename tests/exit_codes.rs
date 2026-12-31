@@ -487,6 +487,38 @@ fn test_weak_key_exchange_is_a_warning() {
     assert_exit(&output, 0);
 }
 
+/// #305: a 2048-bit DHE group with FIPS 186-type parameters (RFC 5114) is as
+/// much a finding as a small one, although the default handshake takes it.
+#[test]
+#[cfg(ossl300)] // reading the DH group needs OpenSSL 3 (vendored: 3.6)
+fn test_rfc5114_dhe_group_is_a_weak_key_exchange() {
+    use openssl::dh::Dh;
+    use openssl::ssl::SslVersion;
+
+    const ALLOW: &str = "self-signed,untrusted,misissuance";
+    let now = now();
+    let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+    let identity = make_cert_with_key(key, San::Ip("127.0.0.1"), now - 65 * DAY, now + 300 * DAY);
+    let port = spawn_server_with(identity, |a| {
+        a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+        a.set_cipher_list("DHE-RSA-AES128-GCM-SHA256").unwrap();
+        a.set_tmp_dh(&Dh::get_2048_256().unwrap()).unwrap();
+    });
+    let host = format!("127.0.0.1:{port}");
+    let output = check(&["--fail-on", "warning", "--allow", ALLOW, &host]);
+    assert_exit(&output, 1);
+    let out = stdout(&output);
+    assert!(out.contains("\"code\": \"weak-key-exchange\""), "{out}");
+    assert!(
+        out.contains(
+            "Connection negotiated a weak key exchange: DHE 2048-bit group from RFC 5114 \
+             (IKE group 24), whose FIPS 186-type parameters NIST disallows"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("\"bits\": 2048"), "{out}");
+}
+
 #[test]
 #[cfg(ossl350)] // naming groups needs OpenSSL 3.2, ML-KEM 3.5 (vendored: 3.6)
 fn test_scan_reports_key_exchanges_the_connection_does_not_use() {

@@ -542,6 +542,7 @@ mod tests {
                     method: tlschecker::kex::KexMethod::MlKem,
                     group: Some("X25519MLKEM768".to_string()),
                     bits: None,
+                    dh_prime: None,
                 }),
             },
             certificate: CertificateInfo {
@@ -696,6 +697,7 @@ mod tests {
             method: tlschecker::kex::KexMethod::Ecdhe,
             group: Some("x25519".to_string()),
             bits: Some(253),
+            dh_prime: None,
         });
         assert_eq!(
             gauge_value(&families(&tls, 0), "tlschecker_post_quantum_key_exchange"),
@@ -839,6 +841,7 @@ mod tests {
             method,
             group: Some(group.to_string()),
             bits: None,
+            dh_prime: None,
         }
     }
 

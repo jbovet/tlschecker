@@ -286,7 +286,7 @@ there are none):
 | Intermediate expired or expiring | `expiring-intermediate` | Warning | `EXPIRING INTERMEDIATE` | yes |
 | Obsolete protocol negotiated, or supported (`--scan`) | `weak-protocol` | Warning | `WEAK PROTOCOL` | yes |
 | Weak cipher negotiated, or accepted (`--scan`) | `weak-cipher` | Warning | `WEAK CIPHER` | yes |
-| Weak key exchange negotiated, or accepted (`--scan`) (DHE < 2048, ECDHE < 224 bits) | `weak-key-exchange` | Warning | `WEAK KEY EXCHANGE` | yes |
+| Weak key exchange negotiated, or accepted (`--scan`) (DHE < 2048 bits or not a safe prime, ECDHE < 224 bits) | `weak-key-exchange` | Warning | `WEAK KEY EXCHANGE` | yes |
 | Issuance best-practice violation | `misissuance` | Warning | `MISISSUANCE` | yes |
 | Not in public CT logs (`--ct-check`) | `not-in-ct` | Info | `NOT IN CT LOG` | yes |
 | Key exchange not post-quantum (`--pq-check`) | `classical-key-exchange` | Info (Warning with `--require-pq`) | `NOT POST-QUANTUM` | yes |
@@ -805,7 +805,10 @@ verified when the connection is made and recording traffic gains nothing
 against it.
 
 A DHE group under 2048 bits (or a curve under 224 bits) is always a
-`WEAK KEY EXCHANGE` finding (Warning) and caps the grade at C; with `--scan`,
+`WEAK KEY EXCHANGE` finding (Warning) and caps the grade at C, and so is a DHE
+group of any size whose modulus is not a safe prime: the FIPS 186-type
+parameters of RFC 5114 (IKE groups 22–24) or `openssl dhparam -dsaparam`,
+which NIST disallows for key establishment; with `--scan`,
 so is one the server accepts but did not negotiate. With `--pq-check`, a classical key exchange is also
 listed as an informational `NOT POST-QUANTUM` finding, to see which hosts still
 need to move:
@@ -855,7 +858,7 @@ In addition to revocation and grading, tlschecker surfaces certificate problems 
 - **Expiring intermediate** (Warning) — an intermediate certificate in the chain has expired or expires within 30 days
 - **Weak protocol** (Warning) — the connection negotiated an obsolete (SSLv3) or deprecated (TLS 1.0/1.1) protocol version, or, with `--scan`, the server still supports one
 - **Weak cipher** (Warning) — the connection negotiated a weak cipher suite (RC4, DES/3DES, NULL, EXPORT, anonymous, ...), or, with `--scan`, the server accepts one
-- **Weak key exchange** (Warning) — the connection negotiated a DHE group under 2048 bits (Logjam-era parameters) or an elliptic curve under 224 bits, or, with `--scan`, the server accepts one; caps the grade at C
+- **Weak key exchange** (Warning) — the connection negotiated a DHE group under 2048 bits (Logjam-era parameters) or whose modulus is not a safe prime (RFC 5114 and other FIPS 186-type parameters), or an elliptic curve under 224 bits, or, with `--scan`, the server accepts one; caps the grade at C
 - **Misissuance** (Warning) — the leaf deviates from issuance best practice (see *Certificate Metadata*)
 - **Not in CT log** (Info, `--ct-check`) — the presented certificate was not found in any public Certificate Transparency log
 - **Not post-quantum** (Info, `--pq-check`; Warning with `--require-pq`) — the negotiated key exchange is classical (see *Post-quantum key exchange*)

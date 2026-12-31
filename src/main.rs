@@ -2785,6 +2785,7 @@ pub(crate) mod tests {
                     method: tlschecker::kex::KexMethod::MlKem,
                     group: Some("X25519MLKEM768".to_string()),
                     bits: None,
+                    dh_prime: None,
                 }),
             },
             certificate: tlschecker::CertificateInfo {
@@ -2988,6 +2989,7 @@ pub(crate) mod tests {
             method: tlschecker::kex::KexMethod::Dhe,
             group: None,
             bits: Some(1024),
+            dh_prime: None,
         });
         let mut unknown = tls.clone();
         unknown.cipher.key_exchange = None;
@@ -3593,6 +3595,7 @@ pub(crate) mod tests {
                         method: KexMethod::Dhe,
                         group: None,
                         bits: Some(1024),
+                        dh_prime: None,
                     }]),
                 ),
                 proto(
@@ -3601,6 +3604,7 @@ pub(crate) mod tests {
                         method: KexMethod::MlKem,
                         group: Some("X25519MLKEM768".to_string()),
                         bits: None,
+                        dh_prime: None,
                     }]),
                 ),
             ],
@@ -3644,6 +3648,7 @@ pub(crate) mod tests {
                 method: KexMethod::Ecdhe,
                 group: Some("x25519".to_string()),
                 bits: Some(253),
+                dh_prime: None,
             }]),
         );
         cut.key_exchanges_complete = false;

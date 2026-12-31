@@ -675,6 +675,7 @@ mod tests {
             method,
             group: group.map(str::to_string),
             bits,
+            dh_prime: None,
         }
     }
 

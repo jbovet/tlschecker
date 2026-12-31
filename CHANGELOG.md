@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- A DHE group whose modulus is not a safe prime is a `weak-key-exchange`
+  finding (Warning, grade capped at C) whatever its size, negotiated or, with
+  `--scan`, accepted: the FIPS 186-type parameters of RFC 5114 (IKE groups 22,
+  23 and 24, named in the message) or of `openssl dhparam -dsaparam`, which
+  NIST disallows and the USG's statement on post-quantum cryptography lists
+  among the algorithms to replace first. A 2048-bit RFC 5114 group used to
+  read as a sound one (#305).
+
 ## [3.3.0] - 2026-12-31
 
 Mostly security fixes, from a review of what a checked host can make

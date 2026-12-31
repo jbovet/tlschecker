@@ -469,6 +469,7 @@ impl TlsScan {
     ///             method: KexMethod::MlKem,
     ///             group: Some("SecP256r1MLKEM768".to_string()),
     ///             bits: None,
+    ///             dh_prime: None,
     ///         }]),
     ///         key_exchanges_complete: true,
     ///     }],
@@ -584,6 +585,10 @@ struct Offer<'a> {
     ciphersuites: Option<&'a str>,
     /// Key exchange groups (`set_groups_list`).
     groups: Option<&'a str>,
+    /// Whether to test a DH modulus the server sends (`kex::dh_prime`). Only
+    /// the probe that lists DHE does: the server chooses the modulus, and
+    /// testing it on every handshake would let it cost the scan seconds.
+    check_dh_prime: bool,
 }
 
 /// Builds a client context pinned to exactly one protocol version, offering
@@ -820,7 +825,7 @@ fn handshake(target: &Target, version: SslVersion, offer: Offer) -> Result<Accep
         })?;
     let ssl = stream.ssl();
     let suite = Suite::new(ssl.current_cipher().ok_or(Inconclusive)?);
-    let key_exchange = kex::negotiated(ssl, ssl.version_str(), &suite.name);
+    let key_exchange = kex::negotiated(ssl, ssl.version_str(), &suite.name, offer.check_dh_prime);
     Ok(Accepted {
         suite,
         key_exchange,
@@ -1055,6 +1060,7 @@ fn scan_ciphers(
             cipher_list,
             ciphersuites,
             groups,
+            check_dh_prime: false,
         }
     }
     let candidates: Vec<&'static str> = if tls13 { TLS13_CIPHERS } else { LEGACY_CIPHERS }
@@ -1282,6 +1288,7 @@ fn scan_key_exchanges(target: &Target, version: SslVersion) -> Option<Enumeratio
             handshake(Offer {
                 cipher_list: Some(cipher_list),
                 groups: Some("?x25519:?secp256r1:?secp384r1"),
+                check_dh_prime: method == KexMethod::Dhe,
                 ..Offer::default()
             })
         });
@@ -1575,6 +1582,7 @@ impl VersionScan {
                     method: KexMethod::Rsa,
                     group: None,
                     bits: None,
+                    dh_prime: None,
                 });
             } else {
                 listing.complete = false;
@@ -1650,6 +1658,7 @@ mod tests {
             method,
             group: Some(group.to_string()),
             bits,
+            dh_prime: None,
         }
     }
 
@@ -1704,6 +1713,7 @@ mod tests {
                 method: KexMethod::Ecdhe,
                 group: None,
                 bits: Some(256),
+                dh_prime: None,
             })
         });
         assert_eq!(

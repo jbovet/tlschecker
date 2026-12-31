@@ -3160,7 +3160,7 @@ impl TLS {
         // the oldest version the suite exists in.
         let version = ssl.version_str().to_string();
         let cipher = Cipher {
-            key_exchange: kex::negotiated(ssl, &version, &cipher_name),
+            key_exchange: kex::negotiated(ssl, &version, &cipher_name, true),
             name: cipher_name,
             version,
             bits: ssl.current_cipher().map(|c| c.bits().secret).unwrap_or(0),
@@ -4280,6 +4280,7 @@ mod tests {
                     method: crate::kex::KexMethod::MlKem,
                     group: Some("X25519MLKEM768".to_string()),
                     bits: None,
+                    dh_prime: None,
                 }),
             },
             certificate: CertificateInfo {
@@ -8904,6 +8905,7 @@ mod tests {
             method: crate::kex::KexMethod::Dhe,
             group: None,
             bits: Some(bits),
+            dh_prime: None,
         }
     }
 
@@ -8958,6 +8960,7 @@ mod tests {
             method: crate::kex::KexMethod::Ecdhe,
             group: Some("x25519".to_string()),
             bits: Some(253),
+            dh_prime: None,
         });
         let before = tls
             .assess(&crate::verdict::VerdictPolicy::default())
@@ -9038,6 +9041,7 @@ mod tests {
             method,
             group: group.map(str::to_string),
             bits,
+            dh_prime: None,
         }
     }
 

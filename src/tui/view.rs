@@ -1164,6 +1164,7 @@ mod tests {
             method: tlschecker::kex::KexMethod::Dhe,
             group: None,
             bits: Some(1024),
+            dh_prime: None,
         });
         let app = app_with(
             vec![(0, HostOutcome::Checked(Box::new(weak)))],
@@ -1412,6 +1413,7 @@ mod tests {
                     method: tlschecker::kex::KexMethod::Ecdhe,
                     group: Some("x25519".to_string()),
                     bits: Some(253),
+                    dh_prime: None,
                 }]),
                 key_exchanges_complete: true,
             }],
