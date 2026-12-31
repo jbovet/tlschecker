@@ -3255,12 +3255,49 @@ impl TLS {
         // Try every resolved address rather than only the first, so a host that
         // is up on one of its addresses is not reported as unreachable.
         let addrs = resolve_addrs(host, port)?;
-        let stream = match inspecting_handshake(host, &addrs, timeout, false) {
+        // Whether a connection cut short before any answer made every later
+        // attempt send the small key share (#316).
+        let mut small_key_share = false;
+        // One attempt, retried once with the small key share if the server
+        // cut it short before answering, within what is left of `budget`, so
+        // a server that waits before it resets does not cost it twice.
+        let mut attempt = |legacy: bool, budget: Duration| {
+            let started = Instant::now();
+            let first = Attempt {
+                legacy,
+                small_key_share,
+            };
+            match inspecting_handshake(host, &addrs, budget, first) {
+                Err(err) if !small_key_share && is_cut_before_answer(&err) => {
+                    let Some(left) = budget
+                        .checked_sub(started.elapsed())
+                        .filter(|t| !t.is_zero())
+                    else {
+                        return Err(err);
+                    };
+                    info!("{host}: connection cut short before the server answered; retrying with a smaller ClientHello");
+                    small_key_share = true;
+                    let retry = Attempt {
+                        legacy,
+                        small_key_share,
+                    };
+                    match inspecting_handshake(host, &addrs, left, retry) {
+                        // A rejection says more, and the legacy retry may
+                        // still get through.
+                        Err(retry) if is_protocol_rejection(&retry) => Err(retry),
+                        Err(_) => Err(err),
+                        ok => ok,
+                    }
+                }
+                other => other,
+            }
+        };
+        let stream = match attempt(false, timeout) {
             Err(err) if is_protocol_rejection(&err) => {
                 info!("{host}: handshake rejected with default settings; retrying with legacy protocols enabled");
                 // If the legacy attempt fails too, the original error is the
                 // one that describes a normal client's experience.
-                inspecting_handshake(host, &addrs, timeout, true).map_err(|_| err)?
+                attempt(true, timeout).map_err(|_| err)?
             }
             other => other?,
         };
@@ -3275,8 +3312,31 @@ impl TLS {
         // The connection's protocol — not `SslCipherRef::version`, which is
         // the oldest version the suite exists in.
         let version = ssl.version_str().to_string();
+        let key_exchange = kex::negotiated(ssl, &version, &cipher_name, true);
+        // Without the ML-KEM key share, a TLS 1.3 server that uses a share it
+        // was sent, rather than ask for another, may choose X25519 where
+        // browsers get a post-quantum group (#316). It is still reported as
+        // negotiated, so that `--require-pq` fails rather than passes when
+        // in doubt; the warning says why it may differ. Only X25519, the one
+        // share the retry sent: a group the server asked for it would ask
+        // for whatever the hello. Before OpenSSL 3.5 the retry's list is
+        // refused, and the hello is the default one, with no ML-KEM to miss.
+        if let Some(kex) = key_exchange.as_ref().filter(|k| {
+            cfg!(ossl350)
+                && small_key_share
+                && version == "TLSv1.3"
+                && k.group
+                    .as_deref()
+                    .is_some_and(|g| g.eq_ignore_ascii_case("x25519"))
+        }) {
+            warn!(
+                "{host}: after the server cut the first attempt short, the retry, without an \
+                 ML-KEM key share, negotiated {}; browsers may get a post-quantum key exchange",
+                kex.label()
+            );
+        }
         let cipher = Cipher {
-            key_exchange: kex::negotiated(ssl, &version, &cipher_name, true),
+            key_exchange,
             name: cipher_name,
             version,
             bits: ssl.current_cipher().map(|c| c.bits().secret).unwrap_or(0),
@@ -3777,32 +3837,73 @@ const LEGACY_GROUPS: &str = "?X25519MLKEM768:?X25519:?secp256r1:?X448:?secp384r1
 /// appends the DSS suites (pinned by `test_legacy_cipher_list`).
 pub(crate) const LEGACY_CIPHER_LIST: &str = "ALL:-COMPLEMENTOFDEFAULT:-eNULL:aDSS:!aNULL:!eNULL";
 
+/// The groups of the retry after a reset (#316): OpenSSL 3.5's defaults, in
+/// their order and tuples, with a key share for X25519 alone (the `*`). The
+/// default ClientHello also has one for `X25519MLKEM768`, which takes it past
+/// 1,500 bytes, two TCP segments, and some servers reset that. A server that
+/// prefers ML-KEM still gets it, asking with a HelloRetryRequest, so the key
+/// exchange reported does not change. An OpenSSL before 3.5 refuses the
+/// list, and keeps its own defaults, which have no ML-KEM to leave out.
+const SMALL_KEY_SHARE_GROUPS: &str = "?X25519MLKEM768 / ?*X25519:?secp256r1 / \
+?X448:?secp384r1:?secp521r1 / ?ffdhe2048:?ffdhe3072";
+
+/// [`LEGACY_GROUPS`] with the key share on X25519 alone, as
+/// [`SMALL_KEY_SHARE_GROUPS`] has it: the legacy retry after a reset (#316).
+/// Pinned to differ from [`LEGACY_GROUPS`] by that `*` only.
+const LEGACY_GROUPS_SMALL_KEY_SHARE: &str =
+    "?X25519MLKEM768:?*X25519:?secp256r1:?X448:?secp384r1:?secp521r1:\
+?SecP256r1MLKEM768:?SecP384r1MLKEM1024:?MLKEM512:?MLKEM768:?MLKEM1024:\
+?ffdhe2048:?ffdhe3072:?ffdhe4096:?ffdhe6144:?ffdhe8192";
+
+/// Which ClientHello [`inspecting_handshake`] sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Attempt {
+    /// Everything this OpenSSL can offer: the retry after a rejection.
+    legacy: bool,
+    /// A key share small enough for one TCP segment, on X25519 alone
+    /// ([`SMALL_KEY_SHARE_GROUPS`]): every attempt after a reset before the
+    /// server answered (#316).
+    small_key_share: bool,
+}
+
 /// Connects to `addrs` and completes the inspecting handshake with `host`,
 /// both within `timeout`.
 ///
 /// Peer verification is disabled on purpose (see [`TLS::from_with_timeout`]).
-/// With `legacy`, OpenSSL's security level is lowered to 0 so protocol
-/// versions and parameters the default level refuses (TLS 1.0/1.1, SHA-1
-/// signatures, small keys) can still be negotiated, and every key exchange
-/// group is offered ([`LEGACY_GROUPS`]) — only used to retry a server that
-/// rejected the default handshake.
+/// With [`Attempt::legacy`], OpenSSL's security level is lowered to 0 so
+/// protocol versions and parameters the default level refuses (TLS 1.0/1.1,
+/// SHA-1 signatures, small keys) can still be negotiated, and every key
+/// exchange group is offered ([`LEGACY_GROUPS`]) — only used to retry a
+/// server that rejected the default handshake.
 fn inspecting_handshake(
     host: &str,
     addrs: &[SocketAddr],
     timeout: Duration,
-    legacy: bool,
+    attempt: Attempt,
 ) -> Result<openssl::ssl::SslStream<DeadlineStream>, TLSError> {
     use openssl::ssl::{Ssl, SslContext, SslMethod, SslVerifyMode};
 
     let mut context = SslContext::builder(SslMethod::tls())?;
     context.set_verify(SslVerifyMode::empty());
-    if legacy {
+    if attempt.small_key_share && !attempt.legacy {
+        // Best-effort, like the legacy lists.
+        let _ = context.set_groups_list(SMALL_KEY_SHARE_GROUPS);
+    }
+    if attempt.legacy {
         context.set_security_level(0);
         // Every group, not only the browser-like defaults the first attempt
         // offers, so a server that takes only, say, SecP384r1MLKEM1024 or
         // ffdhe4096 can still be inspected. Best-effort: `?` skips a group
         // this OpenSSL lacks, and if the list is refused the defaults stay.
-        let _ = context.set_groups_list(LEGACY_GROUPS);
+        // The small key share's list needs OpenSSL 3.5; refused, every group
+        // is still offered.
+        if !(attempt.small_key_share
+            && context
+                .set_groups_list(LEGACY_GROUPS_SMALL_KEY_SHARE)
+                .is_ok())
+        {
+            let _ = context.set_groups_list(LEGACY_GROUPS);
+        }
         // OpenSSL's default list leaves out the DSS suites, so a server with
         // only a DSA certificate had nothing in common with either attempt
         // and could not be inspected (#306). They go last, after the
@@ -3834,6 +3935,32 @@ fn is_protocol_rejection(err: &TLSError) -> bool {
         err,
         TLSError::Handshake(HandshakeError::Failure(mid)) if mid.error().io_error().is_none()
     )
+}
+
+/// Whether a handshake failed because the connection was reset, broke or
+/// was closed before the server sent a byte (#316): the case a smaller
+/// ClientHello can fix ([`Attempt::small_key_share`]). A close counts, since
+/// a proxy in between (Docker Desktop's, for one) can turn a reset into one.
+/// Once the server has answered, even with an alert, that is its answer; a
+/// timeout is not retried, as it would cost the timeout again.
+fn is_cut_before_answer(err: &TLSError) -> bool {
+    use openssl::ssl::ErrorCode;
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    let TLSError::Handshake(HandshakeError::Failure(mid)) = err else {
+        return false;
+    };
+    if mid.get_ref().received_any() {
+        return false;
+    }
+    match mid.error().io_error() {
+        Some(e) => matches!(
+            e.kind(),
+            ConnectionReset | ConnectionAborted | BrokenPipe | UnexpectedEof
+        ),
+        // A close: OpenSSL says SYSCALL with no OS error. Not its own errors,
+        // such as no usable protocol or suite, which say SSL.
+        None => mid.error().code() == ErrorCode::SYSCALL,
+    }
 }
 
 /// Extracts the first entry from X.509 name entries and converts it to a string.
@@ -4282,6 +4409,343 @@ mod tests {
             }
         });
         addr.port()
+    }
+
+    /// The length of the first TLS record of a connection, which is the
+    /// ClientHello's, read from its 5-byte header without consuming the rest.
+    fn client_hello_record_length(stream: &std::net::TcpStream) -> usize {
+        let mut header = [0u8; 5];
+        let mut tries = 0;
+        while stream.peek(&mut header).unwrap_or(0) < 5 && tries < 200 {
+            std::thread::sleep(Duration::from_millis(5));
+            tries += 1;
+        }
+        usize::from(u16::from_be_bytes([header[3], header[4]]))
+    }
+
+    /// Like `spawn_tls_server` (TLS 1.2 and 1.3), but `misbehave` runs first
+    /// on each connection, with its number (from 0): `true` hands it to the
+    /// TLS server, `false` drops it. Dropping a socket with unread data resets
+    /// the connection. Returns the port and a count of connections.
+    fn spawn_resetting_server(
+        misbehave: impl Fn(usize, &std::net::TcpStream) -> bool + Send + 'static,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        spawn_resetting_server_with(|_| {}, misbehave)
+    }
+
+    /// [`spawn_resetting_server`], with the TLS server set up by `configure`.
+    fn spawn_resetting_server_with(
+        configure: impl FnOnce(&mut openssl::ssl::SslContextBuilder),
+        misbehave: impl Fn(usize, &std::net::TcpStream) -> bool + Send + 'static,
+    ) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use openssl::ssl::{Ssl, SslContext, SslMethod};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (cert, key) = make_test_x509("localhost");
+        let mut ctx = SslContext::builder(SslMethod::tls_server()).unwrap();
+        configure(&mut ctx);
+        ctx.set_certificate(&cert).unwrap();
+        ctx.set_private_key(&key).unwrap();
+        let ctx = ctx.build();
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let (listener, addr) = live_addr();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                if misbehave(n, &stream) {
+                    if let Ok(ssl) = Ssl::new(&ctx) {
+                        let _ = ssl.accept(stream);
+                    }
+                }
+            }
+        });
+        (addr.port(), count)
+    }
+
+    /// #316: a reset before the server answered is retried with a smaller
+    /// ClientHello, and the check goes through.
+    #[test]
+    fn test_reset_before_answer_is_retried_with_a_smaller_hello() {
+        use std::sync::atomic::Ordering;
+        let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lengths.clone();
+        let (port, count) = spawn_resetting_server(move |n, stream| {
+            seen.lock()
+                .unwrap()
+                .push(client_hello_record_length(stream));
+            n > 0 // the first connection is reset
+        });
+        let tls = TLS::from_with_timeout(
+            "127.0.0.1",
+            Some(port),
+            false,
+            false,
+            Duration::from_secs(10),
+        )
+        .expect("the retry goes through");
+        assert_eq!(tls.certificate.hostname, "127.0.0.1");
+        // OpenSSL's server prefers ML-KEM, and asks for it.
+        #[cfg(ossl350)]
+        assert!(
+            tls.cipher
+                .key_exchange
+                .as_ref()
+                .is_some_and(|k| k.is_post_quantum()),
+            "{:?}",
+            tls.cipher.key_exchange
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // With the vendored OpenSSL, the default hello has an ML-KEM key share
+        // (1,216 bytes) and the retry's does not.
+        #[cfg(ossl350)]
+        {
+            let lengths = lengths.lock().unwrap();
+            assert!(lengths[0] > 1400, "default hello: {lengths:?}");
+            assert!(lengths[1] < 600, "retry's hello: {lengths:?}");
+        }
+        #[cfg(not(ossl350))]
+        drop(lengths);
+
+        // Every connection reset: one retry, then the first error.
+        let (port, count) = spawn_resetting_server(|_, stream| {
+            client_hello_record_length(stream);
+            false
+        });
+        let err = TLS::from_with_timeout(
+            "127.0.0.1",
+            Some(port),
+            false,
+            false,
+            Duration::from_secs(10),
+        )
+        .err()
+        .expect("every attempt is reset");
+        assert!(matches!(err, TLSError::Handshake(_)), "{err}");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    /// #316: once the server has sent something, a reset is its answer and
+    /// is not retried.
+    #[test]
+    fn test_reset_after_the_server_answered_is_not_retried() {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+        let (port, count) = spawn_resetting_server(|_, stream| {
+            client_hello_record_length(stream);
+            // The start of a record header, then the reset.
+            let _ = (&*stream).write_all(&[0x16, 0x03]);
+            std::thread::sleep(Duration::from_millis(300));
+            false
+        });
+        let err = TLS::from_with_timeout(
+            "127.0.0.1",
+            Some(port),
+            false,
+            false,
+            Duration::from_secs(10),
+        )
+        .err()
+        .expect("the server resets");
+        assert!(matches!(err, TLSError::Handshake(_)), "{err}");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    /// #316: after a reset, the legacy retry sends the small key share too.
+    #[test]
+    #[cfg(ossl350)]
+    fn test_legacy_retry_after_a_reset_sends_the_small_key_share() {
+        use openssl::ssl::SslVersion;
+        let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lengths.clone();
+        let (port, count) = spawn_resetting_server_with(
+            |ctx| {
+                ctx.set_security_level(0);
+                ctx.set_min_proto_version(Some(SslVersion::TLS1)).unwrap();
+                ctx.set_max_proto_version(Some(SslVersion::TLS1)).unwrap();
+            },
+            move |n, stream| {
+                seen.lock()
+                    .unwrap()
+                    .push(client_hello_record_length(stream));
+                n > 0
+            },
+        );
+        let tls = TLS::from_with_timeout(
+            "127.0.0.1",
+            Some(port),
+            false,
+            false,
+            Duration::from_secs(10),
+        )
+        .expect("the legacy retry goes through");
+        assert_eq!(tls.cipher.version, "TLSv1");
+        // Reset, refused at TLS 1.0, then the legacy retry.
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let lengths = lengths.lock().unwrap();
+        assert!(lengths[0] > 1400, "{lengths:?}");
+        assert!(lengths[1] < 600 && lengths[2] < 600, "{lengths:?}");
+    }
+
+    /// #316: a legacy retry cut short is retried with the small key share
+    /// too.
+    #[test]
+    #[cfg(ossl350)]
+    fn test_legacy_retry_cut_short_is_retried() {
+        use openssl::ssl::SslVersion;
+        let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lengths.clone();
+        let (port, count) = spawn_resetting_server_with(
+            |ctx| {
+                ctx.set_security_level(0);
+                ctx.set_min_proto_version(Some(SslVersion::TLS1)).unwrap();
+                ctx.set_max_proto_version(Some(SslVersion::TLS1)).unwrap();
+            },
+            move |n, stream| {
+                seen.lock()
+                    .unwrap()
+                    .push(client_hello_record_length(stream));
+                // Refused at TLS 1.0 by the server, then reset, then served.
+                n != 1
+            },
+        );
+        let tls = TLS::from_with_timeout(
+            "127.0.0.1",
+            Some(port),
+            false,
+            false,
+            Duration::from_secs(10),
+        )
+        .expect("the second legacy attempt goes through");
+        assert_eq!(tls.cipher.version, "TLSv1");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let lengths = lengths.lock().unwrap();
+        assert!(lengths[1] > 1400 && lengths[2] < 600, "{lengths:?}");
+    }
+
+    /// #316: the retries' group lists are ones this OpenSSL accepts, and the
+    /// legacy one only moves the key share.
+    #[test]
+    #[cfg(ossl350)]
+    fn test_small_key_share_groups_are_accepted() {
+        for list in [
+            super::SMALL_KEY_SHARE_GROUPS,
+            super::LEGACY_GROUPS_SMALL_KEY_SHARE,
+        ] {
+            let mut ctx =
+                openssl::ssl::SslContext::builder(openssl::ssl::SslMethod::tls()).unwrap();
+            ctx.set_groups_list(list)
+                .unwrap_or_else(|e| panic!("{list}: {e}"));
+        }
+        assert_eq!(
+            super::LEGACY_GROUPS_SMALL_KEY_SHARE.replacen("?*X25519:", "?X25519:", 1),
+            super::LEGACY_GROUPS
+        );
+    }
+
+    /// #316: the retry's key exchange is reported as negotiated, so that
+    /// `--pq-check` (and `--require-pq`) fails rather than passes in doubt;
+    /// only X25519 is in doubt, and the check warns about it on stderr.
+    #[test]
+    fn test_retry_reports_the_negotiated_key_exchange() {
+        let (port, _) = spawn_resetting_server_with(
+            |ctx| ctx.set_groups_list("X25519:P-256").unwrap(),
+            |n, stream| {
+                client_hello_record_length(stream);
+                n > 0
+            },
+        );
+        let tls = TLS::from_with_timeout(
+            "127.0.0.1",
+            Some(port),
+            false,
+            false,
+            Duration::from_secs(10),
+        )
+        .expect("the retry goes through");
+        assert_eq!(tls.cipher.version, "TLSv1.3");
+        let mut tls = tls;
+        let kex = tls.cipher.key_exchange.as_ref().expect("known");
+        assert_eq!(kex.group.as_deref(), Some("x25519"), "{kex:?}");
+        tls.apply_pq_check();
+        assert!(tls
+            .certificate
+            .security_warnings
+            .iter()
+            .any(|w| matches!(w, SecurityWarning::ClassicalKeyExchange(_))));
+
+        // A group the server asks for, P-256 here, it would ask for whatever
+        // the hello: it stays known.
+        let (port, _) = spawn_resetting_server_with(
+            |ctx| ctx.set_groups_list("P-256").unwrap(),
+            |n, stream| {
+                client_hello_record_length(stream);
+                n > 0
+            },
+        );
+        let tls = TLS::from_with_timeout(
+            "127.0.0.1",
+            Some(port),
+            false,
+            false,
+            Duration::from_secs(10),
+        )
+        .expect("the retry goes through");
+        let kex = tls.cipher.key_exchange.expect("known");
+        assert_eq!(kex.method, crate::kex::KexMethod::Ecdhe);
+
+        // Without a reset, the same server's key exchange is known.
+        let (port, _) = spawn_resetting_server_with(
+            |ctx| ctx.set_groups_list("X25519:P-256").unwrap(),
+            |_, _| true,
+        );
+        let tls = TLS::from_with_timeout(
+            "127.0.0.1",
+            Some(port),
+            false,
+            false,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert!(tls.cipher.key_exchange.is_some());
+    }
+
+    /// #316: a close with nothing sent is retried like a reset, since a proxy
+    /// in between can turn one into the other.
+    #[test]
+    fn test_close_before_answer_is_retried() {
+        use std::io::Read;
+        let lengths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = lengths.clone();
+        let (port, count) = spawn_resetting_server(move |n, stream| {
+            let length = client_hello_record_length(stream);
+            seen.lock().unwrap().push(length);
+            if n > 0 {
+                return true;
+            }
+            // Read it all, so that dropping the socket closes it cleanly.
+            let mut hello = vec![0u8; 5 + length];
+            let _ = (&*stream).read_exact(&mut hello);
+            false
+        });
+        TLS::from_with_timeout(
+            "127.0.0.1",
+            Some(port),
+            false,
+            false,
+            Duration::from_secs(10),
+        )
+        .expect("the retry goes through");
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // The small key share, not the legacy retry's.
+        #[cfg(ossl350)]
+        {
+            let lengths = lengths.lock().unwrap();
+            assert!(lengths[1] < 600, "{lengths:?}");
+        }
+        #[cfg(not(ossl350))]
+        drop(lengths);
     }
 
     #[test]

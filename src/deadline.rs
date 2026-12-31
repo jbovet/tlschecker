@@ -16,6 +16,7 @@ pub struct DeadlineStream {
     stream: TcpStream,
     deadline: Instant,
     peer: Option<IpAddr>,
+    received: bool,
 }
 
 impl DeadlineStream {
@@ -27,7 +28,15 @@ impl DeadlineStream {
             stream,
             deadline,
             peer,
+            received: false,
         }
+    }
+
+    /// Whether anything was read from the server: a reset before that is
+    /// the server, or something in front of it, refusing the ClientHello
+    /// without a word (#316).
+    pub(crate) fn received_any(&self) -> bool {
+        self.received
     }
 
     /// The address the stream is connected to.
@@ -71,7 +80,9 @@ fn allow_reset(set_timeout: io::Result<()>) -> io::Result<()> {
 impl Read for DeadlineStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         allow_reset(self.stream.set_read_timeout(Some(self.remaining()?)))?;
-        self.stream.read(buf).map_err(name_timeout)
+        let read = self.stream.read(buf).map_err(name_timeout)?;
+        self.received |= read > 0;
+        Ok(read)
     }
 }
 

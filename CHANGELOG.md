@@ -46,6 +46,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A server that resets or closes the connection before answering the
+  ClientHello is retried once with a smaller one, the key share on X25519
+  alone. OpenSSL 3.5's default ClientHello has a key share for
+  `X25519MLKEM768` as well, which takes it past one TCP segment, and some
+  servers reset that: `expired.badssl.com` failed about one check in four
+  with exit 3. A server that prefers ML-KEM still negotiates it, through a
+  HelloRetryRequest; when the retry gets X25519 at TLS 1.3 instead,
+  tlschecker warns that browsers may get a post-quantum key exchange. The
+  legacy retry recovers the same way (#316).
 - The dashboard's fleet list says where the selection is (`3/40`) and
   shows a scrollbar when there are more hosts than rows, so a host below
   the bottom no longer looks missing, and a name too long for its row ends
