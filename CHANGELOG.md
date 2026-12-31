@@ -60,6 +60,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The dashboard's fleet list widens with the terminal, a third of it from 36
+  to 56 columns, so long host names fit on a wide one; below 72 columns, where
+  list and detail pane squeezed each other unreadable, the list takes the
+  whole width and `Enter` opens the host's report.
 - The dashboard's detail pane lists the findings first, taking at most half
   of it, then the facts; the grade gets a gauge only for the categories that
   cost points, so a host with nothing to fix no longer fills the pane with
