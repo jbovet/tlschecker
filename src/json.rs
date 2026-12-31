@@ -317,7 +317,7 @@ impl From<&TLS> for Certificate {
             hours_remaining: c.validity_hours,
             expired: c.is_expired,
             serial: c.cert_sn.clone(),
-            version: c.cert_ver.parse::<u8>().ok().and_then(|v| v.checked_add(1)),
+            version: c.x509_version(),
             signature_algorithm: c.cert_alg.clone(),
             key: Key {
                 algorithm: c.cert_key_algorithm.clone(),

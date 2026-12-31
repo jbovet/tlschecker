@@ -84,7 +84,7 @@ struct Args {
     #[arg(short, long, value_enum)]
     output: Option<OutFormat>,
 
-    /// Summary table: also show the cipher suite and the hours left.
+    /// Summary table: also show the hours left, the cipher suite and the key exchange.
     #[arg(long)]
     wide: bool,
 
@@ -557,8 +557,8 @@ struct JsonFormat;
 ///
 /// One row per host — `Host | Days left | Issuer | Protocol | Revocation |
 /// Status`, plus Grade / CT when they ran — then a "Findings" section. `wide`
-/// (`--wide`) adds the cipher suite and the hours left; everything else is in
-/// text and JSON output.
+/// (`--wide`) adds the hours left, the cipher suite and the key exchange;
+/// everything else is in text and JSON output.
 #[derive(Default)]
 struct SummaryFormat {
     wide: bool,
@@ -594,7 +594,7 @@ impl Formatter for TextFormat {
             writeln!(output, "Port: {}", report.port).unwrap();
             writeln!(output, "Status: {}", report.status.verdict.label()).unwrap();
             writeln!(output, "Issued domain: {}", cert.subject.common_name).unwrap();
-            writeln!(output, "Subject Name :").unwrap();
+            writeln!(output, "Subject Name:").unwrap();
             writeln!(
                 output,
                 "\tCountry or Region: {}",
@@ -631,7 +631,11 @@ impl Formatter for TextFormat {
             writeln!(output, "Hours left: {}", cert.validity_hours).unwrap();
             writeln!(output, "Self-signed: {}", cert.is_self_signed).unwrap();
             writeln!(output, "Expired: {}", cert.is_expired).unwrap();
-            writeln!(output, "Certificate version: {}", cert.cert_ver).unwrap();
+            match cert.x509_version() {
+                Some(version) => writeln!(output, "Certificate version: {version}"),
+                None => writeln!(output, "Certificate version: unknown"),
+            }
+            .unwrap();
             writeln!(output, "Certificate algorithm: {}", cert.cert_alg).unwrap();
             writeln!(output, "Certificate S/N: {}", cert.cert_sn).unwrap();
             writeln!(output, "SHA-256 Fingerprint: {}", cert.cert_sha256).unwrap();
@@ -864,15 +868,16 @@ impl Formatter for TextFormat {
             }
 
             if let Some(chains) = &cert.chain {
-                writeln!(output, "Additional Certificates (if supplied):").unwrap();
+                // Leaf first, then whatever else the server sent.
+                writeln!(output, "Certificate chain (as presented):").unwrap();
                 for (i, c) in chains.iter().enumerate() {
-                    writeln!(output, "Chain #{:?}", i + 1).unwrap();
-                    writeln!(output, "\tSubject: {:?}", c.subject).unwrap();
-                    writeln!(output, "\tValid from: {:?}", c.valid_from).unwrap();
-                    writeln!(output, "\tValid until: {:?}", c.valid_to).unwrap();
-                    writeln!(output, "\tIssuer: {:?}", c.issuer).unwrap();
-                    writeln!(output, "\tSignature algorithm: {:?}", c.signature_algorithm).unwrap();
-                    writeln!(output, "\tKey: {:?}", c.key_label()).unwrap();
+                    writeln!(output, "Chain #{}", i + 1).unwrap();
+                    writeln!(output, "\tSubject: {}", c.subject).unwrap();
+                    writeln!(output, "\tValid from: {}", c.valid_from).unwrap();
+                    writeln!(output, "\tValid until: {}", c.valid_to).unwrap();
+                    writeln!(output, "\tIssuer: {}", c.issuer).unwrap();
+                    writeln!(output, "\tSignature algorithm: {}", c.signature_algorithm).unwrap();
+                    writeln!(output, "\tKey: {}", c.key_label()).unwrap();
                     // Only intermediates have one: the leaf's is above.
                     if c.revocation_status != RevocationStatus::NotChecked {
                         let label = revocation_label_of(
@@ -2882,7 +2887,7 @@ pub(crate) mod tests {
         tls.certificate.chain = None;
         let output = TextFormat.format(&reports(vec![tls]));
         assert!(output.contains("Hostname: test.example.com"));
-        assert!(!output.contains("Additional Certificates"));
+        assert!(!output.contains("Certificate chain (as presented)"));
     }
 
     #[test]
@@ -2919,11 +2924,11 @@ pub(crate) mod tests {
 
         // Text: each chain entry says which key it carries.
         let text = TextFormat.format(&reports(vec![tls.clone()]));
-        let chain = &text[text.find("Additional Certificates").unwrap()..];
-        assert!(chain.contains("Chain #2\n\tSubject: \"Weak Intermediate\""));
-        assert!(chain.contains("\tKey: \"RSA 2048-bit\""));
-        assert!(chain.contains("\tKey: \"RSA 1024-bit\""));
-        assert!(chain.contains("\tKey: \"unknown\""));
+        let chain = &text[text.find("Certificate chain (as presented)").unwrap()..];
+        assert!(chain.contains("Chain #2\n\tSubject: Weak Intermediate\n"));
+        assert!(chain.contains("\tKey: RSA 2048-bit\n"));
+        assert!(chain.contains("\tKey: RSA 1024-bit\n"));
+        assert!(chain.contains("\tKey: unknown\n"));
 
         // JSON: a `key` object per chain entry, null when it could not be read.
         let v: serde_json::Value =
@@ -2958,9 +2963,9 @@ pub(crate) mod tests {
         ]);
 
         let text = TextFormat.format(&reports(vec![tls.clone()]));
-        let chain = &text[text.find("Additional Certificates").unwrap()..];
+        let chain = &text[text.find("Certificate chain (as presented)").unwrap()..];
         assert_eq!(chain.matches("\tRevocation: ").count(), 1, "{chain}");
-        assert!(chain.contains("\tKey: \"RSA 2048-bit\"\n\tRevocation: Revoked (at now)\n"));
+        assert!(chain.contains("\tKey: RSA 2048-bit\n\tRevocation: Revoked (at now)\n"));
         assert!(text.contains("INTERMEDIATE REVOKED"), "{text}");
 
         let v: serde_json::Value =
@@ -3128,6 +3133,19 @@ pub(crate) mod tests {
         assert_eq!(cert["days_remaining"], 365);
         assert_eq!(cert["revocation"]["status"], "not_checked");
         assert_eq!(cert["trust"]["status"], "unknown");
+    }
+
+    /// Text gives the X.509 version as JSON does, not OpenSSL's value from 0.
+    #[test]
+    fn test_text_version_matches_json() {
+        let text = TextFormat.format(&reports(vec![make_test_tls()]));
+        assert!(text.contains("\nCertificate version: 3\n"), "{text}");
+        assert!(text.contains("\nSubject Name:\n"), "{text}");
+
+        let mut tls = make_test_tls();
+        tls.certificate.cert_ver = "x".to_string();
+        let text = TextFormat.format(&reports(vec![tls]));
+        assert!(text.contains("\nCertificate version: unknown\n"), "{text}");
     }
 
     // ── #207: two ports of one host must never share a label ──────────
