@@ -114,6 +114,8 @@ pub struct App {
     /// Transient footer message reporting the last export attempt, replacing
     /// the key hints until the next keypress.
     pub flash: Option<Flash>,
+    /// The `?` help overlay is open: the next key closes it.
+    pub help_open: bool,
     /// On-demand checks in flight, by host index.
     pub running: HashSet<(usize, OnDemand)>,
     /// The run's policy (`--min-validity`, `--allow`, `--require-pq`), so the
@@ -287,6 +289,7 @@ impl App {
             screen: Screen::Fleet,
             detail_scroll: 0,
             export_prompt: None,
+            help_open: false,
             flash: None,
             running: HashSet::new(),
             policy,

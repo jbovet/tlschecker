@@ -30,11 +30,23 @@ use state::{page_step, App, OnDemand, OnDemandJob, OnDemandResult, Screen};
 /// How long to wait for input before checking the result channel again.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Whether a keypress handled by the export overlay should end the session.
+/// Whether a keypress handled by an overlay (export, help) should end the
+/// session.
 #[derive(Debug, PartialEq, Eq)]
 enum PromptKey {
     Handled,
     Quit,
+}
+
+/// Applies one keypress to the open help overlay: any key closes it and does
+/// nothing else (`q` included, so closing it cannot quit by mistake), except
+/// `Ctrl+C`, which quits from anywhere.
+fn handle_help_key(app: &mut App, key: event::KeyEvent) -> PromptKey {
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return PromptKey::Quit;
+    }
+    app.help_open = false;
+    PromptKey::Handled
 }
 
 /// Applies one keypress to the open export overlay.
@@ -184,6 +196,13 @@ pub fn run(
                         app.clear_flash();
                     }
 
+                    if app.help_open {
+                        if handle_help_key(&mut app, key) == PromptKey::Quit {
+                            break;
+                        }
+                        continue;
+                    }
+
                     match (app.screen, key.code) {
                         // Quit from anywhere; Esc only quits from the fleet view.
                         (_, KeyCode::Char('c'))
@@ -192,6 +211,8 @@ pub fn run(
                             break
                         }
                         (_, KeyCode::Char('q')) | (Screen::Fleet, KeyCode::Esc) => break,
+
+                        (_, KeyCode::Char('?')) => app.help_open = true,
 
                         // Start export prompt from anywhere
                         (_, KeyCode::Char('e')) => {
@@ -272,6 +293,30 @@ mod tests {
 
     fn path(app: &App) -> String {
         app.export_prompt.as_ref().unwrap().path.clone()
+    }
+
+    #[test]
+    fn test_help_closes_on_any_key_without_acting_on_it() {
+        let mut app = App::new(&["a.example".to_string(), "b.example".to_string()]);
+        for code in [
+            KeyCode::Char('q'),
+            KeyCode::Char('j'),
+            KeyCode::Esc,
+            KeyCode::Enter,
+        ] {
+            app.help_open = true;
+            let outcome = handle_help_key(&mut app, KeyEvent::new(code, KeyModifiers::NONE));
+            assert_eq!(outcome, PromptKey::Handled, "{code:?} must not quit");
+            assert!(!app.help_open, "{code:?} must close the help");
+            assert_eq!(app.selected, 0, "{code:?} must not move the selection");
+            assert_eq!(app.screen, state::Screen::Fleet);
+        }
+        app.help_open = true;
+        let quit = handle_help_key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(quit, PromptKey::Quit);
     }
 
     #[test]

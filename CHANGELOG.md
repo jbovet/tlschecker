@@ -46,6 +46,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The dashboard's footer no longer runs off an 80-column terminal (it ended
+  in `q qui`): it shows the hints that fit, dropping the least needed first,
+  and always `? help` and `q quit`. `?` opens an overlay listing every key on
+  both screens and what each mark means; any key closes it.
 - A server that resets or closes the connection before answering the
   ClientHello is retried once with a smaller one, the key share on X25519
   alone. OpenSSL 3.5's default ClientHello has a key share for

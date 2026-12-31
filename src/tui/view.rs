@@ -82,6 +82,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
 
     if let Some(prompt) = &app.export_prompt {
         draw_export_prompt(frame, prompt);
+    } else if app.help_open {
+        draw_help(frame);
     }
 }
 
@@ -101,15 +103,7 @@ fn draw_fleet(frame: &mut Frame, app: &App) {
     draw_host_list(frame, app, left);
     draw_detail(frame, app, right);
 
-    draw_footer(
-        frame,
-        app,
-        &format!(
-            " j/k move · ⏎ explore · e export{} · g/G first/last · q quit",
-            check_hints_text(app)
-        ),
-        footer,
-    );
+    draw_footer(frame, app, footer);
 }
 
 /// Header: progress gauge while checks are running, plain title when done.
@@ -162,14 +156,75 @@ const CHECKING_STYLE: Style = Style::new().fg(Color::Cyan);
 
 /// Footer hints for the on-demand checks the selected host can still use
 /// (see [`App::check_hints`]), e.g. `" · r revocation · c CT"`.
-fn check_hints_text(app: &App) -> String {
-    app.check_hints()
-        .into_iter()
-        .map(|kind| match kind {
-            OnDemand::Revocation => " · r revocation",
-            OnDemand::Ct => " · c CT",
-        })
-        .collect()
+/// One footer hint: a key, what it does, and how much it matters (0 is kept
+/// whatever the width; higher numbers are dropped first).
+#[derive(Clone, Copy)]
+struct Hint {
+    key: &'static str,
+    action: &'static str,
+    keep: u8,
+}
+
+const fn hint(key: &'static str, action: &'static str, keep: u8) -> Hint {
+    Hint { key, action, keep }
+}
+
+/// The footer hints for the current screen, in the order they are shown:
+/// the on-demand checks worth offering for the selected host after export,
+/// then `?` (which lists every key) and `q`.
+fn footer_hints(app: &App) -> Vec<Hint> {
+    let checks = app.check_hints().into_iter().map(|kind| match kind {
+        OnDemand::Revocation => hint("r", "revocation", 3),
+        OnDemand::Ct => hint("c", "CT", 3),
+    });
+    let mut hints = match app.screen {
+        Screen::Fleet => vec![hint("j/k", "move", 2), hint("⏎", "explore", 1)],
+        Screen::Detail => vec![hint("j/k", "scroll", 2), hint("g/G", "top/bottom", 5)],
+    };
+    hints.push(hint("e", "export", 4));
+    hints.extend(checks);
+    match app.screen {
+        Screen::Fleet => hints.push(hint("g/G", "first/last", 5)),
+        Screen::Detail => hints.push(hint("esc", "back", 1)),
+    }
+    hints.extend([hint("?", "help", 0), hint("q", "quit", 0)]);
+    hints
+}
+
+/// Display width of a footer made of `hints`: ` key action` each, joined by
+/// ` ·`.
+fn hints_width(hints: &[Hint]) -> usize {
+    hints
+        .iter()
+        .map(|h| 1 + Span::raw(h.key).width() + 1 + h.action.len())
+        .sum::<usize>()
+        + 2 * hints.len().saturating_sub(1)
+}
+
+/// The footer line for `width` columns: every hint that fits, dropping the
+/// least needed first (the last of them when they tie), so it never runs off
+/// the edge; `?` lists the rest. Keys stand out, actions are dimmed.
+fn footer_line(mut hints: Vec<Hint>, width: usize) -> Line<'static> {
+    while hints_width(&hints) > width {
+        let Some((at, _)) = hints
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.keep > 0)
+            .max_by_key(|(i, h)| (h.keep, *i))
+        else {
+            break; // Only `?` and `q` left: they stay, cut by the edge.
+        };
+        hints.remove(at);
+    }
+    let mut spans = Vec::new();
+    for (i, h) in hints.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" ·", DIM));
+        }
+        spans.push(Span::raw(format!(" {}", h.key)));
+        spans.push(Span::styled(format!(" {}", h.action), DIM));
+    }
+    Line::from(spans)
 }
 
 /// The dashboard's rendering of a status [`Tone`].
@@ -1075,18 +1130,10 @@ fn draw_explorer(frame: &mut Frame, app: &App) {
         main,
     );
 
-    draw_footer(
-        frame,
-        app,
-        &format!(
-            " j/k scroll · g/G top/bottom · e export{} · esc back · q quit",
-            check_hints_text(app)
-        ),
-        footer,
-    );
+    draw_footer(frame, app, footer);
 }
 
-fn draw_footer(frame: &mut Frame, app: &App, base: &str, area: Rect) {
+fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(flash) = &app.flash {
         let color = match flash.kind {
             FlashKind::Success => Color::Green,
@@ -1098,8 +1145,81 @@ fn draw_footer(frame: &mut Frame, app: &App, base: &str, area: Rect) {
             area,
         );
     } else {
-        frame.render_widget(Line::from(base).style(DIM), area);
+        frame.render_widget(
+            footer_line(footer_hints(app), usize::from(area.width)),
+            area,
+        );
     }
+}
+
+/// Every key, for the `?` overlay: key, on the fleet list, in the explorer.
+/// The README's key table says the same.
+const HELP_KEYS: [(&str, &str, &str); 10] = [
+    ("j/k, ↑/↓", "move", "scroll"),
+    ("PgUp/PgDn", "a page of hosts", "page"),
+    ("Space", "", "page down"),
+    ("g/G, Home/End", "first / last host", "top / bottom"),
+    ("⏎", "open the explorer", "back"),
+    ("Esc, ⌫", "Esc quits", "back"),
+    ("r / c", "check revocation / CT", "same"),
+    ("e", "export the chain as PEM", "same"),
+    ("?", "this help", "same"),
+    ("q, Ctrl+C", "quit", "quit"),
+];
+
+/// The `?` overlay: every key on both screens, and what the marks mean.
+fn draw_help(frame: &mut Frame) {
+    let head = Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!(" {:<15}", "Key"), head),
+        Span::styled(format!("{:<25}", "Fleet list"), head),
+        Span::styled("Explorer", head),
+    ])];
+    for (key, fleet, explorer) in HELP_KEYS {
+        lines.push(Line::from(vec![
+            Span::raw(format!(" {key:<15}")),
+            Span::styled(format!("{fleet:<25}"), DIM),
+            Span::styled(explorer, DIM),
+        ]));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(" Marks", head)));
+    let mark = |symbol: &'static str, style: Style, meaning: &'static str| {
+        [
+            Span::styled(format!(" {symbol} "), style),
+            Span::styled(meaning, DIM),
+        ]
+    };
+    let marks = [
+        mark("✓", Style::new().fg(Color::Green), "healthy "),
+        mark("⚠", Style::new().fg(Color::Yellow), "warning "),
+        mark("✗", Style::new().fg(Color::Red), "critical "),
+        mark(FAILED_MARK, FAILED, "not checked "),
+        mark("⋯", DIM, "pending"),
+    ];
+    lines.push(Line::from(marks.into_iter().flatten().collect::<Vec<_>>()));
+    lines.push(Line::from(
+        [
+            mark(
+                "?",
+                UNVERIFIED.add_modifier(Modifier::BOLD),
+                "a requested check got no answer ",
+            ),
+            mark("·", DIM, "info finding"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>(),
+    ));
+
+    let height = lines.len() as u16 + 2;
+    let area = centered_rect(64, height, frame.area());
+    frame.render_widget(Clear, area);
+    let block = Block::bordered()
+        .title(" Keys ")
+        .title_bottom(Line::from(" any key closes ").style(DIM).right_aligned())
+        .border_style(Style::new().fg(Color::Cyan));
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn centered_rect(width: u16, height: u16, r: Rect) -> Rect {
@@ -1613,6 +1733,109 @@ mod tests {
         assert!(content.contains("Could not check (DNS)"));
         assert!(content.contains("no such host"));
         assert!(content.contains("1 failed"));
+    }
+
+    /// The last row of a rendering: the footer.
+    fn footer_row(app: &App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..width)
+            .map(|x| buffer[(x, height - 1)].symbol().to_string())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn test_footer_fits_80_columns_on_both_screens() {
+        // A host that offers both on-demand checks: the longest footers.
+        let mut app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(make_test_tls())))],
+            &["example.com"],
+        );
+        assert_eq!(app.check_hints().len(), 2);
+        for screen in ["fleet", "explorer"] {
+            let footer = footer_row(&app, 80, 24);
+            assert!(
+                Span::raw(footer.as_str()).width() <= 80,
+                "{screen}: {footer}"
+            );
+            // Ends on a whole hint, and the way to every other key is there.
+            assert!(footer.ends_with("? help · q quit"), "{screen}: {footer}");
+            assert!(footer.contains("r revocation · c CT"), "{screen}: {footer}");
+            // Wide enough, nothing is dropped.
+            let wide = footer_row(&app, 140, 24);
+            assert!(wide.contains("g/G"), "{screen}: {wide}");
+            app.open_detail();
+        }
+    }
+
+    #[test]
+    fn test_footer_drops_the_least_needed_hints_first() {
+        let hints = || {
+            vec![
+                hint("j/k", "move", 2),
+                hint("⏎", "explore", 1),
+                hint("e", "export", 4),
+                hint("g/G", "first/last", 5),
+                hint("?", "help", 0),
+                hint("q", "quit", 0),
+            ]
+        };
+        let full = footer_line(hints(), 200).to_string();
+        assert_eq!(
+            full,
+            " j/k move · ⏎ explore · e export · g/G first/last · ? help · q quit"
+        );
+        assert_eq!(hints_width(&hints()), Span::raw(full.as_str()).width());
+
+        let text = |width| footer_line(hints(), width).to_string();
+        assert_eq!(
+            text(50),
+            " j/k move · ⏎ explore · e export · ? help · q quit"
+        );
+        assert_eq!(text(40), " j/k move · ⏎ explore · ? help · q quit");
+        assert_eq!(text(30), " ⏎ explore · ? help · q quit");
+        // Too narrow even for those: `?` and `q` stay.
+        assert_eq!(text(5), " ? help · q quit");
+    }
+
+    #[test]
+    fn test_help_lists_every_key_and_mark_on_both_screens() {
+        let mut app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(make_test_tls())))],
+            &["example.com"],
+        );
+        assert!(!render_sized(&app, 80, 24).contains("any key closes"));
+        app.help_open = true;
+        for screen in ["fleet", "explorer"] {
+            let screen_text = render_sized(&app, 80, 24);
+            for (key, _, explorer) in HELP_KEYS {
+                assert!(screen_text.contains(key), "{screen}: {key} missing");
+                assert!(
+                    screen_text.contains(explorer),
+                    "{screen}: {explorer} missing"
+                );
+            }
+            for mark in [
+                "✓ healthy",
+                "⚠ warning",
+                "✗ critical",
+                "⊘ not checked",
+                "⋯ pending",
+            ] {
+                assert!(screen_text.contains(mark), "{screen}: {mark} missing");
+            }
+            assert!(screen_text.contains("any key closes"), "{screen}");
+            app.open_detail();
+        }
+        // The export prompt wins: it is the one taking the keys.
+        app.begin_export();
+        let screen_text = render_sized(&app, 80, 24);
+        assert!(screen_text.contains("Export Certificate"));
+        assert!(!screen_text.contains("any key closes"));
     }
 
     #[test]

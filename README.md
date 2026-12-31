@@ -225,7 +225,8 @@ failed check can be retried). The pane shows `checking…` meanwhile; the verdic
 and grade update when the result arrives, and a revocation found this way
 counts toward the exit status.
 
-**Keys:**
+**Keys:** the footer shows the main ones, as many as the terminal's width
+allows; `?` lists them all, with what each mark means, and any key closes it.
 
 | Key | Fleet list | Explorer |
 |---|---|---|
@@ -237,6 +238,7 @@ counts toward the exit status.
 | `Esc`, `Backspace` | `Esc` quits | back |
 | `r` / `c` | check revocation / CT for the selected host | same |
 | `e` | export the chain as PEM | same |
+| `?` | list every key and mark | same |
 | `q`, `Ctrl+C` | quit | quit |
 
 Press `e` on either screen to export the selected host's certificate chain as
