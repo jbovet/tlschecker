@@ -353,7 +353,8 @@ pub struct CertificateInfo {
     /// Certificate serial number as colon-separated uppercase hex (the form
     /// CAs, browsers, and `openssl x509 -text` all use)
     pub cert_sn: String,
-    /// Certificate version (typically "2" for v3 certificates)
+    /// Certificate version as OpenSSL encodes it, from 0: "2" for an X.509 v3
+    /// certificate. For display use [`CertificateInfo::x509_version`].
     pub cert_ver: String,
     /// Certificate signature algorithm
     pub cert_alg: String,
@@ -426,6 +427,15 @@ pub struct CertificateInfo {
     /// meaningful when explicitly exported, so it is skipped in JSON output.
     #[serde(skip)]
     pub pem: String,
+}
+
+impl CertificateInfo {
+    /// The X.509 version number, as certificates are spoken of: 3 for the
+    /// encoded value 2 in [`cert_ver`](Self::cert_ver). `None` when that value
+    /// cannot be read.
+    pub fn x509_version(&self) -> Option<u8> {
+        self.cert_ver.parse::<u8>().ok()?.checked_add(1)
+    }
 }
 
 /// Certificate issuer (Certificate Authority) information.
