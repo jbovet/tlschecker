@@ -2943,11 +2943,8 @@ mod tests {
             );
 
             // Prometheus.
-            let families = crate::metrics::prom::host_metric_families(
-                &reports[0].tls,
-                reports[0].status.verdict,
-                0,
-            );
+            let families =
+                crate::metrics::prom::host_metric_families(&reports[0].tls, &reports[0].status, 0);
             let gauge = families
                 .iter()
                 .find(|f| f.name() == "tlschecker_verdict")
