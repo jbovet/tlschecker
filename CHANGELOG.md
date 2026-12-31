@@ -8,6 +8,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- The dashboard's fleet list can be sorted, filtered and searched: `s`
+  sorts it by severity and then by expiry, `f` shows only hosts with a
+  problem (a warning, a critical finding, or no check), and `/` narrows it
+  to the names containing what is typed. The selection stays on the same
+  host, a line above the list says what is on, and `Esc` clears a search or
+  filter before it quits. Only the list changes, not the exit status, JSON
+  or exports.
 - RSA key exchange is an `rsa-key-exchange` finding (Warning), negotiated or,
   with `--scan`, accepted: TLS 1.2 `TLS_RSA_*` suites have no forward secrecy
   and use RSAES-PKCS1-v1_5 key transport, which NIST disallows and RFC 9325

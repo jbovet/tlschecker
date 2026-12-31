@@ -100,8 +100,12 @@ fn draw_fleet(frame: &mut Frame, app: &App) {
 
     let [left, right] =
         Layout::horizontal([Constraint::Length(36), Constraint::Min(40)]).areas(main);
-    draw_host_list(frame, app, left);
-    draw_detail(frame, app, right);
+    // Once per frame: sorting and filtering assess every host.
+    let hosts = app.visible_hosts();
+    draw_host_list(frame, app, &hosts, left);
+    // The export prompt writes the selected host: show it, listed or not.
+    let listed = hosts.contains(&app.selected) || app.export_prompt.is_some();
+    draw_detail(frame, app, listed, right);
 
     draw_footer(frame, app, footer);
 }
@@ -184,7 +188,12 @@ fn footer_hints(app: &App) -> Vec<Hint> {
     hints.push(hint("e", "export", 4));
     hints.extend(checks);
     match app.screen {
-        Screen::Fleet => hints.push(hint("g/G", "first/last", 5)),
+        Screen::Fleet => hints.extend([
+            hint("/", "search", 3),
+            hint("f", "filter", 5),
+            hint("s", "sort", 5),
+            hint("g/G", "first/last", 6),
+        ]),
         Screen::Detail => hints.push(hint("esc", "back", 1)),
     }
     hints.extend([hint("?", "help", 0), hint("q", "quit", 0)]);
@@ -344,40 +353,114 @@ fn host_row(app: &App, index: usize, width: usize) -> Line<'static> {
 const TALLY_HEIGHT: u16 = 6;
 
 /// Host rows the fleet list shows on a terminal `height` rows tall: less the
-/// header, the footer, the Tally and the list's borders. At least one.
-pub fn fleet_list_rows(height: u16) -> usize {
-    usize::from(height.saturating_sub(4 + TALLY_HEIGHT)).max(1)
+/// header, the footer, the Tally, the list's borders and, when a sort, filter
+/// or search is on, the line saying so. At least one.
+pub fn fleet_list_rows(app: &App, height: u16) -> usize {
+    let status = view_status(app, usize::MAX).is_some();
+    list_rows_in(height.saturating_sub(2 + TALLY_HEIGHT), status).max(1)
 }
 
-fn draw_host_list(frame: &mut Frame, app: &App, area: Rect) {
+/// Host rows in a list box `height` rows tall, borders included.
+fn list_rows_in(height: u16, status: bool) -> usize {
+    usize::from(height.saturating_sub(2 + u16::from(status)))
+}
+
+/// The line above the host list saying how it is sorted, filtered and
+/// searched, at most `width` columns; `None` when it shows every host in
+/// input order. While typing a search it ends in a cursor, and a search too
+/// long for the line keeps its end, the part being typed. (How many hosts
+/// that leaves is in the list's title.)
+fn view_status(app: &App, width: usize) -> Option<Line<'static>> {
+    let mut parts: Vec<Span<'static>> = Vec::new();
+    let add = |parts: &mut Vec<Span<'static>>, span: Span<'static>| {
+        if !parts.is_empty() {
+            parts.push(Span::styled(" · ", DIM));
+        }
+        parts.push(span);
+    };
+    if let Some(sort) = app.sort.label() {
+        add(&mut parts, Span::styled(sort, DIM));
+    }
+    if app.problems_only {
+        add(&mut parts, Span::styled("problems only", DIM));
+    }
+    if app.search_open || !app.query.is_empty() {
+        let cursor = if app.search_open { "█" } else { "" };
+        let used: usize =
+            parts.iter().map(Span::width).sum::<usize>() + if parts.is_empty() { 0 } else { 3 };
+        // "/", the cursor, and what is left for the query.
+        let room = width.saturating_sub(used + 1 + cursor.len().min(1));
+        let query = if Span::raw(app.query.as_str()).width() <= room {
+            app.query.clone()
+        } else {
+            let tail: String = fit_label(&app.query.chars().rev().collect::<String>(), room)
+                .chars()
+                .rev()
+                .collect();
+            tail
+        };
+        add(
+            &mut parts,
+            Span::styled(format!("/{query}{cursor}"), Style::new().fg(Color::Yellow)),
+        );
+    }
+    (!parts.is_empty()).then(|| Line::from(parts))
+}
+
+fn draw_host_list(frame: &mut Frame, app: &App, hosts: &[usize], area: Rect) {
     let [list_area, tally_area] =
         Layout::vertical([Constraint::Min(3), Constraint::Length(TALLY_HEIGHT)]).areas(area);
 
     let row_width = usize::from(list_area.width.saturating_sub(2));
-    let items: Vec<ListItem> = (0..app.total())
-        .map(|i| ListItem::new(host_row(app, i, row_width)))
+    let items: Vec<ListItem> = hosts
+        .iter()
+        .map(|&i| ListItem::new(host_row(app, i, row_width)))
         .collect();
     // When some hosts are out of sight, say where the selection is, so a
     // host past the bottom is not taken for missing.
-    let visible = usize::from(list_area.height.saturating_sub(2));
-    let overflows = app.total() > visible;
+    let status = view_status(app, row_width);
+    let visible = list_rows_in(list_area.height, status.is_some());
+    let overflows = hosts.len() > visible;
+    let filtered = hosts.len() < app.total();
+    let selected_row = hosts.iter().position(|&i| i == app.selected);
     let mut block = Block::bordered().title(" Hosts ");
-    if overflows {
+    if overflows || filtered {
+        let position = selected_row.map_or("–".to_string(), |row| (row + 1).to_string());
+        let of_total = if filtered {
+            format!(" of {}", app.total())
+        } else {
+            String::new()
+        };
         block = block.title(
-            Line::from(format!(" {}/{} ", app.selected + 1, app.total()))
+            Line::from(format!(" {}/{}{of_total} ", position, hosts.len()))
                 .style(DIM)
                 .right_aligned(),
         );
     }
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-    let mut list_state = ListState::default().with_selected(Some(app.selected));
-    frame.render_stateful_widget(list, list_area, &mut list_state);
+    let inner = block.inner(list_area);
+    frame.render_widget(block, list_area);
+    let rows_area = match status {
+        Some(status) => {
+            let [status_area, rows_area] =
+                Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
+            frame.render_widget(status, status_area);
+            rows_area
+        }
+        None => inner,
+    };
+    if hosts.is_empty() {
+        frame.render_widget(
+            Line::from(Span::styled("No host matches · Esc clears", DIM)),
+            rows_area,
+        );
+    }
+    let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    let mut list_state = ListState::default().with_selected(selected_row);
+    frame.render_stateful_widget(list, rows_area, &mut list_state);
     if overflows {
         // On the right border, between the corners.
         let mut scroll =
-            ScrollbarState::new(app.total().saturating_sub(visible)).position(list_state.offset());
+            ScrollbarState::new(hosts.len().saturating_sub(visible)).position(list_state.offset());
         frame.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(None)
@@ -426,7 +509,19 @@ fn draw_host_list(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 /// Right pane: detail for the selected host.
-fn draw_detail(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_detail(frame: &mut Frame, app: &App, listed: bool, area: Rect) {
+    if !listed {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                "No host matches the filter or search. Esc clears them.",
+                DIM,
+            )))
+            .wrap(Wrap { trim: true })
+            .block(Block::bordered()),
+            area,
+        );
+        return;
+    }
     let label = app.labels.get(app.selected).cloned().unwrap_or_default();
     match app.slots.get(app.selected).and_then(|s| s.as_ref()) {
         None => {
@@ -1154,15 +1249,18 @@ fn draw_footer(frame: &mut Frame, app: &App, area: Rect) {
 
 /// Every key, for the `?` overlay: key, on the fleet list, in the explorer.
 /// The README's key table says the same.
-const HELP_KEYS: [(&str, &str, &str); 10] = [
+const HELP_KEYS: [(&str, &str, &str); 13] = [
     ("j/k, ↑/↓", "move", "scroll"),
     ("PgUp/PgDn", "a page of hosts", "page"),
     ("Space", "", "page down"),
     ("g/G, Home/End", "first / last host", "top / bottom"),
     ("⏎", "open the explorer", "back"),
-    ("Esc, ⌫", "Esc quits", "back"),
+    ("Esc, ⌫", "clear filter / quit", "back"),
     ("r / c", "check revocation / CT", "same"),
     ("e", "export the chain as PEM", "same"),
+    ("/", "search host names", ""),
+    ("f", "only hosts with problems", ""),
+    ("s", "sort: severity, expiry", ""),
     ("?", "this help", "same"),
     ("q, Ctrl+C", "quit", "quit"),
 ];
@@ -1617,7 +1715,7 @@ mod tests {
             vec![(0, HostOutcome::Checked(Box::new(make_test_tls())))],
             &["plain.example"],
         );
-        assert!(render(&app).contains("e export · r revocation · c CT · g/G first/last"));
+        assert!(render(&app).contains("e export · r revocation · c CT · / search"));
 
         let mut done = make_test_tls();
         done.certificate.revocation_status = tlschecker::RevocationStatus::Good;
@@ -1630,7 +1728,7 @@ mod tests {
             &["done.example"],
         );
         let content = render(&app);
-        assert!(content.contains("e export · g/G first/last"));
+        assert!(content.contains("e export · / search"));
         assert!(!content.contains("r revocation"));
     }
 
@@ -1839,6 +1937,65 @@ mod tests {
     }
 
     #[test]
+    fn test_list_says_how_it_is_sorted_filtered_and_searched() {
+        let mut app = app_with(
+            vec![
+                (0, HostOutcome::Checked(Box::new(make_test_tls()))),
+                (
+                    1,
+                    HostOutcome::Failed {
+                        kind: "DNS",
+                        detail: "no such host".to_string(),
+                    },
+                ),
+            ],
+            &["good.example", "down.example"],
+        );
+        let plain = render_sized(&app, 100, 24);
+        assert!(!plain.contains("by severity") && !plain.contains(" of 2"));
+
+        // A search too long for the line keeps its end, the part being typed.
+        for c in "a-very-long-search-that-does-not-fit".chars() {
+            app.search_push(c);
+        }
+        app.open_search();
+        let long = render_sized(&app, 100, 24);
+        assert!(long.contains("/…"), "{long}");
+        assert!(long.contains("not-fit█"), "{long}");
+        app.cancel_search();
+
+        app.cycle_sort();
+        app.toggle_problems_only();
+        app.open_search();
+        app.search_push('d');
+        let screen = render_sized(&app, 100, 24);
+        assert!(
+            screen.contains("by severity · problems only · /d█"),
+            "{screen}"
+        );
+        assert!(screen.contains(" 1/1 of 2 "), "{screen}");
+        assert!(screen.contains("down.example") && !screen.contains("good.example"));
+        // The detail pane follows the selection to the listed host.
+        assert!(screen.contains("Could not check (DNS)"), "{screen}");
+
+        app.search_push('z');
+        let none = render_sized(&app, 100, 24);
+        assert!(none.contains("No host matches · Esc clears"), "{none}");
+        assert!(none.contains("No host matches the filter"), "{none}");
+    }
+
+    #[test]
+    fn test_list_position_counts_rows_not_input_order() {
+        let names: Vec<String> = (1..=30).map(|i| format!("host{i:02}.example")).collect();
+        let labels: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut app = app_with(vec![], &labels);
+        app.search_push('2'); // host02, host12, host20–29: 12 rows
+        app.select_last(); // host29, input index 28
+        let screen = render_sized(&app, 80, 16);
+        assert!(screen.contains(" 12/12 "), "{screen}");
+    }
+
+    #[test]
     fn test_fit_label_cuts_with_an_ellipsis() {
         assert_eq!(fit_label("example.com", 20), "example.com");
         assert_eq!(fit_label("example.com", 11), "example.com");
@@ -1883,7 +2040,7 @@ mod tests {
         assert!(top.contains('█'), "no scrollbar thumb: {top}");
         // As many host rows as the paging step counts on.
         let shown = names.iter().filter(|n| top.contains(n.as_str())).count();
-        assert_eq!(shown, fleet_list_rows(24));
+        assert_eq!(shown, fleet_list_rows(&app, 24));
 
         app.select_last();
         let bottom = render_sized(&app, 80, 24);

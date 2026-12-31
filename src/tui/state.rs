@@ -95,6 +95,40 @@ pub enum Screen {
     Detail,
 }
 
+/// The order the fleet list shows hosts in. Only the list changes: results,
+/// the exit status and exports stay in input order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortBy {
+    /// As given on the command line: hosts stay put while results stream in.
+    #[default]
+    Input,
+    /// Critical, warning, not checked, healthy, then pending.
+    Severity,
+    /// Soonest to expire first (expired ones first of all); hosts without a
+    /// certificate last.
+    Expiry,
+}
+
+impl SortBy {
+    /// The next order `s` switches to.
+    pub fn next(self) -> Self {
+        match self {
+            SortBy::Input => SortBy::Severity,
+            SortBy::Severity => SortBy::Expiry,
+            SortBy::Expiry => SortBy::Input,
+        }
+    }
+
+    /// How the list says it is sorted; `None` in input order.
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            SortBy::Input => None,
+            SortBy::Severity => Some("by severity"),
+            SortBy::Expiry => Some("by expiry"),
+        }
+    }
+}
+
 /// Live dashboard state: one slot per host (input order), plus the selection
 /// and the [`VerdictPolicy`] every on-screen verdict is computed under.
 pub struct App {
@@ -102,8 +136,18 @@ pub struct App {
     pub labels: Vec<String>,
     /// Check outcomes as they stream in; `None` while still pending.
     pub slots: Vec<Option<HostOutcome>>,
-    /// Index of the currently selected host row.
+    /// Index (into `slots`) of the selected host. A host, not a row: it stays
+    /// selected when sorting or filtering moves it.
     pub selected: usize,
+    /// The fleet list's order.
+    pub sort: SortBy,
+    /// Show only hosts with a problem: a warning, a critical finding, or no
+    /// check at all.
+    pub problems_only: bool,
+    /// Show only hosts whose name contains this, ignoring case.
+    pub query: String,
+    /// The `/` search line is taking keys.
+    pub search_open: bool,
     /// Current screen.
     pub screen: Screen,
     /// Scroll offset (in lines) of the full-screen detail explorer.
@@ -286,6 +330,10 @@ impl App {
             labels: labels.to_vec(),
             slots: labels.iter().map(|_| None).collect(),
             selected: 0,
+            sort: SortBy::Input,
+            problems_only: false,
+            query: String::new(),
+            search_open: false,
             screen: Screen::Fleet,
             detail_scroll: 0,
             export_prompt: None,
@@ -313,6 +361,9 @@ impl App {
     /// run off the UI thread — or `None`, with a flash saying why, when there
     /// is nothing to check or the same check is already running.
     pub fn begin_check(&mut self, kind: OnDemand) -> Option<OnDemandJob> {
+        if self.refuse_without_selection("check") {
+            return None;
+        }
         let index = self.selected;
         let tls = match self.slots.get(index) {
             Some(Some(HostOutcome::Checked(tls))) => tls,
@@ -373,6 +424,11 @@ impl App {
                 label
             )));
         }
+        // A new result can change the verdict, and with it what the filter
+        // lists (a host revoked no longer, say).
+        if self.problems_only {
+            self.keep_selection_listed();
+        }
     }
 
     /// Whether `kind` is running for host `index`.
@@ -404,8 +460,24 @@ impl App {
         hints
     }
 
+    /// When no host is listed (a filter or search hides them all), says so in
+    /// the flash line and returns `true`: there is nothing to `what`.
+    fn refuse_without_selection(&mut self, what: &str) -> bool {
+        // The explorer shows the selected host, listed or not.
+        if self.screen == Screen::Detail || self.has_selection() {
+            return false;
+        }
+        self.flash = Some(Flash::error(format!(
+            "Nothing to {what}: no host matches (Esc clears)"
+        )));
+        true
+    }
+
     /// Opens the full-screen certificate explorer for the selected host.
     pub fn open_detail(&mut self) {
+        if self.refuse_without_selection("open") {
+            return;
+        }
         self.screen = Screen::Detail;
         self.detail_scroll = 0;
     }
@@ -414,6 +486,8 @@ impl App {
     pub fn close_detail(&mut self) {
         self.screen = Screen::Fleet;
         self.detail_scroll = 0;
+        // A result that came in meanwhile may have filtered the host out.
+        self.keep_selection_listed();
     }
 
     /// Opens the export prompt for the selected host, prefilled with a
@@ -423,6 +497,9 @@ impl App {
     /// host reports why in the flash line rather than leaving `e` looking like
     /// a dead key.
     pub fn begin_export(&mut self) {
+        if self.refuse_without_selection("export") {
+            return;
+        }
         match self.slots.get(self.selected) {
             Some(Some(HostOutcome::Checked(_))) => {
                 let label = self.labels.get(self.selected).cloned().unwrap_or_default();
@@ -484,6 +561,7 @@ impl App {
     /// Closes the export prompt without writing anything.
     pub fn cancel_export(&mut self) {
         self.export_prompt = None;
+        self.keep_selection_listed();
     }
 
     /// Writes the selected host's PEM chain to the typed path.
@@ -520,6 +598,7 @@ impl App {
             Ok(()) => {
                 self.export_prompt = None;
                 self.flash = Some(Flash::success(format!("Exported to {}", path)));
+                self.keep_selection_listed();
             }
             Err(e) => {
                 let reason = if e.kind() == ErrorKind::AlreadyExists {
@@ -559,6 +638,11 @@ impl App {
         if let Some(slot) = self.slots.get_mut(index) {
             *slot = Some(outcome);
         }
+        // Under "problems only", a host turns up (or not) with its result; a
+        // search does not depend on results.
+        if self.problems_only {
+            self.keep_selection_listed();
+        }
     }
 
     /// Number of hosts that have finished (successfully or not).
@@ -591,32 +675,191 @@ impl App {
         tally
     }
 
-    pub fn select_next(&mut self) {
-        if self.selected + 1 < self.slots.len() {
-            self.selected += 1;
+    /// Whether the host at `index` is listed, for a search already in lower
+    /// case (lowered once per list, not once per host).
+    fn is_listed(&self, index: usize, query: &str) -> bool {
+        if self.problems_only {
+            let problem = match &self.slots[index] {
+                None => false,
+                Some(HostOutcome::Failed { .. }) => true,
+                Some(HostOutcome::Checked(tls)) => self.verdict_of(tls) != Verdict::Healthy,
+            };
+            if !problem {
+                return false;
+            }
+        }
+        query.is_empty() || self.labels[index].to_lowercase().contains(query)
+    }
+
+    /// Sort key for the host at `index` under [`SortBy::Severity`]: lower
+    /// first.
+    fn severity_rank(&self, index: usize) -> u8 {
+        match &self.slots[index] {
+            Some(HostOutcome::Checked(tls)) => match self.verdict_of(tls) {
+                Verdict::Critical => 0,
+                Verdict::Warning => 1,
+                Verdict::Healthy => 3,
+            },
+            Some(HostOutcome::Failed { .. }) => 2,
+            None => 4,
         }
     }
 
+    /// Sort key under [`SortBy::Expiry`]: the certificate's end, unknown and
+    /// uncheckable hosts last.
+    fn expiry_key(&self, index: usize) -> (bool, i64) {
+        match &self.slots[index] {
+            Some(HostOutcome::Checked(tls)) if tls.certificate.valid_to_unix != 0 => {
+                (false, tls.certificate.valid_to_unix)
+            }
+            _ => (true, 0),
+        }
+    }
+
+    /// The hosts the fleet list shows, as indices into `slots`, in display
+    /// order. Sorts are stable, so ties keep input order.
+    pub fn visible_hosts(&self) -> Vec<usize> {
+        let query = self.query.to_lowercase();
+        let mut hosts: Vec<usize> = (0..self.slots.len())
+            .filter(|&i| self.is_listed(i, &query))
+            .collect();
+        // Cached: a severity is a whole assessment, too costly to redo for
+        // every comparison of a large fleet.
+        match self.sort {
+            SortBy::Input => {}
+            SortBy::Severity => hosts.sort_by_cached_key(|&i| self.severity_rank(i)),
+            SortBy::Expiry => hosts.sort_by_cached_key(|&i| self.expiry_key(i)),
+        }
+        hosts
+    }
+
+    /// Whether the selected host is in the list. When a filter or search
+    /// hides every host, nothing is: keys that act on the selection then
+    /// say so instead of acting on a host that is not on screen.
+    pub fn has_selection(&self) -> bool {
+        self.visible_hosts().contains(&self.selected)
+    }
+
+    /// The selected host's row in the list, if it is listed.
+    #[cfg(test)]
+    pub fn selected_row(&self) -> Option<usize> {
+        self.visible_hosts()
+            .iter()
+            .position(|&i| i == self.selected)
+    }
+
+    /// Selects the host `delta` rows from the selected one, stopping at
+    /// either end. A selection no longer listed moves to the first row.
+    fn move_selection(&mut self, delta: isize) {
+        let hosts = self.visible_hosts();
+        let Some(last) = hosts.len().checked_sub(1) else {
+            return;
+        };
+        let row = match hosts.iter().position(|&i| i == self.selected) {
+            Some(row) => row.saturating_add_signed(delta).min(last),
+            None => 0,
+        };
+        self.selected = hosts[row];
+    }
+
+    /// Keeps the selection on a listed host after the list changed: the same
+    /// host when it is still there, else the first row.
+    ///
+    /// Only on the fleet list with no export prompt open: in the explorer the
+    /// selected host is the one on screen, and the prompt writes the selected
+    /// host's chain, so moving it there would switch the host being read or
+    /// exported. Leaving either reconciles it.
+    fn keep_selection_listed(&mut self) {
+        if self.screen != Screen::Fleet || self.export_prompt.is_some() {
+            return;
+        }
+        let hosts = self.visible_hosts();
+        if !hosts.contains(&self.selected) {
+            if let Some(&first) = hosts.first() {
+                self.selected = first;
+            }
+        }
+    }
+
+    pub fn select_next(&mut self) {
+        self.move_selection(1);
+    }
+
     pub fn select_prev(&mut self) {
-        self.selected = self.selected.saturating_sub(1);
+        self.move_selection(-1);
     }
 
     /// Moves the selection `rows` down, stopping at the last host.
     pub fn select_down(&mut self, rows: usize) {
-        self.selected = (self.selected + rows).min(self.slots.len().saturating_sub(1));
+        self.move_selection(isize::try_from(rows).unwrap_or(isize::MAX));
     }
 
     /// Moves the selection `rows` up, stopping at the first host.
     pub fn select_up(&mut self, rows: usize) {
-        self.selected = self.selected.saturating_sub(rows);
+        self.move_selection(-isize::try_from(rows).unwrap_or(isize::MAX));
     }
 
     pub fn select_first(&mut self) {
-        self.selected = 0;
+        if let Some(&first) = self.visible_hosts().first() {
+            self.selected = first;
+        }
     }
 
     pub fn select_last(&mut self) {
-        self.selected = self.slots.len().saturating_sub(1);
+        if let Some(&last) = self.visible_hosts().last() {
+            self.selected = last;
+        }
+    }
+
+    /// `s`: switches to the next order, keeping the same host selected.
+    pub fn cycle_sort(&mut self) {
+        self.sort = self.sort.next();
+    }
+
+    /// `f`: shows only hosts with a problem, or every host again.
+    pub fn toggle_problems_only(&mut self) {
+        self.problems_only = !self.problems_only;
+        self.keep_selection_listed();
+    }
+
+    /// `/`: starts typing a search, refining the current one.
+    pub fn open_search(&mut self) {
+        self.search_open = true;
+    }
+
+    /// Adds a typed character to the search; the list follows at once.
+    pub fn search_push(&mut self, c: char) {
+        self.query.push(c);
+        self.keep_selection_listed();
+    }
+
+    /// Removes the search's last character.
+    pub fn search_pop(&mut self) {
+        self.query.pop();
+        self.keep_selection_listed();
+    }
+
+    /// `⏎` while searching: keeps the search and returns to the list.
+    pub fn accept_search(&mut self) {
+        self.search_open = false;
+    }
+
+    /// `Esc` while searching: drops the search.
+    pub fn cancel_search(&mut self) {
+        self.search_open = false;
+        self.query.clear();
+        self.keep_selection_listed();
+    }
+
+    /// `Esc` on the fleet list: clears a search or filter if there is one,
+    /// returning whether it did (otherwise `Esc` quits).
+    pub fn clear_view(&mut self) -> bool {
+        if self.query.is_empty() && !self.problems_only {
+            return false;
+        }
+        self.query.clear();
+        self.problems_only = false;
+        true
     }
 
     /// Consumes the app, returning the collected outcomes in input order.
@@ -1135,5 +1378,211 @@ mod tests {
         let mut empty = App::new(&[]);
         empty.select_down(5);
         assert_eq!(empty.selected, 0);
+    }
+
+    /// A fleet of five: critical, healthy, pending, failed, warning (in that
+    /// input order), with certificates ending on different days.
+    fn mixed_fleet() -> App {
+        let labels: Vec<String> = [
+            "crit.example",
+            "ok.example",
+            "wait.example",
+            "down.example",
+            "warn.example",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut app = App::new(&labels);
+        let cert = |valid_to: i64| {
+            let mut tls = make_test_tls();
+            tls.certificate.valid_to_unix = valid_to;
+            tls
+        };
+        let mut crit = cert(3_000);
+        crit.certificate.revocation_status = RevocationStatus::Revoked("keyCompromise".into());
+        let mut warn = cert(1_000);
+        warn.certificate.is_self_signed = true;
+        app.record(0, HostOutcome::Checked(Box::new(crit)));
+        app.record(1, HostOutcome::Checked(Box::new(cert(2_000))));
+        app.record(
+            3,
+            HostOutcome::Failed {
+                kind: "DNS",
+                detail: "no such host".into(),
+            },
+        );
+        app.record(4, HostOutcome::Checked(Box::new(warn)));
+        app
+    }
+
+    #[test]
+    fn test_sorting_orders_the_list_and_the_selection_follows_the_host() {
+        let mut app = mixed_fleet();
+        assert_eq!(
+            app.visible_hosts(),
+            vec![0, 1, 2, 3, 4],
+            "input order by default"
+        );
+        app.select_next(); // ok.example
+        assert_eq!(app.selected, 1);
+
+        app.cycle_sort();
+        assert_eq!(app.sort, SortBy::Severity);
+        // Critical, warning, not checked, healthy, pending.
+        assert_eq!(app.visible_hosts(), vec![0, 4, 3, 1, 2]);
+        assert_eq!(app.selected, 1, "the same host stays selected");
+        assert_eq!(app.selected_row(), Some(3));
+        // Moving goes by what is on screen, not by input order.
+        app.select_next();
+        assert_eq!(app.selected, 2);
+        app.select_first();
+        assert_eq!(app.selected, 0);
+        app.select_down(2);
+        assert_eq!(app.selected, 3);
+
+        app.cycle_sort();
+        assert_eq!(app.sort, SortBy::Expiry);
+        // Soonest first; without a certificate last, in input order.
+        assert_eq!(app.visible_hosts(), vec![4, 1, 0, 2, 3]);
+        app.cycle_sort();
+        assert_eq!(app.sort, SortBy::Input);
+    }
+
+    #[test]
+    fn test_problems_only_hides_healthy_and_pending_hosts() {
+        let mut app = mixed_fleet();
+        app.select_next(); // ok.example, which the filter hides
+        app.toggle_problems_only();
+        assert_eq!(app.visible_hosts(), vec![0, 3, 4]);
+        assert_eq!(app.selected, 0, "a hidden selection moves to the first row");
+        app.select_last();
+        assert_eq!(app.selected, 4);
+
+        // Combined with a search, and Esc clears both.
+        app.search_push('D');
+        assert_eq!(app.visible_hosts(), vec![3], "case is ignored");
+        assert_eq!(app.selected, 3);
+        assert!(app.clear_view());
+        assert_eq!(app.visible_hosts().len(), 5);
+        assert!(!app.clear_view(), "nothing left to clear: Esc quits");
+    }
+
+    #[test]
+    fn test_search_narrows_the_list_as_it_is_typed() {
+        let mut app = mixed_fleet();
+        app.open_search();
+        assert!(app.search_open);
+        for c in "warn".chars() {
+            app.search_push(c);
+        }
+        assert_eq!(app.visible_hosts(), vec![4]);
+        assert_eq!(app.selected, 4);
+        app.search_pop();
+        app.search_pop();
+        assert_eq!(app.query, "wa");
+        app.accept_search();
+        assert!(!app.search_open);
+        assert_eq!(app.query, "wa", "Enter keeps the search");
+        app.open_search();
+        app.cancel_search();
+        assert!(app.query.is_empty() && !app.search_open, "Esc drops it");
+        assert_eq!(app.visible_hosts().len(), 5);
+    }
+
+    #[test]
+    fn test_actions_refuse_when_no_host_matches() {
+        let mut app = mixed_fleet();
+        app.search_push('z');
+        assert!(app.visible_hosts().is_empty());
+        assert!(!app.has_selection());
+        // Nothing moves, and nothing acts on a host that is not on screen.
+        app.select_next();
+        app.select_last();
+        app.open_detail();
+        assert_eq!(app.screen, Screen::Fleet);
+        assert!(app.flash.take().unwrap().text.contains("no host matches"));
+        app.begin_export();
+        assert!(app.export_prompt.is_none());
+        assert!(app.flash.take().unwrap().text.contains("Nothing to export"));
+        assert!(app.begin_check(OnDemand::Revocation).is_none());
+        assert!(app.flash.take().unwrap().text.contains("Nothing to check"));
+    }
+
+    #[test]
+    fn test_a_result_can_bring_a_host_into_the_filter() {
+        let mut app = mixed_fleet();
+        app.toggle_problems_only();
+        assert!(
+            !app.visible_hosts().contains(&2),
+            "pending is not a problem"
+        );
+        app.record(
+            2,
+            HostOutcome::Failed {
+                kind: "timeout",
+                detail: "timed out".into(),
+            },
+        );
+        assert_eq!(app.visible_hosts(), vec![0, 2, 3, 4]);
+    }
+
+    /// A result that clears host 0 (crit.example, revoked): Good now.
+    fn not_revoked() -> OnDemandResult {
+        OnDemandResult::Revocation(vec![(RevocationStatus::Good, None)])
+    }
+
+    #[test]
+    fn test_a_result_never_switches_the_host_being_read_or_exported() {
+        // In the explorer: the host stays, and stays actionable.
+        let mut app = mixed_fleet();
+        app.toggle_problems_only();
+        assert_eq!(app.selected, 0);
+        app.open_detail();
+        app.finish_check(0, not_revoked());
+        assert!(
+            !app.visible_hosts().contains(&0),
+            "now healthy: filtered out"
+        );
+        assert_eq!(app.selected, 0, "the explorer keeps its host");
+        assert!(
+            app.begin_check(OnDemand::Revocation).is_some(),
+            "r still works"
+        );
+        // Other results arriving do not move it either.
+        app.record(
+            2,
+            HostOutcome::Failed {
+                kind: "DNS",
+                detail: "x".into(),
+            },
+        );
+        assert_eq!(app.selected, 0);
+        // Back on the list, the selection goes to a listed host.
+        app.close_detail();
+        assert_eq!(app.selected, 2);
+
+        // With the export prompt open: the host to write stays selected.
+        let mut app = mixed_fleet();
+        app.toggle_problems_only();
+        app.begin_export();
+        assert!(app.export_prompt.is_some());
+        app.finish_check(0, not_revoked());
+        assert_eq!(app.selected, 0, "the prompt still exports crit.example");
+        app.cancel_export();
+        assert_eq!(app.selected, 3, "reconciled once the prompt closes");
+    }
+
+    #[test]
+    fn test_an_on_demand_result_keeps_the_fleet_selection_listed() {
+        let mut app = mixed_fleet();
+        app.toggle_problems_only();
+        assert_eq!(app.selected, 0);
+        app.finish_check(0, not_revoked());
+        assert!(
+            app.has_selection(),
+            "the selection must not stay on a hidden host"
+        );
+        assert_eq!(app.selected, 3);
     }
 }
