@@ -140,8 +140,16 @@ per line, with blank lines and `#` comments ignored:
 ```sh
 ➜ tlschecker example.com api.example.com:8443
 ➜ tlschecker --hosts-file hosts.txt
-➜ kubectl get ingress -A -o jsonpath='{..host}' | tlschecker -
+➜ kubectl get ingress -A \
+    -o jsonpath='{range .items[*].spec.rules[*]}{.host}{"\n"}{end}' | tlschecker -
 ```
+
+A `#` ignores the rest of its line, so have the command that makes a list print
+one host per line: with several on a line, one value starting with `#` would
+leave out every host after it. tlschecker warns when that seems to have
+happened, but it cannot always tell. For the same reason, select only the fields
+that hold hosts: `{..host}` would also match an annotation named `host`, which
+can hold any text.
 
 The summary table (the non-interactive default) shows `Host | Days left |
 Issuer | Protocol | Revocation | Status` (plus `Grade` / `CT` when they ran);
