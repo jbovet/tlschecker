@@ -11,13 +11,13 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use tlschecker::verdict::{classify_under, Severity};
-use tlschecker::{SecurityWarning, TLS};
+use tlschecker::verdict::{Finding, Severity};
+use tlschecker::TLS;
 
 use super::state::{unverified_checks, App, ExportPrompt, FlashKind, OnDemand, Screen, Verdict};
 use crate::{
-    ct_label, key_exchange_text, revocation_label, revocation_label_of, warning_label, HostOutcome,
-    StatusLabel, Tone,
+    ct_label, key_exchange_text, revocation_label, revocation_label_of, HostOutcome, StatusLabel,
+    Tone,
 };
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -31,18 +31,20 @@ fn severity_mark(severity: Severity) -> (&'static str, Style) {
     }
 }
 
-/// One "Warnings" line: severity mark and label, the message, and an
+/// One "Findings" line: severity mark and label, the message, and an
 /// `(allowed)` note when `--allow` accepted the finding. `indent` is the
 /// explorer's left margin (the fleet pane has none).
-fn warning_line(app: &App, warning: &SecurityWarning, indent: &str) -> Line<'static> {
-    let (kind, msg) = warning_label(warning);
-    // Under the run's policy, so `--require-pq` shows a warning mark.
-    let (mark, style) = severity_mark(classify_under(warning, &app.policy).1);
+///
+/// Every finding of the host's assessment is listed, not only its security
+/// warnings: expired, revoked, expiring soon and self-signed are findings
+/// without a warning behind them, and a Critical host must say why.
+fn finding_line(finding: &Finding, indent: &str) -> Line<'static> {
+    let (mark, style) = severity_mark(finding.severity);
     let mut spans = vec![
-        Span::styled(format!("{indent}{mark} {kind}: "), style),
-        Span::raw(msg.to_string()),
+        Span::styled(format!("{indent}{mark} {}: ", finding.code.label()), style),
+        Span::raw(finding.message.clone()),
     ];
-    if app.policy.allow.contains(&warning.code()) {
+    if finding.allowed {
         spans.push(Span::styled(" (allowed)", DIM));
     }
     Line::from(spans)
@@ -487,13 +489,14 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
             ]));
         }
     }
-    if !cert.security_warnings.is_empty() {
+    let findings = app.assessment_of(tls).findings;
+    if !findings.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Warnings",
+            "Findings",
             Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         )));
-        for warning in &cert.security_warnings {
-            lines.push(warning_line(app, warning, ""));
+        for finding in &findings {
+            lines.push(finding_line(finding, ""));
         }
     }
     if !lines.is_empty() {
@@ -829,13 +832,11 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                 }
             }
 
-            if !cert.security_warnings.is_empty() {
-                lines.push(section(&format!(
-                    "Warnings ({})",
-                    cert.security_warnings.len()
-                )));
-                for warning in &cert.security_warnings {
-                    lines.push(warning_line(app, warning, "  "));
+            let findings = app.assessment_of(tls).findings;
+            if !findings.is_empty() {
+                lines.push(section(&format!("Findings ({})", findings.len())));
+                for finding in &findings {
+                    lines.push(finding_line(finding, "  "));
                 }
             }
         }
@@ -1703,6 +1704,34 @@ mod tests {
         let explorer = render_sized(&app, 110, 70);
         assert!(explorer.contains("  ⚠ INCOMPLETE CHAIN: issuer missing (allowed)"));
         assert!(explorer.contains("  · NOT IN CT LOG: not logged"));
+    }
+
+    #[test]
+    fn test_findings_without_a_warning_are_listed() {
+        // Revoked, expired and self-signed are findings of the assessment with
+        // no `SecurityWarning` behind them: a Critical host must still say why.
+        let mut tls = make_test_tls();
+        tls.certificate.revocation_status =
+            tlschecker::RevocationStatus::Revoked("keyCompromise".to_string());
+        tls.certificate.is_expired = true;
+        tls.certificate.is_self_signed = true;
+        assert!(tls.certificate.security_warnings.is_empty());
+        let mut app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(tls)))],
+            &["revoked.example"],
+        );
+
+        let pane = render_sized(&app, 110, 40);
+        assert!(pane.contains("Findings"), "{pane}");
+        assert!(pane.contains("✗ EXPIRED: Certificate expired on"), "{pane}");
+        assert!(pane.contains("✗ REVOKED: Certificate is revoked: keyCompromise"));
+        assert!(pane.contains("⚠ SELF-SIGNED: Certificate is self-signed"));
+
+        app.open_detail();
+        let explorer = render_sized(&app, 110, 90);
+        assert!(explorer.contains("── Findings (3)"), "{explorer}");
+        assert!(explorer.contains("  ✗ REVOKED: Certificate is revoked: keyCompromise"));
+        assert!(explorer.contains("  ⚠ SELF-SIGNED: Certificate is self-signed"));
     }
 
     #[test]

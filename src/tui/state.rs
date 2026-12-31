@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::io::{ErrorKind, Write};
 
 use tlschecker::ct::CtStatus;
-use tlschecker::verdict::VerdictPolicy;
+use tlschecker::verdict::{Assessment, VerdictPolicy};
 use tlschecker::{Reach, RevocationStatus, TLSError, TLS};
 
 use crate::HostOutcome;
@@ -290,7 +290,14 @@ impl App {
     /// The verdict for a checked host under this run's policy. Recomputed on
     /// every call, so on-demand results are reflected immediately.
     pub fn verdict_of(&self, tls: &TLS) -> Verdict {
-        tls.assess(&self.policy).verdict
+        self.assessment_of(tls).verdict
+    }
+
+    /// The verdict and every finding behind it for a checked host, under this
+    /// run's policy: the same assessment the CLI formatters, JSON and the exit
+    /// code use, so the dashboard lists exactly what they report.
+    pub fn assessment_of(&self, tls: &TLS) -> Assessment {
+        tls.assess(&self.policy)
     }
 
     /// Starts an on-demand check of the selected host, returning the job to
