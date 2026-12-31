@@ -118,6 +118,9 @@ The dashboard needs a terminal, so it only opens with `-it`; without it the
 container prints the summary, as in pipelines and CI. To build the image
 yourself: `docker build -t tlschecker:local .`
 
+From 3.3.0 on, the same image is also at `ghcr.io/jbovet/tlschecker`, with the
+same tags, for when Docker Hub's pull limit gets in the way.
+
 The image holds the binary, glibc and the CA certificates, and no shell, so
 `docker exec … sh` does not work in it. To trust a private CA, mount a bundle
 that has the system roots plus your CA:

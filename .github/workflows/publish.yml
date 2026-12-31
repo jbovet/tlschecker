@@ -16,8 +16,8 @@ on:
       - ".github/workflows/minimal.yml"
       - ".github/homebrew/**"
 
-# Build jobs only read the repository; the single release job below is the
-# only one allowed to write (attach assets to the release).
+# Build jobs only read the repository. Two jobs below may write: `release`
+# attaches assets to the release, and `docker` pushes to the GitHub registry.
 permissions:
   contents: read
 
@@ -238,12 +238,16 @@ jobs:
           overwrite: true # so that the job can be run again
 
   # Names the two images as one: x.y.z, x.y, x and sha-<commit>, plus `latest`,
-  # which metadata-action adds unless the tag is a pre-release.
+  # which metadata-action adds unless the tag is a pre-release. Then copies it to
+  # the GitHub registry, last, so that a failure there leaves Docker Hub complete.
+  # GitHub makes a new package private: it has to be made public once, by hand.
   docker:
     name: Publish the Docker image
     if: startsWith(github.ref, 'refs/tags/')
     needs: image
     runs-on: ubuntu-latest
+    permissions:
+      packages: write
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
@@ -277,6 +281,19 @@ jobs:
             exit 1
           fi
           docker buildx imagetools create "${tags[@]}" "${digests[@]/#digests\//$IMAGE@sha256:}"
+      - name: Login to the GitHub registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Copy the image to the GitHub registry
+        env:
+          COPY: ghcr.io/jbovet/tlschecker
+        run: |
+          mapfile -t tags < <(jq -r --arg copy "$COPY" '.tags[] | "--tag", sub(".*:"; $copy + ":")' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          image=$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          docker buildx imagetools create "${tags[@]}" "$image"
 
   # Commits Formula/tlschecker.rb to <owner>/homebrew-tap, so
   # `brew install jbovet/tap/tlschecker` follows each release. Pushing needs

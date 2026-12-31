@@ -130,6 +130,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `docker exec … sh`, and `RUN` in an image built on it, no longer work. To
   trust a private CA, mount a bundle and set `SSL_CERT_FILE` (see the README).
   The user is still 42000.
+- The Docker image is also published to the GitHub registry, as
+  `ghcr.io/jbovet/tlschecker`, with the same tags as on Docker Hub.
 
 ### Breaking
 
