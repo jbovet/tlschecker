@@ -9,7 +9,7 @@ use std::collections::HashSet;
 use std::io::{ErrorKind, Write};
 
 use tlschecker::ct::CtStatus;
-use tlschecker::verdict::VerdictPolicy;
+use tlschecker::verdict::{Assessment, VerdictPolicy};
 use tlschecker::{Reach, RevocationStatus, TLSError, TLS};
 
 use crate::HostOutcome;
@@ -290,7 +290,14 @@ impl App {
     /// The verdict for a checked host under this run's policy. Recomputed on
     /// every call, so on-demand results are reflected immediately.
     pub fn verdict_of(&self, tls: &TLS) -> Verdict {
-        tls.assess(&self.policy).verdict
+        self.assessment_of(tls).verdict
+    }
+
+    /// The verdict and every finding behind it for a checked host, under this
+    /// run's policy: the same assessment the CLI formatters, JSON and the exit
+    /// code use, so the dashboard lists exactly what they report.
+    pub fn assessment_of(&self, tls: &TLS) -> Assessment {
+        tls.assess(&self.policy)
     }
 
     /// Starts an on-demand check of the selected host, returning the job to
@@ -525,6 +532,12 @@ impl App {
     /// Scrolls the explorer down, clamped to `max` (the last valid offset).
     pub fn scroll_down(&mut self, lines: usize, max: usize) {
         self.detail_scroll = (self.detail_scroll + lines).min(max);
+    }
+
+    /// Brings the explorer's offset back to `max` when its content got
+    /// shorter (a wider terminal, a new result) and left it past the end.
+    pub fn clamp_scroll(&mut self, max: usize) {
+        self.detail_scroll = self.detail_scroll.min(max);
     }
 
     /// Scrolls the explorer up.

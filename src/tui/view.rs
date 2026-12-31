@@ -3,7 +3,7 @@
 //! Every function here takes `&App` and draws into a `Frame`, with no I/O or
 //! state mutation, so the whole view is testable with `TestBackend`.
 
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect, Size};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -11,13 +11,13 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 
-use tlschecker::verdict::{classify_under, Severity};
-use tlschecker::{SecurityWarning, TLS};
+use tlschecker::verdict::{Finding, Severity};
+use tlschecker::TLS;
 
 use super::state::{unverified_checks, App, ExportPrompt, FlashKind, OnDemand, Screen, Verdict};
 use crate::{
-    ct_label, key_exchange_text, revocation_label, revocation_label_of, warning_label, HostOutcome,
-    StatusLabel, Tone,
+    ct_label, key_exchange_text, revocation_label, revocation_label_of, HostOutcome, StatusLabel,
+    Tone,
 };
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
@@ -31,18 +31,20 @@ fn severity_mark(severity: Severity) -> (&'static str, Style) {
     }
 }
 
-/// One "Warnings" line: severity mark and label, the message, and an
+/// One "Findings" line: severity mark and label, the message, and an
 /// `(allowed)` note when `--allow` accepted the finding. `indent` is the
 /// explorer's left margin (the fleet pane has none).
-fn warning_line(app: &App, warning: &SecurityWarning, indent: &str) -> Line<'static> {
-    let (kind, msg) = warning_label(warning);
-    // Under the run's policy, so `--require-pq` shows a warning mark.
-    let (mark, style) = severity_mark(classify_under(warning, &app.policy).1);
+///
+/// Every finding of the host's assessment is listed, not only its security
+/// warnings: expired, revoked, expiring soon and self-signed are findings
+/// without a warning behind them, and a Critical host must say why.
+fn finding_line(finding: &Finding, indent: &str) -> Line<'static> {
+    let (mark, style) = severity_mark(finding.severity);
     let mut spans = vec![
-        Span::styled(format!("{indent}{mark} {kind}: "), style),
-        Span::raw(msg.to_string()),
+        Span::styled(format!("{indent}{mark} {}: ", finding.code.label()), style),
+        Span::raw(finding.message.clone()),
     ];
-    if app.policy.allow.contains(&warning.code()) {
+    if finding.allowed {
         spans.push(Span::styled(" (allowed)", DIM));
     }
     Line::from(spans)
@@ -487,13 +489,14 @@ fn draw_checked_detail(frame: &mut Frame, app: &App, tls: &TLS, label: &str, are
             ]));
         }
     }
-    if !cert.security_warnings.is_empty() {
+    let findings = app.assessment_of(tls).findings;
+    if !findings.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Warnings",
+            "Findings",
             Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
         )));
-        for warning in &cert.security_warnings {
-            lines.push(warning_line(app, warning, ""));
+        for finding in &findings {
+            lines.push(finding_line(finding, ""));
         }
     }
     if !lines.is_empty() {
@@ -550,10 +553,106 @@ fn kv_checking(key: &str) -> Line<'static> {
     ])
 }
 
-/// Builds the full certificate report shown by the explorer.
-///
-/// Pure content: rendering applies the scroll offset, so this is also the
-/// source of truth for the maximum scroll position (`detail_line_count`).
+/// Where a wrapped explorer line continues: under its value for a key/value
+/// line (the first of several spans: a key, a severity label, a bullet), else
+/// under its own first character. Capped at half the width, or a long label
+/// would leave the value a sliver of a narrow terminal.
+fn hanging_indent(line: &Line, width: usize) -> usize {
+    let hang = match line.spans.as_slice() {
+        [first, _, ..] => first.width(),
+        [only] => only.content.len() - only.content.trim_start().len(),
+        [] => 0,
+    };
+    if hang <= width / 2 {
+        hang
+    } else {
+        // Under the label instead, past its indentation.
+        let text = line.spans.first().map_or("", |s| s.content.as_ref());
+        (text.len() - text.trim_start().len() + 2).min(width / 2)
+    }
+}
+
+/// Splits one explorer line into rows of at most `width` columns, keeping its
+/// styles: at the last space that fits, else anywhere (fingerprints, URLs and
+/// log ids have no spaces), with continuation rows indented by
+/// [`hanging_indent`]. The explorer scrolls by row, so it wraps here rather
+/// than with `Paragraph::wrap`, whose row count it could not know.
+fn wrap_line(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    if width == 0 || line.width() <= width {
+        return vec![line];
+    }
+    let hang = hanging_indent(&line, width);
+    let line_style = line.style;
+    // One cell per character, with its span's style.
+    let cells: Vec<(char, Style, usize)> = line
+        .spans
+        .iter()
+        .flat_map(|span| {
+            span.content
+                .chars()
+                .map(move |c| (c, span.style, Span::raw(c.to_string()).width()))
+        })
+        .collect();
+
+    type Cell = (char, Style, usize);
+    let width_of = |row: &[Cell]| row.iter().map(|c| c.2).sum::<usize>();
+    let mut rows: Vec<Vec<Cell>> = Vec::new();
+    let mut row: Vec<Cell> = Vec::new();
+    for cell in cells {
+        // A row holding only its indent takes the cell even if it overflows
+        // (a wide character in a sliver of a terminal), or this never ends.
+        while width_of(&row) + cell.2 > width && row.len() > hang {
+            // At the last space past the indent (on the first row, past the
+            // key), so a key stays with its value; else right here.
+            let mut col = 0;
+            let mut at = None;
+            for (i, c) in row.iter().enumerate() {
+                if c.0 == ' ' && col >= hang {
+                    at = Some(i);
+                }
+                col += c.2;
+            }
+            let carried = match at {
+                Some(i) => row.split_off(i).split_off(1),
+                None => Vec::new(),
+            };
+            rows.push(std::mem::take(&mut row));
+            row.extend(std::iter::repeat_n((' ', Style::new(), 1), hang));
+            row.extend(carried);
+        }
+        if cell.0 == ' ' && !rows.is_empty() && row.len() == hang {
+            continue; // No leading spaces on a continuation row.
+        }
+        row.push(cell);
+    }
+    rows.push(row);
+
+    rows.into_iter()
+        .map(|cells| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for (c, style, _) in cells {
+                match spans.last_mut() {
+                    Some(last) if last.style == style => last.content.to_mut().push(c),
+                    _ => spans.push(Span::styled(c.to_string(), style)),
+                }
+            }
+            Line::from(spans).style(line_style)
+        })
+        .collect()
+}
+
+/// The explorer's rows for a content `width` (inside the borders): every
+/// line of [`detail_lines`], wrapped. The source of truth for both what is
+/// drawn and the maximum scroll position (`detail_line_count`).
+fn detail_rows(app: &App, width: u16) -> Vec<Line<'static>> {
+    detail_lines(app)
+        .into_iter()
+        .flat_map(|line| wrap_line(line, usize::from(width)))
+        .collect()
+}
+
+/// Builds the full certificate report shown by the explorer, one logical
+/// line each: [`detail_rows`] wraps them to the terminal's width.
 fn detail_lines(app: &App) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     match app.slots.get(app.selected).and_then(|s| s.as_ref()) {
@@ -623,8 +722,9 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                     tlschecker::TrustStatus::Unknown => "unknown".to_string(),
                 },
             ));
-            // The explorer scrolls by line count, so it can't wrap: an
-            // Unknown's reason gets one line per `; `-separated part instead.
+            // An Unknown's reason gets one line per `; `-separated part (one
+            // per OCSP responder or CRL distribution point), easier to read
+            // than one wrapped run.
             let revocation = revocation_label(cert);
             if app.is_running(app.selected, OnDemand::Revocation) {
                 lines.push(kv_checking("Revocation"));
@@ -717,8 +817,7 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
 
             if !cert.scts.is_empty() {
                 lines.push(section(&format!("Embedded SCTs ({})", cert.scts.len())));
-                // Two lines each: a 64-hex log id plus a timestamp overflows
-                // the explorer, which cannot wrap.
+                // Two lines each: a 64-hex log id and its timestamp.
                 for sct in &cert.scts {
                     lines.push(kv("Log", sct.log_id.clone()));
                     lines.push(kv("  Submitted", sct.timestamp.clone()));
@@ -829,13 +928,11 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
                 }
             }
 
-            if !cert.security_warnings.is_empty() {
-                lines.push(section(&format!(
-                    "Warnings ({})",
-                    cert.security_warnings.len()
-                )));
-                for warning in &cert.security_warnings {
-                    lines.push(warning_line(app, warning, "  "));
+            let findings = app.assessment_of(tls).findings;
+            if !findings.is_empty() {
+                lines.push(section(&format!("Findings ({})", findings.len())));
+                for finding in &findings {
+                    lines.push(finding_line(finding, "  "));
                 }
             }
         }
@@ -843,9 +940,29 @@ fn detail_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-/// Number of lines in the explorer's content — the scroll clamp bound.
-pub fn detail_line_count(app: &App) -> usize {
-    detail_lines(app).len()
+/// Number of rows in the explorer's content, wrapped to the content width
+/// of a terminal `width` columns wide: the scroll clamp bound.
+pub fn detail_line_count(app: &App, width: u16) -> usize {
+    detail_rows(app, explorer_content_width(width)).len()
+}
+
+/// The explorer's text width inside its borders, for a `width`-column area.
+fn explorer_content_width(width: u16) -> u16 {
+    width.saturating_sub(2)
+}
+
+/// The last scroll offset that still shows a full page of the explorer on a
+/// terminal of `size`: its rows, wrapped to that width, less the rows that
+/// fit between its borders and above the footer. The row count depends on
+/// the width, so this changes when the terminal is resized.
+pub fn scroll_max(app: &App, size: Size) -> usize {
+    detail_line_count(app, size.width).saturating_sub(explorer_visible_rows(size.height))
+}
+
+/// Rows of content the explorer shows on a terminal `height` rows tall:
+/// less the footer and the two borders.
+fn explorer_visible_rows(height: u16) -> usize {
+    usize::from(height.saturating_sub(3))
 }
 
 /// Full-screen certificate explorer for the selected host.
@@ -854,14 +971,17 @@ fn draw_explorer(frame: &mut Frame, app: &App) {
         Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(frame.area());
 
     let label = app.labels.get(app.selected).cloned().unwrap_or_default();
-    let lines = detail_lines(app);
+    let lines = detail_rows(app, explorer_content_width(main.width));
     let total = lines.len();
-    let visible = main.height.saturating_sub(2) as usize; // minus borders
+    let visible = explorer_visible_rows(frame.area().height);
+    // The event loop clamps the offset before drawing, but a narrower content
+    // (a wider terminal) must never scroll it past the end.
+    let scroll = app.detail_scroll.min(total.saturating_sub(visible));
     let position = if total > visible {
         format!(
             " {}–{}/{} ",
-            app.detail_scroll + 1,
-            (app.detail_scroll + visible).min(total),
+            scroll + 1,
+            (scroll + visible).min(total),
             total
         )
     } else {
@@ -873,7 +993,7 @@ fn draw_explorer(frame: &mut Frame, app: &App) {
         .title(Line::from(position).style(DIM).right_aligned());
     frame.render_widget(
         Paragraph::new(lines)
-            .scroll((app.detail_scroll as u16, 0))
+            .scroll((u16::try_from(scroll).unwrap_or(u16::MAX), 0))
             .block(block),
         main,
     );
@@ -1525,7 +1645,7 @@ mod tests {
         let top = render(&app);
         assert!(top.contains("Common Name"));
 
-        let max = detail_line_count(&app).saturating_sub(1);
+        let max = detail_line_count(&app, 110).saturating_sub(1);
         app.scroll_down(1000, max); // clamped to the last line
         let bottom = render(&app);
         assert!(!bottom.contains("Common Name"), "top content still visible");
@@ -1703,6 +1823,166 @@ mod tests {
         let explorer = render_sized(&app, 110, 70);
         assert!(explorer.contains("  ⚠ INCOMPLETE CHAIN: issuer missing (allowed)"));
         assert!(explorer.contains("  · NOT IN CT LOG: not logged"));
+    }
+
+    /// The text of each row, trailing spaces dropped.
+    fn row_texts(rows: &[Line]) -> Vec<String> {
+        rows.iter()
+            .map(|r| r.to_string().trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn test_wrap_line_continues_a_value_under_its_column() {
+        let fingerprint = "AB:".repeat(31) + "AB";
+        let rows = wrap_line(kv("SHA-256", fingerprint.clone()), 60);
+        let texts = row_texts(&rows);
+        assert!(texts.len() > 1, "{texts:?}");
+        assert!(texts[0].starts_with("  SHA-256"));
+        for (i, row) in rows.iter().enumerate() {
+            assert!(row.width() <= 60, "row {i} is {} wide", row.width());
+            if i > 0 {
+                // Under the value, which starts after the 24-column key.
+                assert!(texts[i].starts_with(&" ".repeat(24)), "{texts:?}");
+                assert_ne!(texts[i].as_bytes()[24], b' ', "{texts:?}");
+            }
+        }
+        // Nothing is lost: the value reads the same once the rows are joined.
+        let joined: String = texts.concat().split_whitespace().collect();
+        assert_eq!(joined, format!("SHA-256{fingerprint}"));
+        // The value keeps its style on every row; the key stays dim.
+        assert_eq!(rows[0].spans[0].style, DIM);
+        assert_eq!(rows[1].spans.last().unwrap().style, Style::new());
+    }
+
+    #[test]
+    fn test_wrap_line_breaks_a_message_between_words() {
+        let finding = Finding {
+            code: tlschecker::verdict::FindingCode::HostnameMismatch,
+            severity: Severity::Critical,
+            allowed: false,
+            message: "Certificate is not valid for 'wrong.host.badssl.com' (no matching \
+                      Subject Alternative Name or Common Name)"
+                .to_string(),
+        };
+        let line = finding_line(&finding, "  ");
+        let rows = wrap_line(line.clone(), 78);
+        let texts = row_texts(&rows);
+        assert!(texts.len() > 1, "{texts:?}");
+        // Words are whole, and the message ends on screen.
+        let words: Vec<&str> = texts.iter().flat_map(|t| t.split_whitespace()).collect();
+        let original = line.to_string();
+        assert_eq!(words, original.split_whitespace().collect::<Vec<_>>());
+        assert!(texts.last().unwrap().ends_with("Common Name)"), "{texts:?}");
+        // Continuation rows hang under the message, past "  ✗ HOSTNAME MISMATCH: ".
+        let hang = Span::raw("  ✗ HOSTNAME MISMATCH: ").width();
+        assert!(texts[1].starts_with(&" ".repeat(hang)), "{texts:?}");
+    }
+
+    #[test]
+    fn test_wrap_line_terminates_in_a_sliver_of_a_terminal() {
+        // Wide characters in a width narrower than one of them, and a long
+        // key: every cell is placed and the call returns.
+        for width in 1..6 {
+            let rows = wrap_line(kv("Common Name", "証明書証明書"), width);
+            // Spaces may go where a row breaks; every other cell is kept.
+            let joined: String = row_texts(&rows).concat().split_whitespace().collect();
+            assert_eq!(joined, "CommonName証明書証明書", "width {width}");
+        }
+        assert_eq!(wrap_line(kv("Key", "short"), 0).len(), 1);
+    }
+
+    #[test]
+    fn test_explorer_wraps_long_values_at_80_columns() {
+        let mut tls = make_test_tls();
+        tls.certificate.cert_sha256 = "C2:".repeat(31) + "FF";
+        tls.certificate.security_warnings = vec![tlschecker::SecurityWarning::HostnameMismatch(
+            "Certificate is not valid for 'wrong.host.badssl.com' (no matching \
+             Subject Alternative Name or Common Name)"
+                .to_string(),
+        )];
+        let mut app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(tls)))],
+            &["wrong.host.badssl.com"],
+        );
+        app.open_detail();
+        // Tall enough to show every row: the end of each long value is there.
+        let rows = detail_line_count(&app, 80);
+        let screen = render_sized(&app, 80, rows as u16 + 3);
+        assert!(screen.contains("C2:FF"), "the fingerprint's end is cut off");
+        assert!(
+            screen.contains("Common Name)"),
+            "the finding's end is cut off"
+        );
+        // The row count is what is drawn, so the scroll reaches the last row.
+        assert!(rows > detail_lines(&app).len());
+    }
+
+    #[test]
+    fn test_explorer_scrolled_to_the_end_survives_a_wider_terminal() {
+        let mut tls = make_test_tls();
+        tls.certificate.cert_sha256 = "C2:".repeat(31) + "FF";
+        // Values that wrap at 60 columns and not at 200, by more than a page.
+        tls.certificate.sans = (0..40)
+            .map(|i| format!("{}{i}.example", "host-".repeat(10)))
+            .collect();
+        let mut app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(tls)))],
+            &["resize.example"],
+        );
+        app.open_detail();
+        let narrow = Size::new(60, 20);
+        let wide = Size::new(200, 20);
+        app.scroll_down(usize::MAX, scroll_max(&app, narrow)); // G
+                                                               // Past the wide explorer's end by more than a page: unclamped, it
+                                                               // would draw nothing.
+        let past = app.detail_scroll - scroll_max(&app, wide);
+        assert!(
+            past > explorer_visible_rows(wide.height),
+            "only {past} rows past"
+        );
+
+        // Drawn before the event loop clamps: the view still shows the end.
+        let screen = render_sized(&app, wide.width, wide.height);
+        let rows = detail_rows(&app, explorer_content_width(wide.width));
+        let last = rows.last().unwrap().to_string();
+        assert!(screen.contains(last.trim_end()), "{screen}");
+        let total = detail_line_count(&app, wide.width);
+        assert!(screen.contains(&format!("/{total} ")), "{screen}");
+        assert!(!screen.contains(&format!(" {}–", total + 1)), "{screen}");
+
+        // And the loop's clamp brings the offset back to the last page, so
+        // scrolling up moves at once.
+        app.clamp_scroll(scroll_max(&app, wide));
+        assert_eq!(app.detail_scroll, scroll_max(&app, wide));
+    }
+
+    #[test]
+    fn test_findings_without_a_warning_are_listed() {
+        // Revoked, expired and self-signed are findings of the assessment with
+        // no `SecurityWarning` behind them: a Critical host must still say why.
+        let mut tls = make_test_tls();
+        tls.certificate.revocation_status =
+            tlschecker::RevocationStatus::Revoked("keyCompromise".to_string());
+        tls.certificate.is_expired = true;
+        tls.certificate.is_self_signed = true;
+        assert!(tls.certificate.security_warnings.is_empty());
+        let mut app = app_with(
+            vec![(0, HostOutcome::Checked(Box::new(tls)))],
+            &["revoked.example"],
+        );
+
+        let pane = render_sized(&app, 110, 40);
+        assert!(pane.contains("Findings"), "{pane}");
+        assert!(pane.contains("✗ EXPIRED: Certificate expired on"), "{pane}");
+        assert!(pane.contains("✗ REVOKED: Certificate is revoked: keyCompromise"));
+        assert!(pane.contains("⚠ SELF-SIGNED: Certificate is self-signed"));
+
+        app.open_detail();
+        let explorer = render_sized(&app, 110, 90);
+        assert!(explorer.contains("── Findings (3)"), "{explorer}");
+        assert!(explorer.contains("  ✗ REVOKED: Certificate is revoked: keyCompromise"));
+        assert!(explorer.contains("  ⚠ SELF-SIGNED: Certificate is self-signed"));
     }
 
     #[test]

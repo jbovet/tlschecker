@@ -40,6 +40,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The dashboard lists every finding behind a host's status. It listed only
+  the security warnings, so a revoked, expired or soon-expiring certificate,
+  a revoked intermediate or a self-signed certificate showed Critical or
+  Warning with nothing to say why. The section is now "Findings", as in the
+  text output.
+- The dashboard's certificate explorer wraps long lines instead of cutting
+  them at the terminal's edge: finding messages, a failed host's error,
+  fingerprints, key ids and URLs now continue under their value. It stays
+  on its last page when the terminal is widened.
 - A server with only a DSA certificate can be checked and scanned. Neither
   attempt offered the DSS cipher suites, which OpenSSL's default list leaves
   out, so such a server failed as "no protocol or cipher suite in common"

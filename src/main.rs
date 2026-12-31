@@ -437,15 +437,6 @@ trait Formatter {
     }
 }
 
-/// Returns the display label and message for a security warning.
-///
-/// Single source of truth for all frontends (text, summary, dashboard): the
-/// label is [`FindingCode::label`], so a new `SecurityWarning` variant only
-/// needs classifying in `tlschecker::verdict::classify`.
-pub(crate) fn warning_label(warning: &tlschecker::SecurityWarning) -> (&'static str, &str) {
-    (warning.code().label(), warning.message())
-}
-
 /// The bracketed tag a finding is printed with: its severity (`critical`,
 /// `warning`, `info`), prefixed with `allowed` when `--allow` accepted it.
 pub(crate) fn finding_tag(finding: &Finding) -> String {
@@ -492,8 +483,8 @@ pub(crate) struct StatusLabel<'a> {
 
 /// Display label for a certificate's revocation status.
 ///
-/// Single source of truth for all frontends (text, summary, dashboard), like
-/// [`warning_label`]. `Good` reads "Not revoked" — it says nothing about the
+/// Single source of truth for all frontends (text, summary, dashboard), as
+/// [`FindingCode::label`] is for findings. `Good` reads "Not revoked" — it says nothing about the
 /// certificate otherwise being valid. For `Revoked` the detail is the
 /// library's reason with its leading "Revoked " dropped, since the text
 /// already says so; for `Unknown` it is why the check failed.

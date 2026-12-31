@@ -142,6 +142,10 @@ pub fn run(
             }
 
             if dirty {
+                // The explorer's row count follows the terminal's width and
+                // the host's results, so a resize or an on-demand result can
+                // leave the offset past the new end: keep it on the last page.
+                app.clamp_scroll(view::scroll_max(&app, terminal.size()?));
                 terminal.draw(|frame| view::draw(frame, &app))?;
                 dirty = false;
             }
@@ -154,12 +158,8 @@ pub fn run(
                 Event::Key(key)
                     if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat =>
                 {
-                    // The last scroll offset that still shows a full page (loose
-                    // clamp: at least one line remains visible).
-                    let scroll_max = {
-                        let page = terminal.size().map(|s| s.height as usize).unwrap_or(24);
-                        view::detail_line_count(&app).saturating_sub(page.saturating_sub(3))
-                    };
+                    // The last scroll offset that still shows a full page.
+                    let scroll_max = view::scroll_max(&app, terminal.size()?);
                     dirty = true;
                     // While the overlay is open it captures all input, so this
                     // runs before the per-`Screen` dispatch below.
