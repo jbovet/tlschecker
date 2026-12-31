@@ -173,6 +173,11 @@ pub enum SecurityWarning {
     /// `--pq-check`, via [`TLS::apply_pq_check`]). Informational: does not
     /// affect the grade.
     ClassicalKeyExchange(String),
+    /// The leaf or an intermediate has a key a quantum computer could break,
+    /// with the status NIST gives it (only with `--crypto-transition`, via
+    /// [`TLS::apply_crypto_transition`]). Informational: does not affect the
+    /// grade.
+    QuantumVulnerableKey(String),
 }
 
 impl SecurityWarning {
@@ -199,7 +204,8 @@ impl SecurityWarning {
             | SecurityWarning::InvalidChainSignature(msg)
             | SecurityWarning::WeakKey(msg)
             | SecurityWarning::WeakKeyExchange(msg)
-            | SecurityWarning::ClassicalKeyExchange(msg) => msg,
+            | SecurityWarning::ClassicalKeyExchange(msg)
+            | SecurityWarning::QuantumVulnerableKey(msg) => msg,
         }
     }
 }
@@ -1302,6 +1308,56 @@ fn weak_key_reason(cert: &X509Ref) -> Option<String> {
         _ => return None,
     };
     (bits < min).then(|| format!("{name} {bits}-bit key (minimum {min})"))
+}
+
+/// NIST's status for a certificate's quantum-vulnerable public key (#307),
+/// e.g. `"P-256 key, which NIST deprecates now and disallows for new
+/// signatures after 2027-12-31"`; `None` for a key that is not
+/// quantum-vulnerable, or not known to be (ML-DSA, SLH-DSA, an unreadable
+/// key), and for one [`weak_key_reason`] reports, which NIST already
+/// disallows.
+///
+/// The dates are those of NIST's Cryptographic Algorithm Transitions page
+/// (updated 2026-12-30, superseding SP 800-131A and NIST IR 8547): elliptic
+/// curves below 384 bits (P-224, P-256, Ed25519) are deprecated and disallowed
+/// for new signatures after 2027-12-31; RSA of 2048 bits or more and the
+/// larger curves (P-384, P-521, Ed448) are acceptable through 2028, then
+/// deprecated, and planned to be disallowed after 2032-12-31. Verifying what
+/// is already signed stays allowed as legacy use.
+fn quantum_transition(cert: &X509Ref) -> Option<String> {
+    use openssl::nid::Nid;
+    use openssl::pkey::Id;
+
+    if weak_key_reason(cert).is_some() {
+        return None;
+    }
+    let key = cert.public_key().ok()?;
+    let bits = key.bits();
+    let name = match key.id() {
+        Id::RSA | Id::RSA_PSS => format!("RSA {bits}-bit"),
+        Id::EC => match key.ec_key().ok().and_then(|ec| ec.group().curve_name()) {
+            Some(Nid::SECP224R1) => "P-224".to_string(),
+            Some(Nid::X9_62_PRIME256V1) => "P-256".to_string(),
+            Some(Nid::SECP384R1) => "P-384".to_string(),
+            Some(Nid::SECP521R1) => "P-521".to_string(),
+            _ => format!("EC {bits}-bit"),
+        },
+        Id::ED25519 => "Ed25519".to_string(),
+        Id::ED448 => "Ed448".to_string(),
+        _ => return None,
+    };
+    let small_curve = matches!(key.id(), Id::EC | Id::ED25519) && bits < 384;
+    Some(if small_curve {
+        format!(
+            "{name} key, which NIST deprecates now and disallows for new signatures after \
+             2027-12-31"
+        )
+    } else {
+        format!(
+            "{name} key, which NIST accepts through 2028-12-31, then deprecates, and plans to \
+             disallow after 2032-12-31"
+        )
+    })
 }
 
 /// Names a public key algorithm for display, as
@@ -3532,6 +3588,44 @@ impl TLS {
             message.push_str(&hint);
         }
         warnings.push(SecurityWarning::ClassicalKeyExchange(message));
+    }
+
+    /// Appends a [`SecurityWarning::QuantumVulnerableKey`] for the leaf and
+    /// each presented intermediate whose key a quantum computer could break,
+    /// with NIST's transition status for it (`--crypto-transition`, #307).
+    ///
+    /// The scope is that of the weak-key check: not a self-signed root the
+    /// server sends, since clients use their own copy of a trust anchor, and
+    /// not a key already reported as weak. Idempotent, like
+    /// [`apply_pq_check`](Self::apply_pq_check); informational, so the grade
+    /// and the status do not change.
+    pub fn apply_crypto_transition(&mut self) {
+        let warnings = &mut self.certificate.security_warnings;
+        if warnings
+            .iter()
+            .any(|w| matches!(w, SecurityWarning::QuantumVulnerableKey(_)))
+        {
+            return;
+        }
+        let Ok(chain) = X509::stack_from_pem(self.certificate.pem.as_bytes()) else {
+            return;
+        };
+        let Some(leaf) = chain.first() else {
+            return;
+        };
+        if let Some(status) = quantum_transition(leaf) {
+            warnings.push(SecurityWarning::QuantumVulnerableKey(format!(
+                "Certificate has a quantum-vulnerable {status}"
+            )));
+        }
+        for intermediate in presented_intermediates(leaf, &chain) {
+            if let Some(status) = quantum_transition(intermediate) {
+                warnings.push(SecurityWarning::QuantumVulnerableKey(format!(
+                    "Intermediate certificate '{}' has a quantum-vulnerable {status}",
+                    subject_display_name(intermediate)
+                )));
+            }
+        }
     }
 
     /// Whether the server accepts a post-quantum key exchange, from both the
@@ -9079,6 +9173,102 @@ mod tests {
             .iter()
             .filter(|w| matches!(w, SecurityWarning::ClassicalKeyExchange(_)))
             .count()
+    }
+
+    fn quantum_findings(tls: &TLS) -> Vec<&str> {
+        tls.certificate
+            .security_warnings
+            .iter()
+            .filter(|w| matches!(w, SecurityWarning::QuantumVulnerableKey(_)))
+            .map(SecurityWarning::message)
+            .collect()
+    }
+
+    /// #307: NIST's status for each kind of certificate key.
+    #[test]
+    fn test_quantum_transition() {
+        use openssl::nid::Nid;
+
+        let (ca_cert, ca_key) = make_test_ca("Transition CA");
+        let status = |key: PKey<Private>| {
+            let cert = make_test_cert_with_key("pq.example.com", &key, Some((&ca_cert, &ca_key)));
+            super::quantum_transition(&cert)
+        };
+        const NOW: &str =
+            "key, which NIST deprecates now and disallows for new signatures after 2027-12-31";
+        const LATER: &str = "key, which NIST accepts through 2028-12-31, then deprecates, and \
+                             plans to disallow after 2032-12-31";
+        for (key, name, when) in [
+            (ec_key(Nid::SECP224R1), "P-224", NOW),
+            (ec_key(Nid::X9_62_PRIME256V1), "P-256", NOW),
+            (PKey::generate_ed25519().unwrap(), "Ed25519", NOW),
+            (ec_key(Nid::SECP384R1), "P-384", LATER),
+            (ec_key(Nid::SECP521R1), "P-521", LATER),
+            (PKey::generate_ed448().unwrap(), "Ed448", LATER),
+            (rsa_key(2048), "RSA 2048-bit", LATER),
+            (rsa_key(3072), "RSA 3072-bit", LATER),
+        ] {
+            assert_eq!(status(key), Some(format!("{name} {when}")), "{name}");
+        }
+        // Another curve is named by its size; a key already reported as weak
+        // is left to that finding.
+        assert_eq!(
+            status(ec_key(Nid::SECP256K1)),
+            Some(format!("EC 256-bit {NOW}"))
+        );
+        assert_eq!(status(rsa_key(1024)), None);
+        let dsa = PKey::from_dsa(openssl::dsa::Dsa::generate(2048).unwrap()).unwrap();
+        assert_eq!(status(dsa), None);
+    }
+
+    /// #307: the leaf and each presented intermediate, not the root the server
+    /// sends; informational, and once however often it is applied.
+    #[test]
+    fn test_apply_crypto_transition() {
+        use openssl::nid::Nid;
+
+        let (root, root_key) = make_test_ca("Transition Root");
+        let intermediate_key = ec_key(Nid::SECP384R1);
+        let intermediate =
+            make_test_cert_with_key("Transition R1", &intermediate_key, Some((&root, &root_key)));
+        let leaf_key = ec_key(Nid::X9_62_PRIME256V1);
+        let leaf = make_test_cert_with_key(
+            "pq.example.com",
+            &leaf_key,
+            Some((&intermediate, &intermediate_key)),
+        );
+        let mut tls = make_test_tls();
+        tls.certificate.pem = String::from_utf8(
+            [&leaf, &intermediate, &root]
+                .iter()
+                .flat_map(|c| c.to_pem().unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let before = tls.assess(&crate::verdict::VerdictPolicy::default());
+        tls.apply_crypto_transition();
+        tls.apply_crypto_transition();
+        assert_eq!(
+            quantum_findings(&tls),
+            [
+                "Certificate has a quantum-vulnerable P-256 key, which NIST deprecates now and \
+                 disallows for new signatures after 2027-12-31",
+                "Intermediate certificate 'Transition R1' has a quantum-vulnerable P-384 key, \
+                 which NIST accepts through 2028-12-31, then deprecates, and plans to disallow \
+                 after 2032-12-31",
+            ]
+        );
+        let after = tls.assess(&crate::verdict::VerdictPolicy::default());
+        assert_eq!(after.verdict, before.verdict);
+        assert!(after.findings.iter().any(|f| f.code
+            == crate::verdict::FindingCode::QuantumVulnerableKey
+            && f.severity == crate::verdict::Severity::Info));
+
+        // Without a chain to read, nothing is reported.
+        let mut tls = make_test_tls();
+        tls.certificate.pem = String::new();
+        tls.apply_crypto_transition();
+        assert!(quantum_findings(&tls).is_empty());
     }
 
     #[test]
