@@ -136,7 +136,7 @@
         },
         "overrides": []
       },
-      "description": "Hosts whose status is Warning (tlschecker_verdict == 1): self-signed or untrusted certificate, chain defects, weak algorithms, keys or key exchanges, or inside the warning expiry window; with --require-pq also a classical key exchange."
+      "description": "Hosts whose status is Warning (tlschecker_verdict == 1): self-signed or untrusted certificate, chain defects, weak algorithms, keys (DSA at any size) or key exchanges (DHE groups that are not safe primes, such as RFC 5114's), RSA key exchange, or inside the warning expiry window; with --require-pq also a classical key exchange. With --scan, a server that still accepts RSA key exchange for old clients is Warning (rsa-key-exchange): many well-configured hosts are. The Findings row says which finding each host has."
     },
     {
       "id": 4,
@@ -539,6 +539,10 @@
                   {
                     "type": "regex",
                     "options": { "pattern": ".*\\(post-quantum\\)$", "result": { "color": "green", "index": 0 } }
+                  },
+                  {
+                    "type": "regex",
+                    "options": { "pattern": "^RSA \\(no forward secrecy\\)$", "result": { "color": "orange", "index": 1 } }
                   }
                 ]
               },
@@ -951,6 +955,10 @@
                   {
                     "type": "regex",
                     "options": { "pattern": ".*\\(post-quantum\\)$", "result": { "color": "green", "index": 0 } }
+                  },
+                  {
+                    "type": "regex",
+                    "options": { "pattern": "^RSA \\(no forward secrecy\\)$", "result": { "color": "orange", "index": 1 } }
                   }
                 ]
               },
@@ -1106,6 +1114,10 @@
                   {
                     "type": "regex",
                     "options": { "pattern": ".*\\(post-quantum\\)$", "result": { "color": "green", "index": 0 } }
+                  },
+                  {
+                    "type": "regex",
+                    "options": { "pattern": "^RSA \\(no forward secrecy\\)$", "result": { "color": "orange", "index": 1 } }
                   }
                 ]
               },
@@ -1151,6 +1163,10 @@
           {
             "matcher": { "id": "byRegexp", "options": ".*\\(post-quantum\\)$" },
             "properties": [ { "id": "color", "value": { "mode": "fixed", "fixedColor": "green" } } ]
+          },
+          {
+            "matcher": { "id": "byRegexp", "options": ".*RSA \\(no forward secrecy\\)$" },
+            "properties": [ { "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } } ]
           }
         ]
       }
@@ -1198,11 +1214,272 @@
       }
     },
     {
+      "id": 27,
+      "type": "row",
+      "title": "Findings",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 52 },
+      "panels": []
+    },
+    {
+      "id": 28,
+      "type": "stat",
+      "title": "Critical findings",
+      "description": "Findings of Critical severity not accepted with --allow, across the selected hosts (sum of tlschecker_findings): what makes a host Critical.",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 53 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(tlschecker_findings{job=\"tlschecker\", severity=\"critical\", allowed=\"false\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "green", "value": null }, { "color": "red", "value": 1 } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 29,
+      "type": "stat",
+      "title": "Warning findings",
+      "description": "Findings of Warning severity not accepted with --allow, across the selected hosts (sum of tlschecker_findings): what makes a host Warning.",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 53 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(tlschecker_findings{job=\"tlschecker\", severity=\"warning\", allowed=\"false\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "green", "value": null }, { "color": "yellow", "value": 1 } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 30,
+      "type": "stat",
+      "title": "Informational findings",
+      "description": "Informational findings, which never change a host's status: not in Certificate Transparency (--ct-check), classical key exchange (--pq-check) and quantum-vulnerable keys (--crypto-transition).",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 53 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(tlschecker_findings{job=\"tlschecker\", severity=\"info\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "text", "value": null }, { "color": "blue", "value": 1 } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 31,
+      "type": "stat",
+      "title": "Allowed findings",
+      "description": "Findings accepted with --allow: still reported, but they no longer affect the host's status.",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 53 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "sum(tlschecker_findings{job=\"tlschecker\", allowed=\"true\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"}) or vector(0)",
+          "instant": true
+        }
+      ],
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "value",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [ { "color": "text", "value": null } ]
+          },
+          "color": { "mode": "thresholds" }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "id": 32,
+      "type": "bargauge",
+      "title": "Hosts per finding",
+      "description": "How many of the selected hosts have each finding not accepted with --allow (count of tlschecker_findings), coloured by severity.",
+      "gridPos": { "h": 9, "w": 12, "x": 0, "y": 57 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "expr": "count by (code, severity) (tlschecker_findings{job=\"tlschecker\", allowed=\"false\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})",
+          "legendFormat": "{{code}} ({{severity}})"
+        }
+      ],
+      "options": {
+        "orientation": "horizontal",
+        "displayMode": "basic",
+        "showUnfilled": true,
+        "valueMode": "text",
+        "namePlacement": "left",
+        "reduceOptions": { "calcs": [ "lastNotNull" ], "fields": "", "values": false }
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "decimals": 0,
+          "color": { "mode": "fixed", "fixedColor": "blue" },
+          "noValue": "No findings for the selected hosts (tlschecker 3.4.0 or later exports them)"
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byRegexp", "options": ".*\\(critical\\)$" },
+            "properties": [ { "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } } ]
+          },
+          {
+            "matcher": { "id": "byRegexp", "options": ".*\\(warning\\)$" },
+            "properties": [ { "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } } ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 33,
+      "type": "table",
+      "title": "Findings by host",
+      "description": "tlschecker_findings: every finding behind each host's status, with its severity under the run's policy, whether --allow accepted it, and how many (a key finding counts the leaf and each intermediate). The code is the one --allow takes.",
+      "gridPos": { "h": 9, "w": 12, "x": 12, "y": 57 },
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "targets": [
+        {
+          "refId": "A",
+          "instant": true,
+          "format": "table",
+          "expr": "max by (instance, code, severity, allowed) (tlschecker_findings{job=\"tlschecker\"} and on(instance) tlschecker_certificate_info{job=\"tlschecker\", issuer=~\"$issuer\", instance=~\"$host\"})"
+        }
+      ],
+      "transformations": [
+        { "id": "filterFieldsByName", "options": { "include": { "names": [ "instance", "code", "severity", "allowed", "Value" ] } } },
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {},
+            "indexByName": { "instance": 0, "code": 1, "severity": 2, "allowed": 3, "Value": 4 },
+            "renameByName": { "instance": "Host", "code": "Finding", "severity": "Severity", "allowed": "Allowed", "Value": "Count" }
+          }
+        }
+      ],
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm",
+        "sortBy": [ { "displayName": "Host", "desc": false } ]
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "align": "left", "filterable": true },
+          "noValue": "No findings for the selected hosts (tlschecker 3.4.0 or later exports them)"
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byName", "options": "Severity" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "critical": { "text": "Critical", "color": "red", "index": 0 },
+                      "warning": { "text": "Warning", "color": "orange", "index": 1 },
+                      "info": { "text": "Info", "color": "blue", "index": 2 }
+                    }
+                  }
+                ]
+              },
+              { "id": "custom.cellOptions", "value": { "type": "color-text" } },
+              { "id": "custom.width", "value": 100 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Allowed" },
+            "properties": [
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "true": { "text": "yes (--allow)", "index": 0 },
+                      "false": { "text": "no", "index": 1 }
+                    }
+                  }
+                ]
+              },
+              { "id": "custom.width", "value": 120 }
+            ]
+          },
+          {
+            "matcher": { "id": "byName", "options": "Count" },
+            "properties": [ { "id": "custom.width", "value": 80 }, { "id": "decimals", "value": 0 } ]
+          }
+        ]
+      }
+    },
+    {
       "id": 25,
       "type": "row",
       "title": "Checker health",
       "collapsed": false,
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 52 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 66 },
       "panels": []
     },
     {
@@ -1210,7 +1487,7 @@
       "type": "table",
       "title": "Freshness — time since last successful check",
       "description": "Per-host age of the last push to the Pushgateway (time() - push_time_seconds). Red past 36h means the checker has likely stopped running and every other panel may be showing stale data. Not filtered by the Issuer or Host variables, like the Stale checks tile.",
-      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 53 },
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 67 },
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "targets": [
         {

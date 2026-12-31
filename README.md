@@ -666,6 +666,16 @@ Each host also gets `tlschecker_verdict` — its status as `0` healthy, `1` warn
 tlschecker_verdict{job="tlschecker"} == 2
 ```
 
+`tlschecker_findings` says why: for each finding code behind the host's status, the number of its findings, labelled `code` (as `--allow` takes it, e.g. `rsa-key-exchange`), `severity` (`info`, `warning` or `critical`, under the run's policy, so `--require-pq` makes `classical-key-exchange` a `warning`) and `allowed` (`true` when `--allow` accepted it). A host has one series per code it has, none when it has no findings, and a finding that is fixed is gone at the next push. It reads the same assessment as `tlschecker_verdict`, so the two always agree. Alert on one finding, or on hosts that are Warning or Critical for any reason but one:
+
+```promql
+tlschecker_findings{job="tlschecker", code="intermediate-revoked", allowed="false"} > 0
+
+count by (instance) (tlschecker_findings{job="tlschecker", severity!="info", allowed="false", code!="rsa-key-exchange"}) > 0
+```
+
+Informational findings, such as `--crypto-transition`'s `quantum-vulnerable-key`, never change the status but are counted here too.
+
 `tlschecker_below_min_validity` is unchanged: it is driven only by an explicit `--min-validity` and is `0` when that is unset.
 
 `tlschecker_post_quantum_key_exchange` is `1` when the negotiated key exchange is post-quantum (ML-KEM) and `0` when it is classical; it is absent when the key exchange could not be determined.

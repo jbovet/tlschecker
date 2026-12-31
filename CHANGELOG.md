@@ -8,6 +8,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Prometheus gets `tlschecker_findings`, the findings behind each host's
+  status: one series per finding code (as `--allow` takes it), labelled with
+  its `severity` under the run's policy and whether `--allow` accepted it, so
+  an alert or a dashboard can say why a host is Warning or Critical, or leave
+  one finding out. Informational findings are counted too. The example
+  alerts add one for a revoked intermediate and name the findings in
+  `TLSHostCritical` and `TLSHostWarning`; the example Grafana dashboard adds a
+  *Findings* row (counts by severity, hosts per finding, findings by host)
+  and shows RSA key exchange in orange. `tlschecker_revocation_status`'s help
+  text now gives its values. With `--scan`, many hosts that were Healthy are
+  Warning in 3.4.0 because they still accept RSA key exchange
+  (`rsa-key-exchange`, below): `tlschecker_findings{code="rsa-key-exchange"}`
+  tells them apart, and `--allow rsa-key-exchange` leaves it out (#324).
 - `n` and `p` in the dashboard's certificate explorer open the next and
   previous host in the list as it was shown (sorted, filtered, searched)
   when the explorer opened, without going back to it, so results arriving
