@@ -6,14 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Fixed
+### Added
 
-- A server with only a DSA certificate can be checked and scanned. Neither
-  attempt offered the DSS cipher suites, which OpenSSL's default list leaves
-  out, so such a server failed as "no protocol or cipher suite in common"
-  (exit 3). The retry, and the scan's first offer at each version below
-  TLS 1.3, now add them after the defaults, so no other server negotiates
-  differently (#306).
+- `--crypto-transition` lists the leaf's and the intermediates' keys a quantum
+  computer could break as informational `quantum-vulnerable-key` findings,
+  with the status NIST's Cryptographic Algorithm Transitions page (December
+  2026) gives them: P-224, P-256 and Ed25519 deprecated now and disallowed for
+  new signatures after 2027-12-31; RSA, P-384, P-521 and Ed448 deprecated
+  after 2028-12-31 and planned to be disallowed after 2032-12-31. It affects
+  neither the status nor the grade (#307).
+- A DHE group whose modulus is not a safe prime is a `weak-key-exchange`
+  finding (Warning, grade capped at C) whatever its size, negotiated or, with
+  `--scan`, accepted: the FIPS 186-type parameters of RFC 5114 (IKE groups 22,
+  23 and 24, named in the message) or of `openssl dhparam -dsaparam`, which
+  NIST disallows and the USG's statement on post-quantum cryptography lists
+  among the algorithms to replace first. A 2048-bit RFC 5114 group used to
+  read as a sound one (#305).
 
 ### Changed
 
@@ -24,26 +32,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Warnings and cap the grade at C, as for a DSA key under 2048 bits until
   now (#306).
 
-### Added
-
-- `--crypto-transition` lists the leaf's and the intermediates' keys a quantum
-  computer could break as informational `quantum-vulnerable-key` findings,
-  with the status NIST's Cryptographic Algorithm Transitions page (December
-  2026) gives them: P-224, P-256 and Ed25519 deprecated now and disallowed for
-  new signatures after 2027-12-31; RSA, P-384, P-521 and Ed448 deprecated
-  after 2028-12-31 and planned to be disallowed after 2032-12-31. It affects
-  neither the status nor the grade (#307).
-
-- A DHE group whose modulus is not a safe prime is a `weak-key-exchange`
-  finding (Warning, grade capped at C) whatever its size, negotiated or, with
-  `--scan`, accepted: the FIPS 186-type parameters of RFC 5114 (IKE groups 22,
-  23 and 24, named in the message) or of `openssl dhparam -dsaparam`, which
-  NIST disallows and the USG's statement on post-quantum cryptography lists
-  among the algorithms to replace first. A 2048-bit RFC 5114 group used to
-  read as a sound one (#305).
-
 ### Fixed
 
+- A server with only a DSA certificate can be checked and scanned. Neither
+  attempt offered the DSS cipher suites, which OpenSSL's default list leaves
+  out, so such a server failed as "no protocol or cipher suite in common"
+  (exit 3). The retry, and the scan's first offer at each version below
+  TLS 1.3, now add them after the defaults, so no other server negotiates
+  differently (#306).
 - Text output and the dashboard give the certificate's X.509 version, 3, as
   the JSON does; they showed OpenSSL's value, which counts from 0, so a v3
   certificate read as version 2.
