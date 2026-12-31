@@ -446,6 +446,63 @@ fn test_weak_key_is_a_warning() {
     assert_exit(&output, 0);
 }
 
+/// #313: RSA key exchange is a Warning, negotiated or, with `--scan`,
+/// accepted.
+#[test]
+#[cfg(ossl300)] // identifying RSA key transport needs the key exchange read (vendored: 3.6)
+fn test_rsa_key_exchange_is_a_warning() {
+    use openssl::ssl::SslVersion;
+
+    const ALLOW: &str = "self-signed,untrusted,misissuance";
+    let now = now();
+    let rsa_identity = || {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        make_cert_with_key(key, San::Ip("127.0.0.1"), now - 65 * DAY, now + 300 * DAY)
+    };
+
+    // Only RSA key exchange.
+    let port = spawn_server_with(rsa_identity(), |a| {
+        a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+        a.set_cipher_list("AES128-GCM-SHA256").unwrap();
+    });
+    let host = format!("127.0.0.1:{port}");
+    let output = check(&["--fail-on", "warning", "--allow", ALLOW, &host]);
+    assert_exit(&output, 1);
+    let out = stdout(&output);
+    assert!(out.contains("\"code\": \"rsa-key-exchange\""), "{out}");
+    assert!(
+        out.contains("Connection negotiated RSA key exchange: no forward secrecy"),
+        "{out}"
+    );
+    assert!(stderr(&output).contains("RSA KEY EXCHANGE"));
+    let output = check(&[
+        "--fail-on",
+        "warning",
+        "--allow",
+        &format!("{ALLOW},rsa-key-exchange"),
+        &host,
+    ]);
+    assert_exit(&output, 0);
+
+    // Prefers ECDHE, still accepts RSA: only the scan can tell.
+    let port = spawn_server_with(rsa_identity(), |a| {
+        a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+        a.set_cipher_list("ECDHE-RSA-AES128-GCM-SHA256:AES128-GCM-SHA256")
+            .unwrap();
+    });
+    let host = format!("127.0.0.1:{port}");
+    let output = check(&["--fail-on", "warning", "--allow", ALLOW, &host]);
+    assert_exit(&output, 0);
+    let output = check(&["--scan", "--fail-on", "warning", "--allow", ALLOW, &host]);
+    assert_exit(&output, 1);
+    let out = stdout(&output);
+    assert!(out.contains("Server accepts RSA key exchange"), "{out}");
+    assert!(
+        !out.contains("Connection negotiated RSA key exchange"),
+        "{out}"
+    );
+}
+
 /// #307: `--crypto-transition` lists a quantum-vulnerable key with NIST's
 /// dates, as information that changes neither the status nor the exit code.
 #[test]
