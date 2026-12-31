@@ -31,6 +31,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- In the dashboard, a host that could not be checked has a magenta `⊘`
+  rather than the red `✗` of a critical one, in the fleet list, the detail
+  pane (whose title says "Not checked") and the explorer, and the Tally
+  counts critical and failed hosts on lines of their own. An unreachable
+  host says nothing about its certificate, and a revoked one no longer
+  hides among them.
 - A DSA key is a `weak-key` finding whatever its size, and a DSA signature
   (`dsa_with_SHA256`, …) a `weak-signature` one: FIPS 186-5 no longer
   approves DSA for signatures, and the USG's statement on post-quantum

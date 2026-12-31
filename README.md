@@ -176,14 +176,15 @@ default. Hosts stream in as they are checked:
 - `✓` healthy · `⚠` warning · `✗` critical — the same status the summary
   table, JSON, Prometheus and the exit code report (see
   [*Status & exit codes*](#status--exit-codes)). A host that could not be
-  checked shows why, e.g. `✗ host (DNS)`.
+  checked has a magenta `⊘` and says why, e.g. `⊘ host (DNS)`: it says
+  nothing about the certificate, so it never looks like a critical one.
 - A yellow `?` after the grade means a revocation or CT check you asked for
   could not reach a verdict (see *Not verified* below). It does not change the
   verdict: an unreachable OCSP responder or a crt.sh outage says nothing bad
   about the certificate.
 
-The **Tally** below counts hosts per verdict, failed checks, and hosts with
-unverified checks.
+The **Tally** below counts hosts per verdict, hosts that could not be checked
+(and, while checks run, those still pending), and hosts with unverified checks.
 
 **Detail pane.** For the selected host:
 
@@ -196,9 +197,9 @@ unverified checks.
 - **Not verified** — why a requested revocation or CT check came back
   `Unknown`, e.g. `OCSP: http://ocsp.example: response signature verification
   failed; CRL: certificate lists no CRL distribution point`.
-- **Warnings** — every security warning for the host, marked by severity
-  (`✗` critical, `⚠` warning, `·` info) and `(allowed)` when accepted with
-  `--allow`.
+- **Findings** — every finding behind the host's status, as in the text
+  output, marked by severity (`✗` critical, `⚠` warning, `·` info) and
+  `(allowed)` when accepted with `--allow`.
 
 **Certificate explorer.** Press `Enter` on a host for the full report: subject
 and issuer, validity, **Trust & Revocation** (self-signed, trust, revocation
